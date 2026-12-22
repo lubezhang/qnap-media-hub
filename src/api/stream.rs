@@ -428,7 +428,7 @@ pub async fn get_item_image(
         &headers,
         mime.as_ref(),
         etag,
-        Some("public, max-age=300"),
+        Some("no-cache"),
     )
     .await
     .0

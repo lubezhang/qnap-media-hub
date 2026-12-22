@@ -1064,7 +1064,7 @@ pub async fn artwork_candidates(
         posters.push(json!({
             "source": "current",
             "label": "当前海报",
-            "url": format!("/Items/{}/Images/Primary", item.id),
+            "url": format!("/Items/{}/Images/Primary?v={}", item.id, item.updated_at),
             "apply_url": Value::Null
         }));
     }
@@ -1072,21 +1072,61 @@ pub async fn artwork_candidates(
         backdrops.push(json!({
             "source": "current",
             "label": "当前背景图",
-            "url": format!("/Items/{}/Images/Backdrop", item.id),
+            "url": format!("/Items/{}/Images/Backdrop?v={}", item.id, item.updated_at),
             "apply_url": Value::Null
         }));
     }
 
-    // 若已配置 TMDB API Key 且条目已匹配 TMDB ID，则拉取可选海报与背景图列表
+    // 优先拉取 Plex 默认刮削服务提供的海报与背景候选图
     let settings = state.db.get_settings().unwrap_or_default();
+    if let Some(ref pguid) = item.plex_guid {
+        let lib_opt = state.db.get_library(&item.library_id).ok().flatten();
+        let machine_id = state.db.get_or_create_machine_id();
+        if let Some(pc) = crate::core::plex_agent::PlexAgentClient::from_settings(
+            &settings,
+            lib_opt.as_ref(),
+            Some(&item.item_prefs),
+            &machine_id,
+        ) {
+            if let Ok((p_list, b_list)) = pc.fetch_artwork_candidates(pguid).await {
+                for u in p_list {
+                    posters.push(json!({
+                        "source": "plex",
+                        "label": "Plex",
+                        "url": u,
+                        "apply_url": u
+                    }));
+                }
+                for u in b_list {
+                    backdrops.push(json!({
+                        "source": "plex",
+                        "label": "Plex",
+                        "url": u,
+                        "apply_url": u
+                    }));
+                }
+            }
+        }
+    }
+
+    // 若已配置 TMDB API Key 且条目已匹配 TMDB ID，则拉取可选海报与背景图列表
     if let (Some(ref api_key), Some(ref tid)) = (
         (!settings.tmdb_api_key.trim().is_empty()).then_some(settings.tmdb_api_key.trim()),
         item.tmdb_id.as_ref().filter(|s| s.chars().all(|c| c.is_ascii_digit())),
     ) {
         let endpoint = if item.item_type == "Series" { "tv" } else { "movie" };
-        let base = settings.tmdb_api_base.trim_end_matches('/');
-        let img_base = settings.tmdb_image_base.trim_end_matches('/');
-        let url = format!("{base}/3/{endpoint}/{tid}/images?api_key={api_key}");
+        let base = settings.tmdb_api_base.trim().trim_end_matches('/');
+        let img_base = settings.tmdb_image_base.trim().trim_end_matches('/');
+        let api_url = if base.ends_with("/3") {
+            format!("{base}/{endpoint}/{tid}/images?api_key={api_key}")
+        } else {
+            format!("{base}/3/{endpoint}/{tid}/images?api_key={api_key}")
+        };
+        let img_prefix = if img_base.ends_with("/t/p") {
+            img_base.to_string()
+        } else {
+            format!("{img_base}/t/p")
+        };
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
         if !settings.http_proxy.trim().is_empty() {
             if let Ok(p) = reqwest::Proxy::all(settings.http_proxy.trim()) {
@@ -1094,13 +1134,13 @@ pub async fn artwork_candidates(
             }
         }
         if let Ok(client) = builder.build() {
-            if let Ok(resp) = client.get(&url).send().await {
+            if let Ok(resp) = client.get(&api_url).send().await {
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Some(arr) = v.get("posters").and_then(|x| x.as_array()) {
                         for p in arr.iter().take(12) {
                             if let Some(fp) = p.get("file_path").and_then(|x| x.as_str()) {
-                                let full = format!("{img_base}/t/p/original{fp}");
-                                let thumb = format!("{img_base}/t/p/w342{fp}");
+                                let full = format!("{img_prefix}/original{fp}");
+                                let thumb = format!("{img_prefix}/w342{fp}");
                                 posters.push(json!({
                                     "source": "tmdb",
                                     "label": p.get("iso_639_1").and_then(|x| x.as_str()).unwrap_or("无文字"),
@@ -1113,8 +1153,8 @@ pub async fn artwork_candidates(
                     if let Some(arr) = v.get("backdrops").and_then(|x| x.as_array()) {
                         for b in arr.iter().take(12) {
                             if let Some(fp) = b.get("file_path").and_then(|x| x.as_str()) {
-                                let full = format!("{img_base}/t/p/original{fp}");
-                                let thumb = format!("{img_base}/t/p/w780{fp}");
+                                let full = format!("{img_prefix}/original{fp}");
+                                let thumb = format!("{img_prefix}/w780{fp}");
                                 backdrops.push(json!({
                                     "source": "tmdb",
                                     "label": b.get("iso_639_1").and_then(|x| x.as_str()).unwrap_or("无文字"),

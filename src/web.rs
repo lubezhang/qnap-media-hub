@@ -31,6 +31,10 @@ fn serve_asset(path: &str) -> Response {
                         HeaderValue::from_static("application/octet-stream")
                     }),
                 )
+                .header(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache, must-revalidate"),
+                )
                 .body(Body::from(content.data.into_owned()))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }

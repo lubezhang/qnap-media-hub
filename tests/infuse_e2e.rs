@@ -562,4 +562,34 @@ async fn infuse_direct_mode_full_flow() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(by_person_miss["total"], 0);
+
+    // 校验 /api/admin/activity 轻量活动摘要接口鉴权与字段
+    let (st, _, _) = send_json(
+        &app,
+        Request::get("/api/admin/activity")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, activity) = send_json(
+        &app,
+        Request::get("/api/admin/activity")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(activity["server_name"].is_string());
+    assert!(activity["active_sessions"].is_array());
+    assert!(activity["running_jobs"].is_array());
+    assert!(
+        !activity["recent_jobs"].as_array().unwrap().is_empty(),
+        "activity recent_jobs 应包含前序扫描记录"
+    );
+    assert!(activity["recent_alerts"].is_array());
+    assert!(activity["error_alerts_count"].is_u64());
+    assert!(activity["warn_alerts_count"].is_u64());
 }

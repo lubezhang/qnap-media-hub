@@ -17,8 +17,11 @@ const BACKDROP_SCORE_RATIO: f64 = 0.3;
 pub struct TmdbMetadata {
     pub tmdb_id: String,
     pub imdb_id: Option<String>,
+    pub plex_guid: Option<String>,
     pub title: String,
     pub original_title: Option<String>,
+    pub tagline: Option<String>,
+    pub content_rating: Option<String>,
     pub overview: Option<String>,
     pub premiere_date: Option<String>,
     pub year: Option<i32>,
@@ -29,6 +32,9 @@ pub struct TmdbMetadata {
     pub people: Vec<PersonEntry>,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
+    pub logo_path: Option<String>,
+    pub artwork_posters: Vec<String>,
+    pub artwork_backdrops: Vec<String>,
     pub collection_id: Option<String>,
     pub collection_name: Option<String>,
     pub collection_poster_path: Option<String>,
@@ -44,6 +50,8 @@ pub struct TmdbSearchCandidate {
     pub overview: Option<String>,
     pub poster_url: Option<String>,
     pub score: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -477,6 +485,7 @@ impl TmdbClient {
                     overview: m.overview.filter(|s| !s.trim().is_empty()),
                     poster_url,
                     score,
+                    source: Some("tmdb".to_string()),
                 };
                 match best_by_id.get(&tid) {
                     Some(prev) if prev.score >= cand.score => {}
@@ -589,6 +598,7 @@ impl TmdbClient {
                     overview: m.overview.filter(|s| !s.trim().is_empty()),
                     poster_url,
                     score,
+                    source: Some("tmdb".to_string()),
                 };
                 match best_by_id.get(&tid) {
                     Some(prev) if prev.score >= cand.score => {}
@@ -694,8 +704,11 @@ impl TmdbClient {
         Ok(TmdbMetadata {
             tmdb_id: d.id.to_string(),
             imdb_id: d.imdb_id.or_else(|| d.external_ids.and_then(|x| x.imdb_id)),
+            plex_guid: None,
             title: d.title,
             original_title: d.original_title,
+            tagline: d.tagline.filter(|s| !s.trim().is_empty()),
+            content_rating: None,
             overview,
             premiere_date: d.release_date,
             year,
@@ -706,6 +719,9 @@ impl TmdbClient {
             people,
             poster_path: best_poster.or(d.poster_path),
             backdrop_path: best_backdrop.or(d.backdrop_path),
+            logo_path: None,
+            artwork_posters: Vec::new(),
+            artwork_backdrops: Vec::new(),
             collection_id,
             collection_name,
             collection_poster_path,
@@ -750,8 +766,11 @@ impl TmdbClient {
         Ok(TmdbMetadata {
             tmdb_id: d.id.to_string(),
             imdb_id: d.external_ids.and_then(|x| x.imdb_id),
+            plex_guid: None,
             title: d.name,
             original_title: d.original_name,
+            tagline: None,
+            content_rating: None,
             overview,
             premiere_date: d.first_air_date,
             year,
@@ -762,6 +781,9 @@ impl TmdbClient {
             people,
             poster_path: best_poster.or(d.poster_path),
             backdrop_path: best_backdrop.or(d.backdrop_path),
+            logo_path: None,
+            artwork_posters: Vec::new(),
+            artwork_backdrops: Vec::new(),
             collection_id: None,
             collection_name: None,
             collection_poster_path: None,
@@ -1243,6 +1265,7 @@ struct MovieDetail {
     id: i64,
     title: String,
     original_title: Option<String>,
+    tagline: Option<String>,
     overview: Option<String>,
     release_date: Option<String>,
     vote_average: Option<f64>,

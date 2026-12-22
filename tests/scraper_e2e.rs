@@ -1257,6 +1257,7 @@ async fn refresh_single_item_fetches_public_metadata_when_only_imdb_id_and_locke
         episode_number: None,
         tmdb_id: None,
         imdb_id: Some("tt10627720".into()),
+        plex_guid: None,
         metadata_locked: true,
         genres: vec![],
         people: vec![],

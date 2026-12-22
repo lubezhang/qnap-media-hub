@@ -112,13 +112,19 @@ fn item_node(state: &AppState, user_id: &str, item: &MediaItemRecord, include_me
     let duration_ms = item.runtime_ticks.map(|t| t / 10_000);
     let view_offset_ms = ud.position_ticks / 10_000;
 
+    let guid = item
+        .plex_guid
+        .clone()
+        .unwrap_or_else(|| format!("local://{}", item.id));
     let mut node = PlexNode::new(tag)
         .str("ratingKey", &item.id)
         .str("key", format!("/library/metadata/{}", item.id))
-        .str("guid", format!("local://{}", item.id))
+        .str("guid", guid)
         .str("type", ptype)
         .str("title", &item.title)
         .opt_str("originalTitle", item.original_title.as_deref())
+        .opt_str("tagline", item.tagline.as_deref())
+        .opt_str("contentRating", item.content_rating.as_deref())
         .opt_str("summary", item.overview.as_deref())
         .opt_int("year", item.year.map(|y| y as i64))
         .opt_float("rating", item.rating)
@@ -149,6 +155,16 @@ fn item_node(state: &AppState, user_id: &str, item: &MediaItemRecord, include_me
         }
     }
 
+    if let Some(ref tid) = item.tmdb_id {
+        if tid.bytes().all(|b| b.is_ascii_digit()) {
+            node = node.child(PlexNode::new("Guid").str("id", format!("tmdb://{tid}")));
+        }
+    }
+    if let Some(ref iid) = item.imdb_id {
+        if iid.starts_with("tt") {
+            node = node.child(PlexNode::new("Guid").str("id", format!("imdb://{iid}")));
+        }
+    }
     for g in &item.genres {
         node = node.child(PlexNode::new("Genre").str("tag", g));
     }
@@ -1856,4 +1872,40 @@ async fn handle_ws(
             }
         }
     }
+}
+
+/// GET /system/agents — 返回内置刮削代理注册清单（对齐 Plex 1.43.5 `sub_97da30`）
+pub async fn system_agents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_plex_user(&state, &headers, &query) {
+        return r;
+    }
+    let agents = [
+        ("tv.plex.agents.movie", "Plex Movie", "movie"),
+        ("tv.plex.agents.series", "Plex Series", "show"),
+        ("tv.plex.agents.localmedia", "Plex Local Media", "movie,show"),
+        ("tv.plex.agents.none", "Plex Personal Media", "movie,show"),
+    ];
+    let mut mc = media_container(agents.len() as i64);
+    for (id, name, types) in agents {
+        mc = mc.child(
+            PlexNode::new("Agent")
+                .str("identifier", id)
+                .str("hasPrefs", "1")
+                .str("hasAttribution", "0")
+                .str("primary", "1")
+                .str("shortIdentifier", id)
+                .child(
+                    PlexNode::new("LanguageCode")
+                        .str("code", "zh-CN")
+                        .str("code_en", "en-US"),
+                )
+                .str("title", name)
+                .str("mediaType", types),
+        );
+    }
+    respond(mc, &headers, &query)
 }

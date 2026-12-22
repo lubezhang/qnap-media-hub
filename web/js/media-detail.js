@@ -229,7 +229,7 @@
             itemMap.set(ep.id, ep);
             const ud = ep.user_data || {};
             const pct = ud.played_percentage || 0;
-            const img = `/Items/${encodeURIComponent(ep.id)}/Images/Primary`;
+            const epVer = ep.updated_at ? `?v=${encodeURIComponent(ep.updated_at)}` : ''; const img = `/Items/${encodeURIComponent(ep.id)}/Images/Primary${epVer}`;
             return `
               <div class="ep-list-row" data-ep-card="${escapeHtml(ep.id)}">
                 <div class="ep-thumb-wrap">
@@ -262,7 +262,7 @@
           itemMap.set(ep.id, ep);
           const ud = ep.user_data || {};
           const pct = ud.played_percentage || 0;
-          const img = `/Items/${encodeURIComponent(ep.id)}/Images/Primary`;
+          const epVer = ep.updated_at ? `?v=${encodeURIComponent(ep.updated_at)}` : ''; const img = `/Items/${encodeURIComponent(ep.id)}/Images/Primary${epVer}`;
           return `
             <div class="ep-card" data-ep-card="${escapeHtml(ep.id)}">
               <div class="ep-card-art">
@@ -383,7 +383,7 @@
                 <div class="season-card" data-season-card="${escapeHtml(s.id)}">
                   <div class="poster-art">
                     <div class="poster-fallback">${icon('tv', 'xl')}<span>${escapeHtml(s.title)}</span></div>
-                    <img src="/Items/${encodeURIComponent(s.id)}/Images/Primary" loading="lazy" alt="" onerror="this.remove()">
+                    <img src="/Items/${encodeURIComponent(s.id)}/Images/Primary${(s.updated_at || item.updated_at) ? `?v=${encodeURIComponent(s.updated_at || item.updated_at)}` : ''}" loading="lazy" alt="" onerror="this.remove()">
                     ${sg.unwatched_count > 0 ? `<span class="unwatched-badge">${sg.unwatched_count}</span>` : `<span class="card-watched-badge" title="整季已看">${icon('check', 'sm')}</span>`}
                     <button type="button" class="card-more-btn" data-season-more="${escapeHtml(s.id)}" title="更多操作">${icon('more-vertical', 'sm')}</button>
                   </div>

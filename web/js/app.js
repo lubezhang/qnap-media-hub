@@ -1,14 +1,37 @@
 (() => {
-  const { $, $$, escapeHtml, toast, api, state, connectWs, disconnectWs, libTypeIcon, icon, TOKEN_KEY } = window.QI;
+  const { $, $$, escapeHtml, toast, formatTime, api, state, connectWs, disconnectWs, updateActivityIndicator, libTypeIcon, icon, TOKEN_KEY } = window.QI;
 
   let currentHash = '#!/home';
   let libModalOnDone = null;
   let libModalPaths = [];
   let fsCurrent = '/';
   let fsParent = null;
+  let activityMenuOpen = false;
+  let activityCache = null;
+  let activityRefreshTimer = null;
+  let activityWsBound = false;
 
   function isSettingsRoute(hash) {
     return hash.startsWith('#!/settings');
+  }
+
+  function isActivityRoute(hash) {
+    return hash === '#!/settings/server/dashboard'
+      || hash === '#!/settings/server/alerts'
+      || hash === '#!/settings/server/jobs';
+  }
+
+  function syncTopbarActive() {
+    const actBtn = $('#topbar-activity-btn');
+    const setBtn = $('#topbar-settings-btn');
+    if (actBtn) {
+      const actActive = activityMenuOpen || isActivityRoute(currentHash);
+      actBtn.classList.toggle('active', actActive);
+      actBtn.setAttribute('aria-expanded', activityMenuOpen ? 'true' : 'false');
+    }
+    if (setBtn) {
+      setBtn.classList.toggle('active', isSettingsRoute(currentHash) && !isActivityRoute(currentHash));
+    }
   }
 
   function renderSidebar() {
@@ -73,7 +96,7 @@
       `;
     }
 
-    $('#topbar-settings-btn').classList.toggle('active', inSettings);
+    syncTopbarActive();
     sb.querySelectorAll('[data-nav]').forEach((b) => {
       b.onclick = () => navigate(b.dataset.nav);
     });
@@ -223,14 +246,72 @@
     list.querySelectorAll('.fs-item').forEach((btn) => { btn.onclick = () => browseFs(btn.dataset.path); });
   }
 
+  function syncLibAgentOptions(collectionType, selectedAgent) {
+    const sel = $('#lib-agent');
+    if (!sel) return;
+    let opts;
+    if (collectionType === 'tvshows') {
+      opts = [
+        ['tv.plex.agents.series', 'Plex Series (默认)'],
+        ['tmdb', 'TMDB v3'],
+        ['public', '公开源'],
+        ['tv.plex.agents.localmedia', '仅本地资源 (Local Media)'],
+        ['tv.plex.agents.none', '仅文件名 (Personal Media)'],
+      ];
+    } else if (collectionType === 'other') {
+      opts = [
+        ['tv.plex.agents.none', '仅文件名 (Personal Media)'],
+        ['tv.plex.agents.localmedia', '仅本地资源 (Local Media)'],
+      ];
+    } else {
+      opts = [
+        ['tv.plex.agents.movie', 'Plex Movie (默认)'],
+        ['tmdb', 'TMDB v3'],
+        ['public', '公开源'],
+        ['tv.plex.agents.localmedia', '仅本地资源 (Local Media)'],
+        ['tv.plex.agents.none', '仅文件名 (Personal Media)'],
+      ];
+    }
+    const val = (!selectedAgent || selectedAgent === 'auto') ? opts[0][0] : selectedAgent;
+    const hasVal = opts.some(([k]) => k === val);
+    sel.innerHTML = opts.map(([k, label]) => `<option value="${escapeHtml(k)}">${escapeHtml(label)}</option>`).join('');
+    sel.value = hasVal ? val : opts[0][0];
+  }
+
+  function boolToTri(v) {
+    return v === true ? 'true' : v === false ? 'false' : '';
+  }
+
+  function triToBool(v) {
+    return v === 'true' ? true : v === 'false' ? false : null;
+  }
+
   function openLibModal(existing, onDone) {
     libModalOnDone = onDone;
+    const colType = existing?.collection_type || 'movies';
+    const prefs = existing?.agent_prefs || {};
     $('#lib-modal-title').textContent = existing ? '编辑媒体库' : '添加媒体库';
     $('#lib-edit-id').value = existing?.id || '';
     $('#lib-name').value = existing?.name || '';
-    $('#lib-type').value = existing?.collection_type || 'movies';
+    $('#lib-type').value = colType;
     $('#lib-type-wrap').classList.toggle('hidden', Boolean(existing));
     $('#lib-language').value = existing?.language || '';
+    syncLibAgentOptions(colType, existing?.agent);
+    $('#lib-type').onchange = () => syncLibAgentOptions($('#lib-type').value, '');
+    $('#lib-pref-country').value = prefs.country || '';
+    $('#lib-pref-ratings').value = prefs.ratings_source || '';
+    $('#lib-pref-ordering').value = prefs.show_ordering || '';
+    $('#lib-pref-col-threshold').value = prefs.auto_collection_threshold ?? 0;
+    $('#lib-pref-orig-title').value = boolToTri(prefs.use_original_title);
+    $('#lib-pref-loc-art').value = boolToTri(prefs.localized_artwork);
+    $('#lib-pref-season-titles').value = boolToTri(prefs.use_season_titles);
+    $('#lib-pref-adult').value = boolToTri(prefs.include_adult);
+    $('#lib-agent-adv').open = Boolean(
+      prefs.country || prefs.ratings_source || prefs.show_ordering
+      || prefs.auto_collection_threshold
+      || prefs.use_original_title != null || prefs.localized_artwork != null
+      || prefs.use_season_titles != null || prefs.include_adult != null
+    );
     $('#lib-prefer-nfo').checked = existing ? Boolean(existing.prefer_nfo) : true;
     $('#lib-auto-col').checked = existing ? existing.auto_collections !== false : true;
     $('#lib-enable-watch').checked = Boolean(existing?.enable_watch);
@@ -257,7 +338,7 @@
           const items = r.items || [];
           dd.innerHTML = items.length ? items.map((it) => `
             <div class="search-item" data-s-id="${escapeHtml(it.id)}">
-              <img src="/Items/${encodeURIComponent(it.id)}/Images/Primary" onerror="this.style.visibility='hidden'">
+              <img src="/Items/${encodeURIComponent(it.id)}/Images/Primary${it.updated_at ? `?v=${encodeURIComponent(it.updated_at)}` : ''}" onerror="this.style.visibility='hidden'">
               <div style="min-width:0">
                 <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(it.title)}</div>
                 <div class="muted small">${it.item_type === 'Series' ? '剧集' : '电影'}${it.year ? ` · ${it.year}` : ''}</div>
@@ -273,51 +354,366 @@
     document.addEventListener('click', (e) => {
       if (!e.target.closest('.topbar-search')) dd.classList.add('hidden');
       if (!e.target.closest('.user-menu-wrap')) $('#user-menu-dropdown').classList.add('hidden');
+      if (!e.target.closest('.activity-menu-wrap')) closeActivityMenu();
     });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && activityMenuOpen) closeActivityMenu();
+    });
+  }
+
+  // ---------- Activity Popover (Plex Web Style) ----------
+
+  function closeActivityMenu() {
+    const dd = $('#activity-menu-dropdown');
+    if (dd) dd.classList.add('hidden');
+    if (activityMenuOpen) {
+      activityMenuOpen = false;
+      syncTopbarActive();
+    }
+  }
+
+  function scheduleActivityRefresh() {
+    if (!state.user?.is_admin) return;
+    clearTimeout(activityRefreshTimer);
+    activityRefreshTimer = setTimeout(() => {
+      refreshActivitySummary({ silent: true });
+    }, 400);
+  }
+
+  let libraryRefreshTimer = null;
+  function scheduleLibraryRefresh(ev) {
+    if (!ev) return;
+    const isDone = ev.kind === 'library_updated'
+      || (ev.kind === 'scan_progress' && ev.status === 'completed');
+    if (!isDone) return;
+    const h = String(currentHash || '');
+    const targetLib = ev.library_id ? `#!/library/${encodeURIComponent(ev.library_id)}` : '';
+    const shouldReload = h === '#!/home'
+      || h === '#!/library'
+      || (targetLib && (h === targetLib || h === `#!/library/${ev.library_id}`))
+      || (!ev.library_id && h.startsWith('#!/library/'));
+    if (!shouldReload) return;
+    clearTimeout(libraryRefreshTimer);
+    libraryRefreshTimer = setTimeout(() => {
+      renderRoute(currentHash);
+    }, 500);
+  }
+
+  function bindActivityWsListeners() {
+    if (activityWsBound) return;
+    activityWsBound = true;
+    state.jobListeners.push(scheduleActivityRefresh);
+    state.jobListeners.push(scheduleLibraryRefresh);
+    state.sessionListeners.push(scheduleActivityRefresh);
+    state.alertListeners.push(scheduleActivityRefresh);
+  }
+
+  function renderActivityMenu(data, errorMsg = '') {
+    const dd = $('#activity-menu-dropdown');
+    if (!dd) return;
+
+    const serverName = (data && data.server_name) || state.serverName || 'QnapInfuse';
+    const sessions = (data && data.active_sessions) || [];
+    const runningJobs = (data && data.running_jobs) || [];
+    const recentJobs = (data && data.recent_jobs) || [];
+    const errCount = Number((data && data.error_alerts_count) || 0);
+    const warnCount = Number((data && data.warn_alerts_count) || 0);
+    const alertTotal = errCount + warnCount;
+
+    const statusParts = [];
+    if (sessions.length) statusParts.push(`${sessions.length} 个正在播放`);
+    if (runningJobs.length) statusParts.push(`${runningJobs.length} 个运行中`);
+    const summaryText = errorMsg
+      ? '状态同步失败'
+      : (statusParts.length ? statusParts.join(' · ') : '当前空闲');
+
+    const alertPillCls = errCount > 0 ? 'err' : (warnCount > 0 ? 'warn' : '');
+    const jobStatusLabel = (st) => {
+      if (st === 'running') return { text: '运行中', cls: 'accent' };
+      if (st === 'completed') return { text: '已完成', cls: 'ok' };
+      if (st === 'failed') return { text: '失败', cls: 'err' };
+      return { text: st || '未知', cls: '' };
+    };
+
+    const sessionsHtml = sessions.length
+      ? sessions.slice(0, 3).map((s) => {
+        const pct = s.duration_ms > 0 ? Math.min(100, Math.round((s.position_ms / s.duration_ms) * 100)) : 0;
+        return `
+          <button type="button" class="activity-entry" data-act-nav="#!/settings/server/dashboard">
+            <div class="activity-entry-top">
+              <strong class="activity-entry-title">${escapeHtml(s.item_title || '未知影片')}</strong>
+              <span class="badge info">${escapeHtml(s.protocol || 'Direct')}</span>
+            </div>
+            <div class="muted small">${escapeHtml(s.username || '用户')} · ${escapeHtml(s.state || 'playing')} · ${pct}%</div>
+            <div class="activity-progress"><div class="activity-progress-fill" style="width:${pct}%"></div></div>
+          </button>`;
+      }).join('')
+      : '<div class="activity-empty muted small">当前无活跃播放</div>';
+
+    let jobsHtml = '';
+    if (runningJobs.length) {
+      jobsHtml = runningJobs.slice(0, 3).map((j) => {
+        const total = Number(j.total_files || 0);
+        const proc = Number(j.processed_files || 0);
+        const pct = total > 0 ? Math.min(100, Math.round((proc / total) * 100)) : 0;
+        return `
+          <button type="button" class="activity-entry" data-act-nav="#!/settings/server/jobs">
+            <div class="activity-entry-top">
+              <strong class="activity-entry-title">媒体库扫描</strong>
+              <span class="badge accent">运行中</span>
+            </div>
+            <div class="muted small">${proc} / ${total} 个文件 · ${pct}%</div>
+            <div class="activity-progress"><div class="activity-progress-fill" style="width:${pct}%"></div></div>
+          </button>`;
+      }).join('');
+    } else if (recentJobs.length) {
+      const j = recentJobs[0];
+      const st = jobStatusLabel(j.status);
+      jobsHtml = `
+        <button type="button" class="activity-entry" data-act-nav="#!/settings/server/jobs">
+          <div class="activity-entry-top">
+            <strong class="activity-entry-title">最近扫描</strong>
+            <span class="badge ${st.cls}">${escapeHtml(st.text)}</span>
+          </div>
+          <div class="muted small">${j.processed_files || 0} / ${j.total_files || 0} · ${escapeHtml(formatTime(j.started_at))}</div>
+        </button>`;
+    } else {
+      jobsHtml = '<div class="activity-empty muted small">暂无最近扫描任务</div>';
+    }
+
+    dd.innerHTML = `
+      <div class="activity-head">
+        <div style="min-width:0">
+          <strong class="activity-server-name">${escapeHtml(serverName)}</strong>
+          <div class="muted small">${escapeHtml(summaryText)}</div>
+        </div>
+        <button type="button" class="icon-btn sm" id="act-menu-refresh" title="刷新状态" aria-label="刷新状态">${icon('refresh', 'sm')}</button>
+      </div>
+      ${errorMsg ? `<div class="activity-error"><span>${escapeHtml(errorMsg)}</span><button type="button" class="btn small" id="act-menu-retry">重试</button></div>` : ''}
+      <div class="dropdown-sep"></div>
+      <div class="activity-nav-list">
+        <button type="button" class="activity-nav-item" data-act-nav="#!/settings/server/dashboard" role="menuitem">
+          <span class="activity-nav-left">${icon('dashboard', 'sm')}<span>仪表盘</span></span>
+          <span class="activity-pill ${sessions.length > 0 ? 'accent' : ''}">${sessions.length}</span>
+        </button>
+        <button type="button" class="activity-nav-item" data-act-nav="#!/settings/server/jobs" role="menuitem">
+          <span class="activity-nav-left">${icon('tasks', 'sm')}<span>后台作业</span></span>
+          <span class="activity-pill ${runningJobs.length > 0 ? 'accent' : ''}">${runningJobs.length}</span>
+        </button>
+        <button type="button" class="activity-nav-item" data-act-nav="#!/settings/server/alerts" role="menuitem">
+          <span class="activity-nav-left">${icon('bell', 'sm')}<span>警报</span></span>
+          <span class="activity-pill ${alertPillCls}">${alertTotal}</span>
+        </button>
+      </div>
+      <div class="dropdown-sep"></div>
+      <div class="activity-section-title">正在播放</div>
+      ${sessionsHtml}
+      <div class="activity-section-title" style="margin-top:6px">后台活动</div>
+      ${jobsHtml}
+      <div class="dropdown-sep"></div>
+      <div class="activity-footer">
+        <button type="button" class="btn small" id="act-menu-scan">扫描全部媒体库</button>
+        <button type="button" class="btn primary small" id="act-menu-dashboard">打开仪表盘</button>
+      </div>
+    `;
+
+    dd.querySelectorAll('[data-act-nav]').forEach((btn) => {
+      btn.onclick = () => {
+        closeActivityMenu();
+        navigate(btn.dataset.actNav);
+      };
+    });
+    const refreshBtn = $('#act-menu-refresh', dd);
+    if (refreshBtn) refreshBtn.onclick = () => refreshActivitySummary();
+    const retryBtn = $('#act-menu-retry', dd);
+    if (retryBtn) retryBtn.onclick = () => refreshActivitySummary();
+    const openDashBtn = $('#act-menu-dashboard', dd);
+    if (openDashBtn) {
+      openDashBtn.onclick = () => {
+        closeActivityMenu();
+        navigate('#!/settings/server/dashboard');
+      };
+    }
+    const scanBtn = $('#act-menu-scan', dd);
+    if (scanBtn) {
+      scanBtn.onclick = async () => {
+        scanBtn.disabled = true;
+        try {
+          const r = await api('/api/admin/scan', { method: 'POST' });
+          toast(`全部扫描完成：处理 ${r.processed_files} 个文件`);
+          await refreshActivitySummary({ silent: true });
+        } catch (err) {
+          toast(err.message || '启动扫描失败', false);
+        } finally {
+          scanBtn.disabled = false;
+        }
+      };
+    }
+  }
+
+  async function refreshActivitySummary({ silent = false } = {}) {
+    if (!state.user?.is_admin) return;
+    try {
+      const data = await api('/api/admin/activity');
+      activityCache = data;
+      state.activeSessions = (data.active_sessions || []).length;
+      state.activeJobs = (data.running_jobs || []).length;
+      updateActivityIndicator();
+      if (activityMenuOpen) renderActivityMenu(data);
+    } catch (err) {
+      if (activityMenuOpen && !silent) {
+        renderActivityMenu(activityCache, err.message || '加载失败');
+      }
+    }
+  }
+
+  function openActivityMenu() {
+    if (!state.user?.is_admin) return;
+    $('#user-menu-dropdown')?.classList.add('hidden');
+    $('#global-search-dropdown')?.classList.add('hidden');
+    const dd = $('#activity-menu-dropdown');
+    if (!dd) return;
+    activityMenuOpen = true;
+    dd.classList.remove('hidden');
+    syncTopbarActive();
+    if (activityCache) {
+      renderActivityMenu(activityCache);
+    } else {
+      dd.innerHTML = '<div class="activity-empty muted small">正在加载活动状态…</div>';
+    }
+    refreshActivitySummary();
+  }
+
+  function toggleActivityMenu() {
+    if (activityMenuOpen) closeActivityMenu();
+    else openActivityMenu();
   }
 
   // ---------- Fix Match Events ----------
 
   function setupRematchModal() {
-    const close = () => $('#rematch-modal').classList.add('hidden');
+    const modal = $('#rematch-modal');
+    const pendingRematchIds = new Set();
+    let searchSeq = 0;
+    const close = () => {
+      searchSeq += 1;
+      const searchBtn = $('#rematch-search-btn');
+      if (searchBtn) {
+        searchBtn.disabled = false;
+        searchBtn.textContent = '搜索候选';
+      }
+      modal.classList.add('hidden');
+    };
     $('#close-rematch-modal').onclick = close;
     $('#cancel-rematch-modal').onclick = close;
 
-    const applyBind = async (refId) => {
-      const id = $('#rematch-item-id').value;
-      await api(`/api/admin/media/${encodeURIComponent(id)}/rematch`, {
-        method: 'POST', body: JSON.stringify({ tmdb_id: String(refId).trim() }),
-      });
-      toast('已绑定并锁定元数据'); close(); window.QnapMedia.openDetail(id);
+    const shouldRefreshView = (itemId) => {
+      const h = String(currentHash || '');
+      const enc = encodeURIComponent(itemId);
+      if (
+        h === `#!/item/${enc}`
+        || h === `#!/item/${itemId}`
+        || h === `#!/item/${enc}/cast`
+        || h === `#!/item/${itemId}/cast`
+      ) {
+        return true;
+      }
+      return (
+        h.startsWith('#!/home')
+        || h.startsWith('#!/library')
+        || h.startsWith('#!/collections')
+        || h.startsWith('#!/playlists')
+      );
     };
 
-    $('#rematch-search-form').onsubmit = async (e) => {
-      e.preventDefault();
+    const applyBind = (refId, pickedTitle = '') => {
+      const id = $('#rematch-item-id').value;
+      const label = (pickedTitle || $('#rematch-search-query')?.value || '').trim() || '影片';
+      close();
+      if (!id) return;
+      if (pendingRematchIds.has(id)) {
+        toast(`「${label}」正在后台匹配中，请稍候…`);
+        return;
+      }
+      pendingRematchIds.add(id);
+      toast(`已在后台匹配「${label}」，完成后自动更新影片信息…`);
+      (async () => {
+        try {
+          const updated = await api(`/api/admin/media/${encodeURIComponent(id)}/rematch`, {
+            method: 'POST', body: JSON.stringify({ tmdb_id: String(refId).trim() }),
+          });
+          pendingRematchIds.delete(id);
+          if (shouldRefreshView(id)) {
+            await renderRoute(currentHash);
+          }
+          toast(`「${updated?.title || label}」影片信息已更新`);
+        } catch (err) {
+          pendingRematchIds.delete(id);
+          toast(`「${label}」匹配失败：${err?.message || '未知错误'}`, false);
+        }
+      })();
+    };
+
+    const sourceLabel = (src) => {
+      const k = String(src || 'tmdb').toLowerCase();
+      if (k === 'plex') return 'Plex';
+      if (k === 'public') return '公开源';
+      return 'TMDB';
+    };
+
+    const runSearch = async () => {
       const q = $('#rematch-search-query').value.trim();
       const year = $('#rematch-search-year').value.trim();
       const type = $('#rematch-search-type').value;
+      const agent = $('#rematch-search-agent')?.value || 'auto';
+      const libId = $('#rematch-library-id')?.value || '';
       const box = $('#rematch-results');
-      box.innerHTML = '<div class="muted small">正在搜索候选…</div>';
+      if (!q) {
+        box.innerHTML = '<div class="muted small">请输入片名后点击「搜索候选」。</div>';
+        return;
+      }
+      const seq = ++searchSeq;
+      const searchBtn = $('#rematch-search-btn');
+      if (searchBtn) {
+        searchBtn.disabled = true;
+        searchBtn.textContent = '搜索中…';
+      }
+      box.innerHTML = `<div class="rematch-loading"><span class="qi-spinner" aria-hidden="true"></span><span>正在搜索「${escapeHtml(q)}」候选元数据…</span></div>`;
       try {
-        const params = new URLSearchParams({ q, type });
+        const params = new URLSearchParams({ q, type, agent });
         if (year) params.set('year', year);
+        if (libId) params.set('library_id', libId);
         const list = await api(`/api/admin/tmdb/search?${params}`);
+        if (seq !== searchSeq || modal.classList.contains('hidden')) return;
         if (!list.length) { box.innerHTML = '<div class="muted small">未找到匹配结果</div>'; return; }
         box.innerHTML = list.map((c) => `
           <div class="rematch-candidate">
             <div class="rematch-poster">${c.poster_url ? `<img src="${escapeHtml(c.poster_url)}">` : '无图'}</div>
             <div style="min-width:0">
-              <div><strong>${escapeHtml(c.title)}</strong>${c.year ? ` <span class="muted">(${c.year})</span>` : ''} <span class="badge">${escapeHtml(c.source || 'TMDB')}</span></div>
+              <div><strong>${escapeHtml(c.title)}</strong>${c.year ? ` <span class="muted">(${c.year})</span>` : ''} <span class="badge">${escapeHtml(sourceLabel(c.source))}</span></div>
               <div class="rematch-overview">${escapeHtml(c.overview || '')}</div>
             </div>
-            <button type="button" class="btn primary small" data-pick-id="${escapeHtml(c.id)}">选择</button>
+            <button type="button" class="btn primary small" data-pick-id="${escapeHtml(c.tmdb_id || c.id || '')}" data-pick-title="${escapeHtml(c.title || '')}">选择</button>
           </div>`).join('');
         box.querySelectorAll('[data-pick-id]').forEach((b) => {
-          b.onclick = () => applyBind(b.dataset.pickId);
+          b.onclick = () => { if (b.dataset.pickId) applyBind(b.dataset.pickId, b.dataset.pickTitle || ''); };
         });
       } catch (err) {
+        if (seq !== searchSeq || modal.classList.contains('hidden')) return;
         box.innerHTML = `<div class="error-text">${escapeHtml(err.message)}</div>`;
+      } finally {
+        if (seq === searchSeq && searchBtn) {
+          searchBtn.disabled = false;
+          searchBtn.textContent = '搜索候选';
+        }
       }
+    };
+
+    if (window.QnapApp) window.QnapApp.triggerRematchSearch = runSearch;
+
+    $('#rematch-search-form').onsubmit = (e) => {
+      e.preventDefault();
+      runSearch();
     };
 
     $('#rematch-form').onsubmit = (e) => {
@@ -338,6 +734,10 @@
       state.serverName = acc.server_name || 'QnapInfuse';
       showApp();
       connectWs();
+      if (state.user?.is_admin) {
+        bindActivityWsListeners();
+        refreshActivitySummary({ silent: true });
+      }
       await renderRoute(window.location.hash || '#!/home');
     } catch {
       logout();
@@ -383,12 +783,19 @@
       syncSidebarBackdrop();
     });
     $('#brand-home-btn').onclick = () => navigate('#!/home');
-    $('#topbar-activity-btn').onclick = () => navigate('#!/settings/server/dashboard');
-    $('#topbar-settings-btn').onclick = () => {
-      if (isSettingsRoute(currentHash)) navigate('#!/home');
-      else navigate(state.user?.is_admin ? '#!/settings/server/dashboard' : '#!/settings/account');
+    $('#topbar-activity-btn').onclick = (e) => {
+      e.stopPropagation();
+      toggleActivityMenu();
     };
-    $('#user-menu-btn').onclick = () => $('#user-menu-dropdown').classList.toggle('hidden');
+    $('#topbar-settings-btn').onclick = () => {
+      closeActivityMenu();
+      if (isSettingsRoute(currentHash) && !isActivityRoute(currentHash)) navigate('#!/home');
+      else navigate(state.user?.is_admin ? '#!/settings/server/general' : '#!/settings/account');
+    };
+    $('#user-menu-btn').onclick = () => {
+      closeActivityMenu();
+      $('#user-menu-dropdown').classList.toggle('hidden');
+    };
     $$('#user-menu-dropdown [data-nav]').forEach((b) => {
       b.onclick = () => { $('#user-menu-dropdown').classList.add('hidden'); navigate(b.dataset.nav); };
     });
@@ -411,10 +818,23 @@
       const editId = $('#lib-edit-id').value;
       const paths = libModalPaths.map((p) => p.trim()).filter(Boolean);
       if (!paths.length) return toast('请至少填写一个目录路径', false);
+      const colThresholdRaw = Number($('#lib-pref-col-threshold').value || 0);
       const payload = {
         name: $('#lib-name').value.trim(),
         paths,
         language: $('#lib-language').value.trim() || null,
+        agent: $('#lib-agent').value || 'auto',
+        auto_scan: true,
+        agent_prefs: {
+          country: $('#lib-pref-country').value.trim().toUpperCase(),
+          ratings_source: $('#lib-pref-ratings').value,
+          show_ordering: $('#lib-pref-ordering').value,
+          auto_collection_threshold: colThresholdRaw > 0 ? colThresholdRaw : null,
+          use_original_title: triToBool($('#lib-pref-orig-title').value),
+          localized_artwork: triToBool($('#lib-pref-loc-art').value),
+          use_season_titles: triToBool($('#lib-pref-season-titles').value),
+          include_adult: triToBool($('#lib-pref-adult').value),
+        },
         prefer_nfo: $('#lib-prefer-nfo').checked,
         auto_collections: $('#lib-auto-col').checked,
         enable_watch: $('#lib-enable-watch').checked,
@@ -426,7 +846,7 @@
       } else {
         payload.collection_type = $('#lib-type').value;
         await api('/api/admin/libraries', { method: 'POST', body: JSON.stringify(payload) });
-        toast('已添加媒体库');
+        toast('已添加媒体库，正在后台自动扫描并刮削元数据…');
       }
       $('#lib-modal').classList.add('hidden');
       if (typeof libModalOnDone === 'function') libModalOnDone();
@@ -447,5 +867,6 @@
     refreshSidebar: renderSidebar,
     reloadCurrent: () => renderRoute(currentHash),
     openLibModal,
+    triggerRematchSearch: null,
   };
 })();

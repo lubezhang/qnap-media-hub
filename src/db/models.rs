@@ -25,6 +25,46 @@ pub struct TokenRecord {
     pub created_at: String,
 }
 
+fn default_agent() -> String {
+    "auto".to_string()
+}
+
+fn default_plex_metadata_url() -> String {
+    "https://metadata.provider.plex.tv".to_string()
+}
+
+fn default_plex_country() -> String {
+    "CN".to_string()
+}
+
+fn default_plex_ratings_source() -> String {
+    "auto".to_string()
+}
+
+fn default_plex_show_ordering() -> String {
+    "tmdbAiring".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LibraryAgentPrefs {
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub show_ordering: String,
+    #[serde(default)]
+    pub ratings_source: String,
+    #[serde(default)]
+    pub use_original_title: Option<bool>,
+    #[serde(default)]
+    pub localized_artwork: Option<bool>,
+    #[serde(default)]
+    pub use_season_titles: Option<bool>,
+    #[serde(default)]
+    pub include_adult: Option<bool>,
+    #[serde(default)]
+    pub auto_collection_threshold: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryRecord {
     pub id: String,
@@ -39,6 +79,10 @@ pub struct LibraryRecord {
     pub auto_collections: bool,
     #[serde(default)]
     pub hidden_from_home: bool,
+    #[serde(default = "default_agent")]
+    pub agent: String,
+    #[serde(default)]
+    pub agent_prefs: LibraryAgentPrefs,
     pub created_at: String,
 }
 
@@ -90,6 +134,8 @@ pub struct MediaItemRecord {
     pub episode_number: Option<i32>,
     pub tmdb_id: Option<String>,
     pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub plex_guid: Option<String>,
     pub metadata_locked: bool,
     pub genres: Vec<String>,
     pub people: Vec<PersonEntry>,
@@ -527,6 +573,26 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub enable_public_fallback: bool,
 
+    // Plex 默认刮削服务（tv.plex.agents.movie / tv.plex.agents.series → tv.plex.provider.metadata）
+    #[serde(default = "default_true")]
+    pub plex_metadata_enabled: bool,
+    #[serde(default = "default_plex_metadata_url")]
+    pub plex_metadata_url: String,
+    #[serde(default)]
+    pub plex_metadata_token: String,
+    #[serde(default = "default_plex_country")]
+    pub plex_metadata_country: String,
+    #[serde(default = "default_plex_ratings_source")]
+    pub plex_ratings_source: String,
+    #[serde(default = "default_plex_show_ordering")]
+    pub plex_show_ordering: String,
+    #[serde(default)]
+    pub plex_use_original_title: bool,
+    #[serde(default = "default_true")]
+    pub plex_localized_artwork: bool,
+    #[serde(default)]
+    pub plex_include_adult: bool,
+
     // 在线字幕搜索（留空时自动启用免 Key 的迅雷 / 射手 / SubtitleCat 源）
     #[serde(default)]
     pub opensubtitles_api_key: String,
@@ -616,6 +682,15 @@ impl Default for AppSettings {
             webhooks_enabled: true,
             prefer_local_assets: true,
             enable_public_fallback: true,
+            plex_metadata_enabled: true,
+            plex_metadata_url: default_plex_metadata_url(),
+            plex_metadata_token: String::new(),
+            plex_metadata_country: default_plex_country(),
+            plex_ratings_source: default_plex_ratings_source(),
+            plex_show_ordering: default_plex_show_ordering(),
+            plex_use_original_title: false,
+            plex_localized_artwork: true,
+            plex_include_adult: false,
             opensubtitles_api_key: String::new(),
             assrt_token: String::new(),
             default_audio_language: default_short_lang(),

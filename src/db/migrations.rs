@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::db::now_iso;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 5;
+pub const LATEST_SCHEMA_VERSION: i32 = 6;
 
 pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -47,6 +47,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     }
     if current_version < 5 {
         migrate_v5(conn)?;
+    }
+    if current_version < 6 {
+        migrate_v6(conn)?;
     }
     Ok(())
 }
@@ -315,6 +318,31 @@ CREATE INDEX IF NOT EXISTS idx_user_stream_prefs_file ON user_media_stream_prefs
 
     tx.commit()
         .map_err(|e| format!("提交 v5 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+fn migrate_v6(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 v6 迁移事务失败: {e}"))?;
+
+    for (col, ddl) in [
+        ("agent", "TEXT NOT NULL DEFAULT 'auto'"),
+        ("agent_prefs_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ] {
+        add_column_if_missing(&tx, "libraries", col, ddl)?;
+    }
+
+    add_column_if_missing(&tx, "media_items", "plex_guid", "TEXT")?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v6 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v6 迁移事务失败: {e}"))?;
     Ok(())
 }
 

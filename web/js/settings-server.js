@@ -5,13 +5,17 @@
     return `<button class="btn small ${state.showAdvanced ? 'primary' : ''}" id="toggle-adv-btn">${state.showAdvanced ? '隐藏高级' : '显示高级'}</button>`;
   }
 
-  function bindAdvToggle(root, rerender) {
+  function bindAdvToggle(root) {
     const b = $('#toggle-adv-btn', root);
     if (b) {
       b.onclick = () => {
         state.showAdvanced = !state.showAdvanced;
         localStorage.setItem('qnap_infuse_adv', state.showAdvanced ? '1' : '0');
-        rerender();
+        b.classList.toggle('primary', state.showAdvanced);
+        b.textContent = state.showAdvanced ? '隐藏高级' : '显示高级';
+        root.querySelectorAll('.card').forEach((card) => {
+          card.classList.toggle('show-advanced', state.showAdvanced);
+        });
       };
     }
   }
@@ -19,6 +23,7 @@
   async function savePatch(current, patch) {
     const merged = Object.assign({}, current, patch);
     const saved = await api('/api/admin/settings', { method: 'PUT', body: JSON.stringify(merged) });
+    if (saved && typeof saved === 'object') Object.assign(current, saved);
     if (saved.friendly_name && saved.friendly_name.trim()) {
       state.serverName = saved.friendly_name.trim();
       const el = $('#topbar-server-name');
@@ -120,8 +125,62 @@
 
   async function renderAgents(root) {
     const s = await api('/api/admin/settings');
-    settingShell(root, '元数据代理', '免 Key 元数据代签代理（复刻 Plex /services/tmdb 同构模式）、TMDB API 与本地 NFO 优先级', `
-      <div id="agent-test-box" class="notice info">优先级：本地 NFO/海报 → 自建元数据代理（免 Key） → TMDB API v3 → 公共兜底刮削。</div>
+    const rs = s.plex_ratings_source || 'auto';
+    const so = s.plex_show_ordering || 'tmdbAiring';
+    settingShell(root, '元数据代理', 'Plex 默认刮削服务（Plex Movie / Plex Series）、免 Key 元数据代签代理、TMDB API 与本地 NFO 优先级', `
+      <div id="agent-test-box" class="notice info">优先级：本地 NFO/海报 → Plex 默认刮削（已配置 Token/提供端） → 自建元数据代理（免 Key） → TMDB API v3 → 公共兜底刮削。</div>
+      <div class="setting-group-head" style="margin:12px 0 6px;font-weight:600;color:var(--accent)">Plex 默认刮削服务（Plex Movie / Plex Series）</div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>启用 Plex 默认刮削服务</strong><div class="muted small">对接 <code>tv.plex.provider.metadata</code> 自描述协议（仅支持自有 Token 或兼容提供端，未配置时自动平滑回退）</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-plex-en" ${s.plex_metadata_enabled !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>Plex Metadata Token</strong><div class="muted small">填写自有 <code>X-Plex-Token</code>；留空时自动回退下方代理 / TMDB / 公开源</div></div>
+        <div class="setting-control"><input type="password" id="s-plex-tok" value="${escapeHtml(s.plex_metadata_token || '')}" placeholder="可选，自有 X-Plex-Token"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>Plex Metadata Provider URL</strong><div class="muted small">默认官方地址 <code>https://metadata.provider.plex.tv</code>，也可填写自建兼容提供端（自定义地址允许无 Token）</div></div>
+        <div class="setting-control"><input id="s-plex-url" value="${escapeHtml(s.plex_metadata_url || 'https://metadata.provider.plex.tv')}" placeholder="https://metadata.provider.plex.tv"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>默认国家/地区 (X-Plex-Country)</strong><div class="muted small">如 CN / US / JP / HK / TW</div></div>
+        <div class="setting-control narrow"><input id="s-plex-country" value="${escapeHtml(s.plex_metadata_country || 'CN')}" placeholder="CN"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>默认评分来源</strong><div class="muted small">按 Plex <code>ratingsSource</code> 优先级选取影片评分</div></div>
+        <div class="setting-control narrow">
+          <select id="s-plex-ratings">
+            <option value="auto" ${rs === 'auto' ? 'selected' : ''}>自动 (auto)</option>
+            <option value="imdb" ${rs === 'imdb' ? 'selected' : ''}>IMDb</option>
+            <option value="rottentomatoes" ${rs === 'rottentomatoes' ? 'selected' : ''}>烂番茄 (Rotten Tomatoes)</option>
+            <option value="tmdb" ${rs === 'tmdb' ? 'selected' : ''}>TMDB</option>
+          </select>
+        </div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>默认剧集排序 (showOrdering)</strong><div class="muted small">传递给 metadata provider 的 <code>episodeOrder</code></div></div>
+        <div class="setting-control narrow">
+          <select id="s-plex-ordering">
+            <option value="tmdbAiring" ${so === 'tmdbAiring' ? 'selected' : ''}>TMDB 播出顺序</option>
+            <option value="tvdbAiring" ${so === 'tvdbAiring' ? 'selected' : ''}>TVDB 播出顺序</option>
+            <option value="tvdbDvd" ${so === 'tvdbDvd' ? 'selected' : ''}>TVDB DVD 顺序</option>
+            <option value="tvdbAbsolute" ${so === 'tvdbAbsolute' ? 'selected' : ''}>TVDB 绝对集号</option>
+          </select>
+        </div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>使用原始片名</strong><div class="muted small">优先展示影片原语种标题（<code>useOriginalTitle</code>）</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-plex-orig-title" ${s.plex_use_original_title ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>优先本地化海报/背景</strong><div class="muted small">按语言偏好挑选本地化海报与背景图（<code>localizedArtwork</code>）</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-plex-loc-art" ${s.plex_localized_artwork !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>包含成人内容</strong><div class="muted small">搜索匹配时是否包含成人条目（<code>includeAdultContent</code>）</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-plex-adult" ${s.plex_include_adult ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-group-head" style="margin:18px 0 6px;font-weight:600;color:var(--muted)">回退刮削源与字幕服务</div>
       <div class="setting-row">
         <div class="setting-info"><strong>元数据代理地址</strong><div class="muted small">如 Cloudflare Worker 或自建 VPS 代理（留空则走下方 TMDB 或公共兜底）</div></div>
         <div class="setting-control"><input id="s-proxy-url" value="${escapeHtml(s.metadata_proxy_url || '')}" placeholder="https://your-worker.workers.dev"></div>
@@ -161,31 +220,45 @@
       <div class="setting-row">
         <div class="setting-info"><strong>伪射手 Assrt Token（可选）</strong><div class="muted small">配置后可额外检索国内中文字幕聚合库</div></div>
         <div class="setting-control"><input type="password" id="s-assrt-tok" value="${escapeHtml(s.assrt_token || '')}" placeholder="可选，在 assrt.net 获取"></div>
-      </div>`, { extraHead: `<button type="button" class="btn small" id="btn-test-agent">测试代理连通</button>` });
-    bindAdvToggle(root, () => renderAgents(root));
-    $('#btn-test-agent', root).onclick = async () => {
+      </div>`, { extraHead: `<div class="inline-controls"><button type="button" class="btn small" id="btn-test-plex">测试 Plex 刮削</button><button type="button" class="btn small" id="btn-test-agent">测试代理连通</button></div>` });
+    bindAdvToggle(root);
+    const collectPatch = () => ({
+      plex_metadata_enabled: $('#s-plex-en', root).checked,
+      plex_metadata_token: $('#s-plex-tok', root).value.trim(),
+      plex_metadata_url: $('#s-plex-url', root).value.trim() || 'https://metadata.provider.plex.tv',
+      plex_metadata_country: ($('#s-plex-country', root).value.trim() || 'CN').toUpperCase(),
+      plex_ratings_source: $('#s-plex-ratings', root).value || 'auto',
+      plex_show_ordering: $('#s-plex-ordering', root).value || 'tmdbAiring',
+      plex_use_original_title: $('#s-plex-orig-title', root).checked,
+      plex_localized_artwork: $('#s-plex-loc-art', root).checked,
+      plex_include_adult: $('#s-plex-adult', root).checked,
+      metadata_proxy_url: $('#s-proxy-url', root).value.trim(),
+      metadata_proxy_token: $('#s-proxy-tok', root).value.trim(),
+      tmdb_api_key: $('#s-tmdb-key', root).value.trim(),
+      language: $('#s-lang', root).value.trim() || 'zh-CN',
+      tmdb_api_base: $('#s-tmdb-api', root).value.trim() || 'https://api.themoviedb.org/3',
+      tmdb_image_base: $('#s-tmdb-img', root).value.trim() || 'https://image.tmdb.org/t/p',
+      prefer_local_assets: $('#s-local-assets', root).checked,
+      enable_public_fallback: $('#s-pub-fb', root).checked,
+      opensubtitles_api_key: $('#s-os-key', root).value.trim(),
+      assrt_token: $('#s-assrt-tok', root).value.trim(),
+    });
+    const runAgentTest = async (url, pendingText) => {
       const box = $('#agent-test-box', root);
-      box.textContent = '正在测试连通性…';
+      box.className = 'notice info';
+      box.textContent = pendingText;
       try {
-        const r = await api('/api/admin/network/test-agent', { method: 'POST' });
+        await savePatch(s, collectPatch());
+        const r = await api(url, { method: 'POST' });
         box.className = `notice ${r.ok ? 'ok' : ''}`;
         box.textContent = r.message || (r.ok ? '连通正常' : '连接失败');
-      } catch (e) { box.textContent = e.message; }
+      } catch (e) { box.className = 'notice'; box.textContent = e.message; }
     };
+    $('#btn-test-plex', root).onclick = () => runAgentTest('/api/admin/network/test-agent?target=plex', '正在保存配置并测试 Plex 默认刮削服务连通性…');
+    $('#btn-test-agent', root).onclick = () => runAgentTest('/api/admin/network/test-agent', '正在保存配置并测试代理连通性…');
     $('#srv-set-form', root).onsubmit = async (e) => {
       e.preventDefault();
-      await savePatch(s, {
-        metadata_proxy_url: $('#s-proxy-url', root).value.trim(),
-        metadata_proxy_token: $('#s-proxy-tok', root).value.trim(),
-        tmdb_api_key: $('#s-tmdb-key', root).value.trim(),
-        language: $('#s-lang', root).value.trim() || 'zh-CN',
-        tmdb_api_base: $('#s-tmdb-api', root).value.trim() || 'https://api.themoviedb.org/3',
-        tmdb_image_base: $('#s-tmdb-img', root).value.trim() || 'https://image.tmdb.org/t/p',
-        prefer_local_assets: $('#s-local-assets', root).checked,
-        enable_public_fallback: $('#s-pub-fb', root).checked,
-        opensubtitles_api_key: $('#s-os-key', root).value.trim(),
-        assrt_token: $('#s-assrt-tok', root).value.trim(),
-      });
+      await savePatch(s, collectPatch());
     };
   }
 

@@ -320,13 +320,19 @@
 
   function openFixMatchModal(item) {
     $('#rematch-item-id').value = item.id;
+    if ($('#rematch-library-id')) $('#rematch-library-id').value = item.library_id || '';
+    if ($('#rematch-search-agent')) $('#rematch-search-agent').value = 'auto';
     $('#rematch-title').textContent = `当前条目：${item.title}${item.year ? ` (${item.year})` : ''}`;
-    $('#rematch-tmdb-id').value = item.tmdb_id || item.imdb_id || '';
+    $('#rematch-tmdb-id').value = item.tmdb_id || item.imdb_id || item.plex_guid || '';
     $('#rematch-search-query').value = item.title || '';
     $('#rematch-search-year').value = item.year || '';
     $('#rematch-search-type').value = item.item_type === 'Series' ? 'tv' : 'movie';
-    $('#rematch-results').innerHTML = '<div class="muted small">点击「搜索候选」在线搜索匹配项。</div>';
     $('#rematch-modal').classList.remove('hidden');
+    if (item.title && item.title.trim()) {
+      window.QnapApp?.triggerRematchSearch?.();
+    } else {
+      $('#rematch-results').innerHTML = '<div class="muted small">请输入片名后点击「搜索候选」。</div>';
+    }
   }
 
   async function openAddToPlaylistModal(itemIds) {
@@ -640,9 +646,34 @@
               <input type="text" id="em-pref-sub" value="${escapeHtml(prefs.preferred_subtitle_language || '')}" placeholder="留空跟随用户全局设置">
             </label>
           </div>
+          <div class="form-row-2" style="margin-top:12px">
+            <label>条目刮削语言覆盖 (languageOverride)
+              <input type="text" id="em-pref-lang" value="${escapeHtml(prefs.languageOverride || prefs.language_override || '')}" placeholder="留空跟随媒体库（如 zh-CN / en-US / ja-JP）">
+            </label>
+            <label>使用原始片名 (useOriginalTitle)
+              <select id="em-pref-orig-title">
+                <option value="" ${prefs.useOriginalTitle == null && prefs.use_original_title == null ? 'selected' : ''}>跟随媒体库</option>
+                <option value="true" ${prefs.useOriginalTitle === true || prefs.use_original_title === true ? 'selected' : ''}>开启</option>
+                <option value="false" ${prefs.useOriginalTitle === false || prefs.use_original_title === false ? 'selected' : ''}>关闭</option>
+              </select>
+            </label>
+          </div>
+          ${item.item_type === 'Series' ? `
+            <div class="form-row-2" style="margin-top:12px">
+              <label>刮削分集排序 (showOrdering)
+                <select id="em-pref-show-ordering">
+                  <option value="" ${!(prefs.showOrdering || prefs.show_ordering) ? 'selected' : ''}>跟随媒体库</option>
+                  <option value="tmdbAiring" ${(prefs.showOrdering || prefs.show_ordering) === 'tmdbAiring' ? 'selected' : ''}>TMDB 播出顺序</option>
+                  <option value="tvdbAiring" ${(prefs.showOrdering || prefs.show_ordering) === 'tvdbAiring' ? 'selected' : ''}>TVDB 播出顺序</option>
+                  <option value="tvdbDvd" ${(prefs.showOrdering || prefs.show_ordering) === 'tvdbDvd' ? 'selected' : ''}>TVDB DVD 顺序</option>
+                  <option value="tvdbAbsolute" ${(prefs.showOrdering || prefs.show_ordering) === 'tvdbAbsolute' ? 'selected' : ''}>TVDB 绝对集号</option>
+                </select>
+              </label>
+              <div></div>
+            </div>` : ''}
           <div class="card" style="background:var(--bg);margin-top:12px">
             <div class="small muted">外部标识</div>
-            <div class="small" style="margin-top:4px">TMDB ID：<code>${escapeHtml(item.tmdb_id || '未匹配')}</code> · IMDb ID：<code>${escapeHtml(item.imdb_id || '未匹配')}</code></div>
+            <div class="small" style="margin-top:4px">Plex GUID：<code>${escapeHtml(item.plex_guid || '未匹配')}</code> · TMDB ID：<code>${escapeHtml(item.tmdb_id || '未匹配')}</code> · IMDb ID：<code>${escapeHtml(item.imdb_id || '未匹配')}</code></div>
             <div class="small muted" style="margin-top:6px">当前已锁定字段：<span id="em-locked-summary">${lockedSet.size ? escapeHtml(Array.from(lockedSet).join(', ')) : '无'}</span></div>
           </div>
         </div>
@@ -799,6 +830,17 @@
       };
       if ($('#em-pref-sort', body)) nextPrefs.episode_sorting = $('#em-pref-sort', body).value;
       if ($('#em-pref-season', body)) nextPrefs.season_display = $('#em-pref-season', body).value;
+      const langOv = $('#em-pref-lang', body)?.value.trim() || '';
+      if (langOv) { nextPrefs.languageOverride = langOv; } else { delete nextPrefs.languageOverride; delete nextPrefs.language_override; }
+      const origOv = $('#em-pref-orig-title', body)?.value || '';
+      if (origOv === 'true') nextPrefs.useOriginalTitle = true;
+      else if (origOv === 'false') nextPrefs.useOriginalTitle = false;
+      else { delete nextPrefs.useOriginalTitle; delete nextPrefs.use_original_title; }
+      if ($('#em-pref-show-ordering', body)) {
+        const soOv = $('#em-pref-show-ordering', body).value;
+        if (soOv) nextPrefs.showOrdering = soOv;
+        else { delete nextPrefs.showOrdering; delete nextPrefs.show_ordering; }
+      }
 
       try {
         await api(`/api/admin/media/${encodeURIComponent(item.id)}`, {

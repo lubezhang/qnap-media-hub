@@ -4,6 +4,7 @@ pub mod log_capture;
 pub mod metadata_proxy;
 pub mod nfo;
 pub mod parser;
+pub mod plex_agent;
 pub mod plexignore;
 pub mod plexmatch;
 pub mod probe;

@@ -470,6 +470,47 @@ pub async fn get_dashboard(
     .into_response()
 }
 
+pub async fn get_activity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let active_sessions = state.sessions.list_active();
+    let recent_jobs = state.db.list_recent_scan_jobs(6).unwrap_or_default();
+    let running_jobs: Vec<_> = recent_jobs
+        .iter()
+        .filter(|j| j.status == "running")
+        .cloned()
+        .collect();
+    let recent_alerts = state.db.list_alerts(None, None, 8).unwrap_or_default();
+    let error_alerts_count = recent_alerts
+        .iter()
+        .filter(|a| a.level == "error")
+        .count();
+    let warn_alerts_count = recent_alerts
+        .iter()
+        .filter(|a| a.level == "warn")
+        .count();
+
+    Json(json!({
+        "server_name": state.effective_server_name(),
+        "active_sessions": active_sessions,
+        "running_jobs": running_jobs,
+        "recent_jobs": recent_jobs,
+        "recent_alerts": recent_alerts,
+        "error_alerts_count": error_alerts_count,
+        "warn_alerts_count": warn_alerts_count,
+    }))
+    .into_response()
+}
+
 pub async fn terminate_session(
     State(state): State<AppState>,
     AxumPath(session_key): AxumPath<String>,
@@ -1051,6 +1092,54 @@ pub async fn test_agent(
         return r;
     }
     let settings = state.db.get_settings().unwrap_or_default();
+    let target = query
+        .get("target")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // 若指定测试 Plex 默认刮削服务，或默认模式下已配置 Plex Token / 自定义提供端地址
+    let machine_id = state.db.get_or_create_machine_id();
+    let plex_client =
+        crate::core::plex_agent::PlexAgentClient::from_settings(&settings, None, None, &machine_id);
+    let should_test_plex = target == "plex" || (target.is_empty() && plex_client.is_some());
+    if should_test_plex {
+        let Some(pc) = plex_client else {
+            return Json(json!({
+                "ok": false,
+                "provider": "plex_metadata",
+                "message": "请先启用 Plex 默认刮削服务，并填写自有 X-Plex-Token 或自定义兼容提供端地址"
+            }))
+            .into_response();
+        };
+        let started = Instant::now();
+        return match pc.discover().await {
+            Ok(f) => {
+                let ms = started.elapsed().as_millis();
+                Json(json!({
+                    "ok": true,
+                    "provider": "plex_metadata",
+                    "status": 200,
+                    "latency_ms": ms,
+                    "title": f.title,
+                    "identifier": f.identifier,
+                    "feature_count": f.feature_count,
+                    "message": format!(
+                        "Plex 默认刮削服务（{}）连通正常（{} 个 Feature，{} ms）",
+                        f.title, f.feature_count, ms
+                    )
+                }))
+                .into_response()
+            }
+            Err(e) => Json(json!({
+                "ok": false,
+                "provider": "plex_metadata",
+                "error": e,
+                "message": format!("Plex 默认刮削服务连接失败：{e}")
+            }))
+            .into_response(),
+        };
+    }
+
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
     if !settings.http_proxy.trim().is_empty() {
         if let Ok(p) = reqwest::Proxy::all(settings.http_proxy.trim()) {
@@ -1061,15 +1150,35 @@ pub async fn test_agent(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "无法初始化 HTTP 客户端");
     };
 
-    let (provider, test_url) = if !settings.metadata_proxy_url.trim().is_empty() {
+    let (provider, test_url) = if target == "proxy"
+        || (target.is_empty() && !settings.metadata_proxy_url.trim().is_empty())
+    {
+        if settings.metadata_proxy_url.trim().is_empty() {
+            return Json(json!({
+                "ok": false,
+                "provider": "metadata_proxy",
+                "message": "未配置元数据代理地址"
+            }))
+            .into_response();
+        }
         (
             "metadata_proxy",
             format!(
-                "{}/healthz",
+                "{}/health",
                 settings.metadata_proxy_url.trim().trim_end_matches('/')
             ),
         )
-    } else if !settings.tmdb_api_key.trim().is_empty() {
+    } else if target == "tmdb"
+        || (target.is_empty() && !settings.tmdb_api_key.trim().is_empty())
+    {
+        if settings.tmdb_api_key.trim().is_empty() {
+            return Json(json!({
+                "ok": false,
+                "provider": "tmdb",
+                "message": "未配置 TMDB API Key"
+            }))
+            .into_response();
+        }
         (
             "tmdb",
             format!(

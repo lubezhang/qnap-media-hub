@@ -193,7 +193,15 @@ fn rotate_file(path: &PathBuf, keep: usize) {
 
 fn redact_secrets(msg: &str) -> String {
     let mut out = msg.to_string();
-    for key in ["password=", "pw=", "token=", "X-Plex-Token=", "X-Emby-Token=", "api_key="] {
+    for key in [
+        "password=",
+        "pw=",
+        "token=",
+        "X-Plex-Token=",
+        "X-Emby-Token=",
+        "api_key=",
+        "plex_metadata_token=",
+    ] {
         if let Some(pos) = out.to_ascii_lowercase().find(&key.to_ascii_lowercase()) {
             let start = pos + key.len();
             let rest = &out[start..];

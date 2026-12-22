@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 
 use crate::api::{json_error, require_user, AppState, SERVER_VERSION};
 use crate::auth::{self, acl};
+use crate::core::events::ServerEvent;
+use crate::core::plex_agent::PlexAgentClient;
 use crate::core::public_meta::PublicMetadataClient;
 use crate::core::scanner;
 use crate::core::tmdb::TmdbClient;
@@ -182,6 +184,12 @@ pub struct CreateLibraryReq {
     pub auto_collections: bool,
     #[serde(default)]
     pub hidden_from_home: bool,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub agent_prefs: Option<crate::db::LibraryAgentPrefs>,
+    #[serde(default)]
+    pub auto_scan: bool,
 }
 
 #[derive(Deserialize)]
@@ -197,6 +205,12 @@ pub struct UpdateLibraryReq {
     pub auto_collections: bool,
     #[serde(default)]
     pub hidden_from_home: bool,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub agent_prefs: Option<crate::db::LibraryAgentPrefs>,
+    #[serde(default)]
+    pub auto_scan: bool,
 }
 
 fn default_true() -> bool {
@@ -225,7 +239,21 @@ pub async fn create_library(
     if req.name.trim().is_empty() || clean_paths.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "媒体库名称和路径不能为空");
     }
-    let lib = match state.db.create_library_ext(
+    let default_agent = if req.collection_type.eq_ignore_ascii_case("other")
+        || req.collection_type.eq_ignore_ascii_case("homevideos")
+    {
+        "tv.plex.agents.none"
+    } else {
+        "auto"
+    };
+    let agent = req
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_agent);
+    let agent_prefs = req.agent_prefs.unwrap_or_default();
+    let lib = match state.db.create_library_full(
         req.name.trim(),
         &req.collection_type,
         &clean_paths,
@@ -234,11 +262,36 @@ pub async fn create_library(
         req.language.as_deref(),
         req.auto_collections,
         req.hidden_from_home,
+        agent,
+        &agent_prefs,
     ) {
         Ok(l) => l,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
     let _ = state.watcher.reload(&state.db);
+    if req.auto_scan {
+        let db = state.db.clone();
+        let paths = state.paths.clone();
+        let probe = state.probe.clone();
+        let events = state.events.clone();
+        let lib_id = lib.id.clone();
+        tokio::spawn(async move {
+            let res = scanner::scan_library_with_probe(
+                &db,
+                &paths,
+                &lib_id,
+                Some(&probe),
+                Some(&events),
+            )
+            .await;
+            match res {
+                Ok(_) => events.publish(ServerEvent::LibraryUpdated {
+                    library_id: Some(lib_id),
+                }),
+                Err(e) => tracing::warn!(library_id = %lib_id, error = %e, "新建媒体库自动扫描刮削失败"),
+            }
+        });
+    }
     (StatusCode::CREATED, Json(lib)).into_response()
 }
 
@@ -265,7 +318,23 @@ pub async fn update_library(
     if req.name.trim().is_empty() || clean_paths.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "媒体库名称和路径不能为空");
     }
-    match state.db.update_library_ext(
+    let existing = match state.db.get_library(&id) {
+        Ok(Some(l)) => l,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "媒体库不存在"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    let agent = req
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&existing.agent);
+    let needs_rescan = req.auto_scan
+        && (existing.paths != clean_paths
+            || existing.agent != agent
+            || existing.language.as_deref() != req.language.as_deref());
+    let agent_prefs = req.agent_prefs.unwrap_or(existing.agent_prefs);
+    match state.db.update_library_full(
         &id,
         req.name.trim(),
         &clean_paths,
@@ -274,9 +343,34 @@ pub async fn update_library(
         req.language.as_deref(),
         req.auto_collections,
         req.hidden_from_home,
+        agent,
+        &agent_prefs,
     ) {
         Ok(Some(lib)) => {
             let _ = state.watcher.reload(&state.db);
+            if needs_rescan {
+                let db = state.db.clone();
+                let paths = state.paths.clone();
+                let probe = state.probe.clone();
+                let events = state.events.clone();
+                let lib_id = lib.id.clone();
+                tokio::spawn(async move {
+                    let res = scanner::scan_library_with_probe(
+                        &db,
+                        &paths,
+                        &lib_id,
+                        Some(&probe),
+                        Some(&events),
+                    )
+                    .await;
+                    match res {
+                        Ok(_) => events.publish(ServerEvent::LibraryUpdated {
+                            library_id: Some(lib_id),
+                        }),
+                        Err(e) => tracing::warn!(library_id = %lib_id, error = %e, "更新媒体库自动扫描刮削失败"),
+                    }
+                });
+            }
             Json(lib).into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "媒体库不存在"),
@@ -535,9 +629,44 @@ pub async fn rematch_media(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
+    let job_id = format!("rematch-{id}");
+    state.events.publish(ServerEvent::JobUpdate {
+        job_id: job_id.clone(),
+        job_type: "rematch".to_string(),
+        library_id: None,
+        status: "running".to_string(),
+        processed: 0,
+        total: 1,
+        detail: Some("正在匹配并拉取元数据".to_string()),
+    });
     match scanner::rematch_item_by_tmdb(&state.db, &state.paths, &id, req.tmdb_id.trim()).await {
-        Ok(item) => Json(item).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+        Ok(item) => {
+            state.events.publish(ServerEvent::JobUpdate {
+                job_id,
+                job_type: "rematch".to_string(),
+                library_id: Some(item.library_id.clone()),
+                status: "completed".to_string(),
+                processed: 1,
+                total: 1,
+                detail: Some(item.title.clone()),
+            });
+            state.events.publish(ServerEvent::LibraryUpdated {
+                library_id: Some(item.library_id.clone()),
+            });
+            Json(item).into_response()
+        }
+        Err(e) => {
+            state.events.publish(ServerEvent::JobUpdate {
+                job_id,
+                job_type: "rematch".to_string(),
+                library_id: None,
+                status: "failed".to_string(),
+                processed: 0,
+                total: 1,
+                detail: Some(e.clone()),
+            });
+            json_error(StatusCode::BAD_REQUEST, &e)
+        }
     }
 }
 
@@ -570,19 +699,86 @@ pub async fn search_tmdb(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
     let is_tv = media_type == "tv" || media_type == "series";
-    let res = if let Some(client) = TmdbClient::from_settings(&settings) {
-        if is_tv {
-            client.search_tv_scored(term, year).await
-        } else {
-            client.search_movies_scored(term, year).await
+    let agent_mode = query
+        .get("agent")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "auto".to_string());
+    let lib_opt = query
+        .get("library_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|lid| state.db.get_library(lid).ok().flatten());
+    let machine_id = state.db.get_or_create_machine_id();
+
+    let plex_client = PlexAgentClient::from_settings(&settings, lib_opt.as_ref(), None, &machine_id);
+    let tmdb_client = TmdbClient::from_settings(&settings);
+
+    let res = match agent_mode.as_str() {
+        "plex" | "tv.plex.agents.movie" | "tv.plex.agents.series" => {
+            let Some(pc) = plex_client else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "请先在「元数据代理」设置中填写 Plex 访问令牌 (X-Plex-Token) 或自定义提供端地址",
+                );
+            };
+            if is_tv {
+                pc.search_tv(term, year, None, None, true).await
+            } else {
+                pc.search_movies(term, year, None, None, None, true).await
+            }
         }
-    } else {
-        // 未配置 TMDB Key 或代理时，自动回退内置零 Key 公开聚合刮削器（开箱即用）
-        let pub_client = PublicMetadataClient::from_settings(&settings);
-        if is_tv {
-            pub_client.search_tv_scored(term, year).await
-        } else {
-            pub_client.search_movies_scored(term, year).await
+        "tmdb" => {
+            let Some(tc) = tmdb_client else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "请先配置 TMDB API Key 或元数据代签代理地址",
+                );
+            };
+            if is_tv {
+                tc.search_tv_scored(term, year).await
+            } else {
+                tc.search_movies_scored(term, year).await
+            }
+        }
+        "public" => {
+            let pub_client = PublicMetadataClient::from_settings(&settings);
+            if is_tv {
+                pub_client.search_tv_scored(term, year).await
+            } else {
+                pub_client.search_movies_scored(term, year).await
+            }
+        }
+        _ => {
+            // 智能级联：Plex 默认刮削服务（已配置时） → 自建代理/TMDB → 公开免 Key 聚合源
+            let mut plex_attempt: Option<Result<Vec<_>, String>> = None;
+            if let Some(ref pc) = plex_client {
+                let r = if is_tv {
+                    pc.search_tv(term, year, None, None, true).await
+                } else {
+                    pc.search_movies(term, year, None, None, None, true).await
+                };
+                if let Ok(ref list) = r {
+                    if !list.is_empty() {
+                        plex_attempt = Some(r);
+                    }
+                }
+            }
+            if let Some(r) = plex_attempt {
+                r
+            } else if let Some(client) = tmdb_client {
+                if is_tv {
+                    client.search_tv_scored(term, year).await
+                } else {
+                    client.search_movies_scored(term, year).await
+                }
+            } else {
+                let pub_client = PublicMetadataClient::from_settings(&settings);
+                if is_tv {
+                    pub_client.search_tv_scored(term, year).await
+                } else {
+                    pub_client.search_movies_scored(term, year).await
+                }
+            }
         }
     };
     match res {

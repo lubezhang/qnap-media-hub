@@ -58,11 +58,14 @@
       </div>
 
       <div class="topbar-right">
-        <button class="icon-btn activity-btn admin-only" id="topbar-activity-btn" title="活动与仪表盘">
-          <svg class="qi-icon lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 20 9 4 6 12 2 12"/></svg>
-          <span id="activity-dot" class="activity-dot hidden"></span>
-          <span id="activity-count" class="activity-count hidden">0</span>
-        </button>
+        <div class="activity-menu-wrap admin-only" id="activity-menu-wrap">
+          <button class="icon-btn activity-btn" id="topbar-activity-btn" title="活动与仪表盘" aria-haspopup="menu" aria-expanded="false">
+            <svg class="qi-icon lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 20 9 4 6 12 2 12"/></svg>
+            <span id="activity-dot" class="activity-dot hidden"></span>
+            <span id="activity-count" class="activity-count hidden">0</span>
+          </button>
+          <div id="activity-menu-dropdown" class="dropdown-menu activity-dropdown hidden" role="menu" aria-label="活动与仪表盘"></div>
+        </div>
         <button class="icon-btn" id="topbar-settings-btn" title="设置与管理">
           <svg class="qi-icon lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
         </button>
@@ -149,13 +152,81 @@
           <label>刮削语言（留空跟随全局）
             <input type="text" id="lib-language" placeholder="如 zh-CN / en-US">
           </label>
-          <div class="check-stack">
-            <label class="checkbox-row"><input type="checkbox" id="lib-prefer-nfo" checked> 优先本地 NFO 与海报</label>
-            <label class="checkbox-row"><input type="checkbox" id="lib-auto-col" checked> 自动生成合集</label>
-            <label class="checkbox-row"><input type="checkbox" id="lib-enable-watch"> 实时目录监听（默认关护盘）</label>
-            <label class="checkbox-row"><input type="checkbox" id="lib-hidden-home"> 从首页推荐隐藏</label>
-          </div>
+          <label>元数据代理
+            <select id="lib-agent"></select>
+          </label>
         </div>
+
+        <div class="check-stack" style="margin-top:6px">
+          <label class="checkbox-row"><input type="checkbox" id="lib-prefer-nfo" checked> 优先本地 NFO 与海报</label>
+          <label class="checkbox-row"><input type="checkbox" id="lib-auto-col" checked> 自动生成合集</label>
+          <label class="checkbox-row"><input type="checkbox" id="lib-enable-watch"> 实时目录监听（默认关护盘）</label>
+          <label class="checkbox-row"><input type="checkbox" id="lib-hidden-home"> 从首页推荐隐藏</label>
+        </div>
+
+        <details class="adv-details" id="lib-agent-adv">
+          <summary>高级代理偏好（Plex / 元数据）</summary>
+          <div class="form-row-2" style="margin-top:10px">
+            <label>国家/地区（留空跟随全局）
+              <input type="text" id="lib-pref-country" placeholder="如 CN / US / JP">
+            </label>
+            <label>评分来源
+              <select id="lib-pref-ratings">
+                <option value="">跟随全局</option>
+                <option value="auto">自动 (auto)</option>
+                <option value="imdb">IMDb</option>
+                <option value="rottentomatoes">烂番茄</option>
+                <option value="tmdb">TMDB</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-row-2" style="margin-top:8px">
+            <label>剧集排序 (showOrdering)
+              <select id="lib-pref-ordering">
+                <option value="">跟随全局</option>
+                <option value="tmdbAiring">TMDB 播出顺序</option>
+                <option value="tvdbAiring">TVDB 播出顺序</option>
+                <option value="tvdbDvd">TVDB DVD 顺序</option>
+                <option value="tvdbAbsolute">TVDB 绝对集号</option>
+              </select>
+            </label>
+            <label>最小自动合集数量（0 跟随自动）
+              <input type="number" id="lib-pref-col-threshold" min="0" max="50" value="0">
+            </label>
+          </div>
+          <div class="form-row-2" style="margin-top:8px">
+            <label>使用原始片名
+              <select id="lib-pref-orig-title">
+                <option value="">跟随全局</option>
+                <option value="true">开启</option>
+                <option value="false">关闭</option>
+              </select>
+            </label>
+            <label>优先本地化海报/背景
+              <select id="lib-pref-loc-art">
+                <option value="">跟随全局</option>
+                <option value="true">开启</option>
+                <option value="false">关闭</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-row-2" style="margin-top:8px">
+            <label>使用季标题
+              <select id="lib-pref-season-titles">
+                <option value="">跟随默认（开启）</option>
+                <option value="true">开启</option>
+                <option value="false">关闭</option>
+              </select>
+            </label>
+            <label>包含成人内容
+              <select id="lib-pref-adult">
+                <option value="">跟随全局</option>
+                <option value="true">开启</option>
+                <option value="false">关闭</option>
+              </select>
+            </label>
+          </div>
+        </details>
 
         <div class="actions end">
           <button type="button" class="btn" id="cancel-lib-modal">取消</button>
@@ -185,6 +256,7 @@
       </div>
       <p class="muted small" id="rematch-title" style="margin:0 0 12px"></p>
       <input type="hidden" id="rematch-item-id">
+      <input type="hidden" id="rematch-library-id">
       <form id="rematch-search-form" class="rematch-search-form">
         <div class="rematch-search-row">
           <input type="text" id="rematch-search-query" placeholder="输入片名或剧名搜索…" required>
@@ -193,6 +265,12 @@
             <option value="movie">电影</option>
             <option value="tv">剧集</option>
           </select>
+          <select id="rematch-search-agent">
+            <option value="auto">自动</option>
+            <option value="plex">Plex</option>
+            <option value="tmdb">TMDB</option>
+            <option value="public">公开源</option>
+          </select>
           <button type="submit" class="btn primary" id="rematch-search-btn">搜索候选</button>
         </div>
       </form>
@@ -200,7 +278,7 @@
       <div class="rematch-divider"><span>或手动指定 ID</span></div>
       <form id="rematch-form">
         <div class="rematch-manual-row">
-          <input type="text" id="rematch-tmdb-id" placeholder="例如：27205（TMDB ID）或 tt10627720（IMDb ID）" required>
+          <input type="text" id="rematch-tmdb-id" placeholder="例如：27205、tt10627720 或 plex:movie:5d776b..." required>
           <button type="button" class="btn" id="cancel-rematch-modal">取消</button>
           <button type="submit" class="btn primary">绑定并锁定</button>
         </div>

@@ -181,6 +181,7 @@ impl PublicMetadataClient {
                     overview: it.s.filter(|s| !s.trim().is_empty()).map(|s| format!("主演：{s}")),
                     poster_url: it.i.and_then(|img| img.image_url).map(|u| imdb_thumb_url(&u)),
                     score,
+                    source: Some("public".to_string()),
                 };
                 match best_by_id.get(&encoded_id) {
                     Some(prev) if prev.score >= cand.score => {}
@@ -374,8 +375,11 @@ impl PublicMetadataClient {
         Ok(TmdbMetadata {
             tmdb_id: format!("imdb:{tt_id}"),
             imdb_id: Some(tt_id),
+            plex_guid: None,
             title,
             original_title,
+            tagline: None,
+            content_rating: None,
             overview,
             premiere_date: premiere_date.or_else(|| year.map(|y| format!("{y}-01-01"))),
             year,
@@ -386,6 +390,9 @@ impl PublicMetadataClient {
             people,
             poster_path,
             backdrop_path: None,
+            logo_path: None,
+            artwork_posters: Vec::new(),
+            artwork_backdrops: Vec::new(),
             collection_id: None,
             collection_name: None,
             collection_poster_path: None,
@@ -460,6 +467,7 @@ impl PublicMetadataClient {
                     overview,
                     poster_url,
                     score,
+                    source: Some("public".to_string()),
                 };
                 match best_by_id.get(&tid) {
                     Some(prev) if prev.score >= cand.score => {}
@@ -502,6 +510,7 @@ impl PublicMetadataClient {
                         overview: it.s.filter(|s| !s.trim().is_empty()).map(|s| format!("主演：{s}")),
                         poster_url: it.i.and_then(|img| img.image_url).map(|u| imdb_thumb_url(&u)),
                         score,
+                        source: Some("public".to_string()),
                     };
                     best_by_id.entry(tid).or_insert(cand);
                 }
@@ -716,8 +725,11 @@ impl PublicMetadataClient {
         Ok(TmdbMetadata {
             tmdb_id: format!("tvmaze:{show_id}"),
             imdb_id,
+            plex_guid: None,
             title,
             original_title,
+            tagline: None,
+            content_rating: None,
             overview,
             premiere_date: s.premiered,
             year,
@@ -728,6 +740,9 @@ impl PublicMetadataClient {
             people,
             poster_path,
             backdrop_path: None,
+            logo_path: None,
+            artwork_posters: Vec::new(),
+            artwork_backdrops: Vec::new(),
             collection_id: None,
             collection_name: None,
             collection_poster_path: None,

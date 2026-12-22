@@ -270,6 +270,7 @@ fn plex_router() -> Router<AppState> {
             "/library/parts/{part_id}/subtitles",
             post(plex::routes::part_upload_subtitle),
         )
+        .route("/system/agents", get(plex::routes::system_agents))
         .route(
             "/library/metadata/{id}/children",
             get(plex::routes::metadata_children),
@@ -405,6 +406,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/admin/media/{id}/probe", post(admin::probe_media))
         .route("/api/admin/media/{id}/rematch", post(admin::rematch_media))
         .route("/api/admin/tmdb/search", get(admin::search_tmdb))
+        .route("/api/admin/metadata/search", get(admin::search_tmdb))
         .route(
             "/api/admin/users",
             get(admin::list_users).post(admin::create_user),
@@ -485,6 +487,7 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route("/api/admin/webhooks/{id}/test", post(admin_ext::test_webhook))
         .route("/api/admin/dashboard", get(admin_ext::get_dashboard))
+        .route("/api/admin/activity", get(admin_ext::get_activity))
         .route(
             "/api/admin/sessions/{session_key}",
             delete(admin_ext::terminate_session),

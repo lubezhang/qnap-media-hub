@@ -1,6 +1,22 @@
 (() => {
   const { $, escapeHtml, toast, formatBytes, formatTime, api, downloadFile, state, libTypeLabel, libTypeIcon } = window.QI;
 
+  function libAgentBadge(agent, collectionType) {
+    const a = String(agent || '').toLowerCase();
+    const map = {
+      'tv.plex.agents.movie': 'Plex Movie',
+      'tv.plex.agents.series': 'Plex Series',
+      'tv.plex.agents.localmedia': '本地媒体',
+      'tv.plex.agents.none': '个人媒体',
+      tmdb: 'TMDB',
+      public: '公开源',
+    };
+    if (map[a]) return map[a];
+    if (collectionType === 'tvshows') return 'Plex Series';
+    if (collectionType === 'other') return '个人媒体';
+    return 'Plex Movie';
+  }
+
   async function renderManageLibraries(root) {
     const libs = await api('/api/admin/libraries');
     state.libraries = libs;
@@ -24,6 +40,7 @@
               <div>
                 <strong class="heading-with-icon">${libTypeIcon(l.collection_type)} ${escapeHtml(l.name)}</strong>
                 <span class="badge">${libTypeLabel(l.collection_type)}</span>
+                <span class="badge info">${escapeHtml(libAgentBadge(l.agent, l.collection_type))}</span>
                 ${l.enable_watch ? '<span class="badge ok">监听中</span>' : ''}
                 ${l.hidden_from_home ? '<span class="badge">首页隐藏</span>' : ''}
                 ${l.language ? `<span class="badge info">${escapeHtml(l.language)}</span>` : ''}

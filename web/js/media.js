@@ -16,7 +16,8 @@
   }
 
   function renderPosterCard(item, extraBtnHtml = '') {
-    const imgUrl = `/Items/${encodeURIComponent(item.id)}/Images/Primary`;
+    const ver = item.updated_at ? `?v=${encodeURIComponent(item.updated_at)}` : '';
+    const imgUrl = `/Items/${encodeURIComponent(item.id)}/Images/Primary${ver}`;
     const badge = posterBadgeText(item);
     const pct = item.user_data?.played_percentage || 0;
     const isSeries = item.item_type === 'Series' || item.item_type === 'Season';

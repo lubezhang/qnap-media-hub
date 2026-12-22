@@ -163,8 +163,10 @@
               state.alertListeners.forEach((fn) => fn(ev));
             } else if (ev.kind === 'job_update' || ev.kind === 'scan_progress') {
               if (ev.status === 'running') state.activeJobs = Math.max(1, state.activeJobs);
-              else if (ev.status === 'completed') state.activeJobs = Math.max(0, state.activeJobs - 1);
+              else if (ev.status === 'completed' || ev.status === 'failed') state.activeJobs = Math.max(0, state.activeJobs - 1);
               updateActivityIndicator();
+              state.jobListeners.forEach((fn) => fn(ev));
+            } else if (ev.kind === 'library_updated') {
               state.jobListeners.forEach((fn) => fn(ev));
             } else if (ev.kind === 'playback_state' || ev.kind === 'session_terminated') {
               state.sessionListeners.forEach((fn) => fn(ev));

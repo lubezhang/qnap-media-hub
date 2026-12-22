@@ -373,6 +373,41 @@ impl Database {
         auto_collections: bool,
         hidden_from_home: bool,
     ) -> Result<LibraryRecord, String> {
+        let default_agent = if collection_type.eq_ignore_ascii_case("other")
+            || collection_type.eq_ignore_ascii_case("homevideos")
+        {
+            "tv.plex.agents.none"
+        } else {
+            "auto"
+        };
+        self.create_library_full(
+            name,
+            collection_type,
+            paths,
+            prefer_nfo,
+            enable_watch,
+            language,
+            auto_collections,
+            hidden_from_home,
+            default_agent,
+            &LibraryAgentPrefs::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_library_full(
+        &self,
+        name: &str,
+        collection_type: &str,
+        paths: &[String],
+        prefer_nfo: bool,
+        enable_watch: bool,
+        language: Option<&str>,
+        auto_collections: bool,
+        hidden_from_home: bool,
+        agent: &str,
+        agent_prefs: &LibraryAgentPrefs,
+    ) -> Result<LibraryRecord, String> {
         let ctype = if collection_type.eq_ignore_ascii_case("tvshows")
             || collection_type.eq_ignore_ascii_case("series")
             || collection_type.eq_ignore_ascii_case("show")
@@ -389,10 +424,24 @@ impl Database {
         let created_at = now_iso();
         let paths_json = serde_json::to_string(paths).map_err(|e| e.to_string())?;
         let lang = language.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let clean_agent = {
+            let trimmed = agent.trim();
+            if trimmed.is_empty() {
+                if ctype == "other" {
+                    "tv.plex.agents.none".to_string()
+                } else {
+                    "auto".to_string()
+                }
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let agent_prefs_json =
+            serde_json::to_string(agent_prefs).unwrap_or_else(|_| "{}".to_string());
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         conn.execute(
-            "INSERT INTO libraries (id, name, collection_type, paths_json, prefer_nfo, enable_watch, language, auto_collections, hidden_from_home, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO libraries (id, name, collection_type, paths_json, prefer_nfo, enable_watch, language, auto_collections, hidden_from_home, agent, agent_prefs_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 name,
@@ -403,6 +452,8 @@ impl Database {
                 lang,
                 auto_collections as i32,
                 hidden_from_home as i32,
+                clean_agent,
+                agent_prefs_json,
                 created_at
             ],
         )
@@ -417,6 +468,8 @@ impl Database {
             language: lang,
             auto_collections,
             hidden_from_home,
+            agent: clean_agent,
+            agent_prefs: agent_prefs.clone(),
             created_at,
         })
     }
@@ -426,7 +479,8 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, collection_type, paths_json, prefer_nfo, enable_watch,
-                        language, COALESCE(auto_collections, 1), COALESCE(hidden_from_home, 0), created_at
+                        language, COALESCE(auto_collections, 1), COALESCE(hidden_from_home, 0),
+                        COALESCE(agent, 'auto'), COALESCE(agent_prefs_json, '{}'), created_at
                  FROM libraries ORDER BY created_at",
             )
             .map_err(|e| e.to_string())?;
@@ -440,7 +494,8 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         conn.query_row(
             "SELECT id, name, collection_type, paths_json, prefer_nfo, enable_watch,
-                    language, COALESCE(auto_collections, 1), COALESCE(hidden_from_home, 0), created_at
+                    language, COALESCE(auto_collections, 1), COALESCE(hidden_from_home, 0),
+                    COALESCE(agent, 'auto'), COALESCE(agent_prefs_json, '{}'), created_at
              FROM libraries WHERE id = ?1",
             params![id],
             row_to_library,
@@ -485,14 +540,53 @@ impl Database {
         auto_collections: bool,
         hidden_from_home: bool,
     ) -> Result<Option<LibraryRecord>, String> {
+        let existing = self.get_library(id)?;
+        let Some(lib) = existing else {
+            return Ok(None);
+        };
+        self.update_library_full(
+            id,
+            name,
+            paths,
+            prefer_nfo,
+            enable_watch,
+            language,
+            auto_collections,
+            hidden_from_home,
+            &lib.agent,
+            &lib.agent_prefs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_library_full(
+        &self,
+        id: &str,
+        name: &str,
+        paths: &[String],
+        prefer_nfo: bool,
+        enable_watch: bool,
+        language: Option<&str>,
+        auto_collections: bool,
+        hidden_from_home: bool,
+        agent: &str,
+        agent_prefs: &LibraryAgentPrefs,
+    ) -> Result<Option<LibraryRecord>, String> {
         let paths_json = serde_json::to_string(paths).map_err(|e| e.to_string())?;
         let lang = language.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let clean_agent = {
+            let t = agent.trim();
+            if t.is_empty() { "auto".to_string() } else { t.to_string() }
+        };
+        let agent_prefs_json =
+            serde_json::to_string(agent_prefs).unwrap_or_else(|_| "{}".to_string());
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let changed = conn
             .execute(
                 "UPDATE libraries SET name = ?1, paths_json = ?2, prefer_nfo = ?3, enable_watch = ?4,
-                        language = ?5, auto_collections = ?6, hidden_from_home = ?7
-                 WHERE id = ?8",
+                        language = ?5, auto_collections = ?6, hidden_from_home = ?7,
+                        agent = ?8, agent_prefs_json = ?9
+                 WHERE id = ?10",
                 params![
                     name,
                     paths_json,
@@ -501,6 +595,8 @@ impl Database {
                     lang,
                     auto_collections as i32,
                     hidden_from_home as i32,
+                    clean_agent,
+                    agent_prefs_json,
                     id
                 ],
             )
@@ -538,15 +634,15 @@ impl Database {
             "INSERT INTO media_items (
                 id, library_id, parent_id, series_id, item_type, title, original_title, sort_title,
                 year, overview, premiere_date, runtime_ticks, rating, season_number, episode_number,
-                tmdb_id, imdb_id, metadata_locked, genres_json, people_json, studios_json,
+                tmdb_id, imdb_id, plex_guid, metadata_locked, genres_json, people_json, studios_json,
                 image_paths_json, trashed_at, tagline, content_rating,
                 locked_fields_json, labels_json, item_prefs_json, date_added, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25,
-                ?26, ?27, ?28, ?29, ?30
+                ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26,
+                ?27, ?28, ?29, ?30, ?31
              )
              ON CONFLICT(id) DO UPDATE SET
                 parent_id = excluded.parent_id,
@@ -563,6 +659,7 @@ impl Database {
                 episode_number = COALESCE(excluded.episode_number, media_items.episode_number),
                 tmdb_id = CASE WHEN media_items.metadata_locked = 1 THEN media_items.tmdb_id ELSE COALESCE(excluded.tmdb_id, media_items.tmdb_id) END,
                 imdb_id = CASE WHEN media_items.metadata_locked = 1 THEN media_items.imdb_id ELSE COALESCE(excluded.imdb_id, media_items.imdb_id) END,
+                plex_guid = CASE WHEN media_items.metadata_locked = 1 THEN media_items.plex_guid ELSE COALESCE(excluded.plex_guid, media_items.plex_guid) END,
                 genres_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"genres\"') > 0 THEN media_items.genres_json ELSE excluded.genres_json END,
                 people_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"people\"') > 0 THEN media_items.people_json ELSE excluded.people_json END,
                 studios_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"studios\"') > 0 THEN media_items.studios_json ELSE excluded.studios_json END,
@@ -589,6 +686,7 @@ impl Database {
                 item.episode_number,
                 item.tmdb_id,
                 item.imdb_id,
+                item.plex_guid,
                 item.metadata_locked as i32,
                 genres_json,
                 people_json,
@@ -620,10 +718,11 @@ impl Database {
             "UPDATE media_items SET
                 title = ?1, original_title = ?2, sort_title = ?3, year = ?4, overview = ?5,
                 premiere_date = ?6, runtime_ticks = COALESCE(?7, runtime_ticks), rating = ?8,
-                tmdb_id = ?9, imdb_id = ?10, metadata_locked = 1,
-                genres_json = ?11, people_json = ?12, studios_json = ?13,
-                image_paths_json = ?14, updated_at = ?15
-             WHERE id = ?16",
+                tmdb_id = ?9, imdb_id = ?10, plex_guid = ?11, tagline = ?12, content_rating = ?13,
+                metadata_locked = 1,
+                genres_json = ?14, people_json = ?15, studios_json = ?16,
+                image_paths_json = ?17, updated_at = ?18
+             WHERE id = ?19",
             params![
                 item.title,
                 item.original_title,
@@ -635,6 +734,9 @@ impl Database {
                 item.rating,
                 item.tmdb_id,
                 item.imdb_id,
+                item.plex_guid,
+                item.tagline,
+                item.content_rating,
                 genres_json,
                 people_json,
                 studios_json,
@@ -1664,7 +1766,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let changed = conn
             .execute(
-                "UPDATE media_items SET tmdb_id = NULL, imdb_id = NULL, metadata_locked = 0, locked_fields_json = '[]', updated_at = ?1
+                "UPDATE media_items SET tmdb_id = NULL, imdb_id = NULL, plex_guid = NULL, metadata_locked = 0, locked_fields_json = '[]', updated_at = ?1
                  WHERE id = ?2",
                 params![now_iso(), item_id],
             )
@@ -1860,6 +1962,33 @@ impl Database {
 
     // ---------- Settings ----------
 
+    /// 读取或生成持久化的客户端/机器标识（存入 `settings.machine_id`）
+    pub fn get_or_create_machine_id(&self) -> String {
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(Some(id)) = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'machine_id'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            let new_id = Uuid::new_v4().to_string();
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('machine_id', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![new_id, now_iso()],
+            );
+            return new_id;
+        }
+        "qnap-infuse".to_string()
+    }
+
     pub fn get_settings(&self) -> Result<AppSettings, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut stmt = conn
@@ -1921,6 +2050,15 @@ impl Database {
             webhooks_enabled: get_bool(&mut map, "webhooks_enabled", d.webhooks_enabled),
             prefer_local_assets: get_bool(&mut map, "prefer_local_assets", d.prefer_local_assets),
             enable_public_fallback: get_bool(&mut map, "enable_public_fallback", d.enable_public_fallback),
+            plex_metadata_enabled: get_bool(&mut map, "plex_metadata_enabled", d.plex_metadata_enabled),
+            plex_metadata_url: get_non_empty(&mut map, "plex_metadata_url", d.plex_metadata_url),
+            plex_metadata_token: get_str(&mut map, "plex_metadata_token", d.plex_metadata_token),
+            plex_metadata_country: get_non_empty(&mut map, "plex_metadata_country", d.plex_metadata_country),
+            plex_ratings_source: get_non_empty(&mut map, "plex_ratings_source", d.plex_ratings_source),
+            plex_show_ordering: get_non_empty(&mut map, "plex_show_ordering", d.plex_show_ordering),
+            plex_use_original_title: get_bool(&mut map, "plex_use_original_title", d.plex_use_original_title),
+            plex_localized_artwork: get_bool(&mut map, "plex_localized_artwork", d.plex_localized_artwork),
+            plex_include_adult: get_bool(&mut map, "plex_include_adult", d.plex_include_adult),
             opensubtitles_api_key: get_str(&mut map, "opensubtitles_api_key", d.opensubtitles_api_key),
             assrt_token: get_str(&mut map, "assrt_token", d.assrt_token),
             default_audio_language: get_non_empty(&mut map, "default_audio_language", d.default_audio_language),
@@ -1976,6 +2114,15 @@ impl Database {
             ("webhooks_enabled", b(s.webhooks_enabled).to_string()),
             ("prefer_local_assets", b(s.prefer_local_assets).to_string()),
             ("enable_public_fallback", b(s.enable_public_fallback).to_string()),
+            ("plex_metadata_enabled", b(s.plex_metadata_enabled).to_string()),
+            ("plex_metadata_url", s.plex_metadata_url.clone()),
+            ("plex_metadata_token", s.plex_metadata_token.clone()),
+            ("plex_metadata_country", s.plex_metadata_country.clone()),
+            ("plex_ratings_source", s.plex_ratings_source.clone()),
+            ("plex_show_ordering", s.plex_show_ordering.clone()),
+            ("plex_use_original_title", b(s.plex_use_original_title).to_string()),
+            ("plex_localized_artwork", b(s.plex_localized_artwork).to_string()),
+            ("plex_include_adult", b(s.plex_include_adult).to_string()),
             ("opensubtitles_api_key", s.opensubtitles_api_key.clone()),
             ("assrt_token", s.assrt_token.clone()),
             ("default_audio_language", s.default_audio_language.clone()),
@@ -3736,8 +3883,8 @@ impl Database {
     }
 }
 
-const MEDIA_ITEM_COLS: &str = "id, library_id, parent_id, series_id, item_type, title, original_title, sort_title, year, overview, premiere_date, runtime_ticks, rating, season_number, episode_number, tmdb_id, imdb_id, metadata_locked, genres_json, people_json, studios_json, image_paths_json, trashed_at, tagline, content_rating, locked_fields_json, labels_json, item_prefs_json, date_added, updated_at";
-const MEDIA_ITEM_COLS_M: &str = "m.id, m.library_id, m.parent_id, m.series_id, m.item_type, m.title, m.original_title, m.sort_title, m.year, m.overview, m.premiere_date, m.runtime_ticks, m.rating, m.season_number, m.episode_number, m.tmdb_id, m.imdb_id, m.metadata_locked, m.genres_json, m.people_json, m.studios_json, m.image_paths_json, m.trashed_at, m.tagline, m.content_rating, m.locked_fields_json, m.labels_json, m.item_prefs_json, m.date_added, m.updated_at";
+const MEDIA_ITEM_COLS: &str = "id, library_id, parent_id, series_id, item_type, title, original_title, sort_title, year, overview, premiere_date, runtime_ticks, rating, season_number, episode_number, tmdb_id, imdb_id, metadata_locked, genres_json, people_json, studios_json, image_paths_json, trashed_at, tagline, content_rating, locked_fields_json, labels_json, item_prefs_json, date_added, updated_at, plex_guid";
+const MEDIA_ITEM_COLS_M: &str = "m.id, m.library_id, m.parent_id, m.series_id, m.item_type, m.title, m.original_title, m.sort_title, m.year, m.overview, m.premiere_date, m.runtime_ticks, m.rating, m.season_number, m.episode_number, m.tmdb_id, m.imdb_id, m.metadata_locked, m.genres_json, m.people_json, m.studios_json, m.image_paths_json, m.trashed_at, m.tagline, m.content_rating, m.locked_fields_json, m.labels_json, m.item_prefs_json, m.date_added, m.updated_at, m.plex_guid";
 const MEDIA_FILE_COLS: &str = "id, item_id, path, size, mtime_ms, container, version_label, fingerprint, probe_status, duration_ms, bitrate, video_codec, audio_codec, width, height, chapters_json, probed_at, last_seen_at";
 
 fn row_to_user(r: &Row) -> rusqlite::Result<UserRecord> {
@@ -3753,6 +3900,8 @@ fn row_to_user(r: &Row) -> rusqlite::Result<UserRecord> {
 fn row_to_library(r: &Row) -> rusqlite::Result<LibraryRecord> {
     let paths_json: String = r.get(3)?;
     let paths = serde_json::from_str(&paths_json).unwrap_or_default();
+    let agent_prefs_json: String = r.get(10)?;
+    let agent_prefs = serde_json::from_str(&agent_prefs_json).unwrap_or_default();
     Ok(LibraryRecord {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -3763,7 +3912,9 @@ fn row_to_library(r: &Row) -> rusqlite::Result<LibraryRecord> {
         language: r.get(6)?,
         auto_collections: r.get::<_, i32>(7)? != 0,
         hidden_from_home: r.get::<_, i32>(8)? != 0,
-        created_at: r.get(9)?,
+        agent: r.get(9)?,
+        agent_prefs,
+        created_at: r.get(11)?,
     })
 }
 
@@ -3797,6 +3948,7 @@ fn row_to_media_item_offset(r: &Row, o: usize) -> rusqlite::Result<MediaItemReco
         episode_number: r.get(o + 14)?,
         tmdb_id: r.get(o + 15)?,
         imdb_id: r.get(o + 16)?,
+        plex_guid: r.get(o + 30)?,
         metadata_locked: r.get::<_, i32>(o + 17)? != 0,
         genres: serde_json::from_str(&genres_json).unwrap_or_default(),
         people: serde_json::from_str(&people_json).unwrap_or_default(),
