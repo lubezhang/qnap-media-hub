@@ -1,5 +1,15 @@
 # 更新日志 (CHANGELOG)
 
+## v1.1.0 (2026-12-22)
+
+### 新增功能
+- 【Plex Web 全量管理工作台复刻】重构 `web/` 为模块化零构建深色工作台（顶栏全局实时搜索 + 实时活动指示器 + 设置齿轮 + 用户菜单），完整实现 `账户` / `Web 端` / `状态(Status)` / `设置(Settings)` / `管理(Manage)` 五段式侧边栏与 Hash 路由（`/web` 可直达）。
+- 【Schema v4 无损迁移】新增 `webhooks`、`alerts_log`、`user_preferences` 表及 `media_items`（`trashed_at`/`tagline`/`content_rating`）、`libraries`（`language`/`auto_collections`/`hidden_from_home`）、`access_tokens.token_id` 增量列。
+- 【媒体库类型与高级管理】新增 `other`（其他视频/家庭视频）媒体库类型、多目录挂载、扫描自定义忽略规则追加、回收站软删除（`auto_empty_trash`）、刷新元数据、批量轨道分析、清空回收站、全字段元数据编辑/锁定、取消匹配、自定义海报/背景图 URL 与技术信息弹窗（Get Info）。
+- 【实时日志、Webhook 与 Butler 计划任务】新增 `src/core/log_capture.rs`（内存环形缓冲 + 文件轮转 + 自动脱敏）、`src/core/webhook.rs`（异步事件投递与测试）、`src/core/scheduler.rs`（8 项 Butler 维护任务与夜间窗口调度）、`GET /api/admin/ws` 实时推送总线，以及 `VACUUM INTO` 数据库热备份与孤立缓存清理（Clean Bundles）。
+- 【原生 Plex 管理端点】新增 `/:/prefs`、`/butler`、`/activities`、`/library/optimize`、`/library/clean/bundles`、`/library/sections/{id}/emptyTrash`、`/diagnostics/logs`、`/diagnostics/databases`、`/statistics/bandwidth`、`/status/sessions/terminate`。
+- 【仪表盘趋势与分析】仪表盘新增 7/30 天 SVG 播放次数与直连流量趋势图、协议占比、热门用户/影片榜、存储占用统计与强制断开会话。
+
 ## v1.0.0 (2026-12-21)
 
 > **架构定案**：按用户要求采用 **纯 Direct Play 零转码架构**，移除服务端 `ffmpeg` 视频转码（HLS/fMP4）、转码配额及 `full` 大包，保持极致轻量单二进制。

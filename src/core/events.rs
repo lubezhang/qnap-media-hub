@@ -32,6 +32,25 @@ pub enum ServerEvent {
         protocol: String,
         client_name: Option<String>,
     },
+    Alert {
+        level: String,
+        category: String,
+        title: String,
+        detail: Option<String>,
+        timestamp: String,
+    },
+    JobUpdate {
+        job_id: String,
+        job_type: String,
+        library_id: Option<String>,
+        status: String,
+        processed: i64,
+        total: i64,
+        detail: Option<String>,
+    },
+    SessionTerminated {
+        session_key: String,
+    },
 }
 
 impl ServerEvent {
@@ -103,6 +122,68 @@ impl ServerEvent {
                     }]
                 }
             }),
+            ServerEvent::Alert {
+                level,
+                category,
+                title,
+                detail,
+                timestamp,
+            } => json!({
+                "NotificationContainer": {
+                    "type": "alert",
+                    "size": 1,
+                    "Alert": [{
+                        "level": level,
+                        "category": category,
+                        "title": title,
+                        "detail": detail,
+                        "timestamp": timestamp
+                    }]
+                }
+            }),
+            ServerEvent::JobUpdate {
+                job_id,
+                job_type,
+                library_id,
+                status,
+                processed,
+                total,
+                detail,
+            } => {
+                let pct = if *total > 0 {
+                    ((*processed as f64 / *total as f64) * 100.0).min(100.0)
+                } else if status == "completed" {
+                    100.0
+                } else {
+                    0.0
+                };
+                json!({
+                    "NotificationContainer": {
+                        "type": "activity",
+                        "size": 1,
+                        "ActivityNotification": [{
+                            "event": if status == "completed" { "ended" } else { "updated" },
+                            "uuid": job_id,
+                            "Activity": {
+                                "type": job_type,
+                                "libraryId": library_id,
+                                "progress": pct as i64,
+                                "title": detail.as_deref().unwrap_or(job_type)
+                            }
+                        }]
+                    }
+                })
+            }
+            ServerEvent::SessionTerminated { session_key } => json!({
+                "NotificationContainer": {
+                    "type": "playing",
+                    "size": 1,
+                    "PlaySessionStateNotification": [{
+                        "sessionKey": session_key,
+                        "state": "stopped"
+                    }]
+                }
+            }),
         }
     }
 }
@@ -124,6 +205,28 @@ impl EventBus {
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
         self.tx.subscribe()
+    }
+
+    pub fn emit_alert(
+        &self,
+        db: &Database,
+        level: &str,
+        category: &str,
+        title: &str,
+        detail: Option<&str>,
+    ) {
+        let rec = db.insert_alert(level, category, title, detail).ok();
+        let ts = rec
+            .as_ref()
+            .map(|r| r.created_at.clone())
+            .unwrap_or_else(now_iso);
+        self.publish(ServerEvent::Alert {
+            level: level.to_string(),
+            category: category.to_string(),
+            title: title.to_string(),
+            detail: detail.map(str::to_string),
+            timestamp: ts,
+        });
     }
 }
 
@@ -319,6 +422,39 @@ impl SessionTracker {
             .lock()
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    pub fn terminate_session(
+        &self,
+        db: &Database,
+        events: &EventBus,
+        session_key: &str,
+    ) -> bool {
+        let now = now_iso();
+        let removed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(session_key));
+        if let Some(s) = removed {
+            if let Some(hid) = s.history_id {
+                let watched = s.started_instant.elapsed().as_secs() as i64;
+                let _ = db.update_playback_history(hid, s.bytes_sent, watched, Some(&now));
+            }
+            events.publish(ServerEvent::SessionTerminated {
+                session_key: session_key.to_string(),
+            });
+            events.emit_alert(
+                db,
+                "info",
+                "playback",
+                &format!("管理员已断开会话：{}", s.item_title),
+                Some(&format!("用户：{} / 协议：{}", s.username, s.protocol)),
+            );
+            true
+        } else {
+            false
+        }
     }
 
     /// 清理超过 `idle_secs` 无心跳的僵尸会话并落库结束时间。

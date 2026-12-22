@@ -94,6 +94,15 @@ fn playlist_node(pl: &PlaylistRecord) -> PlexNode {
         .bool("smart", false)
 }
 
+pub(crate) fn build_item_xml_node(
+    state: &AppState,
+    user_id: &str,
+    item: &MediaItemRecord,
+    include_media: bool,
+) -> PlexNode {
+    item_node(state, user_id, item, include_media)
+}
+
 fn item_node(state: &AppState, user_id: &str, item: &MediaItemRecord, include_media: bool) -> PlexNode {
     let (ptype, tag) = plex_type_and_tag(&item.item_type);
     let ud = state
@@ -143,6 +152,24 @@ fn item_node(state: &AppState, user_id: &str, item: &MediaItemRecord, include_me
     for g in &item.genres {
         node = node.child(PlexNode::new("Genre").str("tag", g));
     }
+    for p in &item.people {
+        let child = match p.person_type.as_str() {
+            "Director" => PlexNode::new("Director")
+                .str("tag", &p.name)
+                .opt_str("thumb", p.thumb.as_deref()),
+            "Writer" => PlexNode::new("Writer")
+                .str("tag", &p.name)
+                .opt_str("thumb", p.thumb.as_deref()),
+            "Producer" => PlexNode::new("Producer")
+                .str("tag", &p.name)
+                .opt_str("thumb", p.thumb.as_deref()),
+            _ => PlexNode::new("Role")
+                .str("tag", &p.name)
+                .opt_str("role", p.role.as_deref())
+                .opt_str("thumb", p.thumb.as_deref()),
+        };
+        node = node.child(child);
+    }
 
     if include_media && matches!(item.item_type.as_str(), "Movie" | "Episode") {
         if let Ok(files) = state.db.list_media_files_for_item(&item.id) {
@@ -170,6 +197,12 @@ fn item_node(state: &AppState, user_id: &str, item: &MediaItemRecord, include_me
                     .int("size", f.size)
                     .opt_int("duration", f.duration_ms.or(duration_ms));
 
+                let stream_pref = state.db.get_stream_pref(user_id, &f.id).ok().flatten();
+                let pref_audio = stream_pref.as_ref().and_then(|p| p.audio_stream_index);
+                let pref_sub = stream_pref
+                    .as_ref()
+                    .and_then(|p| p.subtitle_stream_key.as_deref());
+
                 if let Ok(streams) = state.db.list_streams_for_file(&f.id) {
                     for s in streams {
                         let st_type = match s.stream_type.as_str() {
@@ -178,7 +211,14 @@ fn item_node(state: &AppState, user_id: &str, item: &MediaItemRecord, include_me
                             "Subtitle" => 3,
                             _ => 0,
                         };
-                        let snode = PlexNode::new("Stream")
+                        let is_selected = match st_type {
+                            1 => true,
+                            2 => pref_audio == Some(s.stream_index)
+                                || (pref_audio.is_none() && s.is_default),
+                            3 => pref_sub == Some(format!("int:{}", s.stream_index).as_str()),
+                            _ => false,
+                        };
+                        let mut snode = PlexNode::new("Stream")
                             .int("id", s.stream_index as i64)
                             .int("streamType", st_type)
                             .opt_str("codec", s.codec.as_deref())
@@ -194,12 +234,18 @@ fn item_node(state: &AppState, user_id: &str, item: &MediaItemRecord, include_me
                             .opt_str("profile", s.profile.as_deref())
                             .bool("default", s.is_default)
                             .bool("forced", s.is_forced);
+                        if is_selected {
+                            snode = snode.bool("selected", true);
+                        }
                         part = part.child(snode);
                     }
                 }
                 if let Ok(subs) = state.db.list_subtitles_for_file(&f.id) {
                     for sub in subs {
-                        let snode = PlexNode::new("Stream")
+                        let key_str = format!("ext:{}", sub.sub_index);
+                        let is_selected = pref_sub == Some(key_str.as_str())
+                            || (pref_sub.is_none() && sub.is_default);
+                        let mut snode = PlexNode::new("Stream")
                             .int("id", sub.sub_index as i64)
                             .int("streamType", 3)
                             .str("codec", &sub.format)
@@ -214,6 +260,9 @@ fn item_node(state: &AppState, user_id: &str, item: &MediaItemRecord, include_me
                                     item.id, f.id, sub.sub_index
                                 ),
                             );
+                        if is_selected {
+                            snode = snode.bool("selected", true);
+                        }
                         part = part.child(snode);
                     }
                 }
@@ -247,7 +296,7 @@ pub async fn server_root(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let mc = media_container(2)
-        .str("friendlyName", &state.config.server_name)
+        .str("friendlyName", &state.effective_server_name())
         .str("machineIdentifier", &state.config.server_id)
         .str("version", SERVER_VERSION)
         .str("platform", "Linux")
@@ -311,9 +360,18 @@ pub async fn section_all(
     } else {
         vec!["Movie".to_string()]
     };
+    let person = query
+        .get("actor")
+        .or_else(|| query.get("director"))
+        .or_else(|| query.get("writer"))
+        .or_else(|| query.get("producer"))
+        .or_else(|| query.get("person"))
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
     let q = ItemQuery {
         library_id: Some(lib.id.clone()),
         item_types: types,
+        person,
         start_index: start,
         limit: size,
         ..Default::default()
@@ -768,6 +826,17 @@ pub async fn library_part_file(
         return json_error(StatusCode::FORBIDDEN, "无权访问该媒体文件");
     }
     let path = Path::new(&file.path);
+    let wants_download = query
+        .get("download")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if wants_download {
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video.mp4");
+        return crate::api::stream::serve_file_download(path, filename, &method, &headers).await;
+    }
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let etag = format!("\"{}-{}\"", file.size, file.mtime_ms);
     let (resp, bytes_sent) =
@@ -929,9 +998,14 @@ pub async fn timeline(
         .unwrap_or(0);
     let play_state = query.get("state").map(|s| s.as_str()).unwrap_or("playing");
 
+    let threshold = state
+        .db
+        .get_settings()
+        .map(|s| s.watched_threshold_percent.clamp(50, 99) as f64 / 100.0)
+        .unwrap_or(0.90);
     let mark_played = duration_ms > 0
         && play_state.eq_ignore_ascii_case("stopped")
-        && (time_ms as f64 / duration_ms as f64) >= 0.90;
+        && (time_ms as f64 / duration_ms as f64) >= threshold;
 
     let _ = state
         .db
@@ -1074,6 +1148,681 @@ pub async fn ws_notifications(
     }
     let rx = state.events.subscribe();
     ws.on_upgrade(move |socket| handle_ws(socket, rx))
+}
+
+// ---------- Native Plex Server Management Endpoints ----------
+
+pub async fn get_prefs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let s = state.db.get_settings().unwrap_or_default();
+    let effective_name = state.effective_server_name();
+    let bool_node = |id: &str, label: &str, group: &str, val: bool| {
+        PlexNode::new("Setting")
+            .str("id", id)
+            .str("label", label)
+            .str("type", "bool")
+            .str("group", group)
+            .bool("value", val)
+    };
+    let int_node = |id: &str, label: &str, group: &str, val: i64| {
+        PlexNode::new("Setting")
+            .str("id", id)
+            .str("label", label)
+            .str("type", "int")
+            .str("group", group)
+            .int("value", val)
+    };
+    let text_node = |id: &str, label: &str, group: &str, val: &str| {
+        PlexNode::new("Setting")
+            .str("id", id)
+            .str("label", label)
+            .str("type", "text")
+            .str("group", group)
+            .str("value", val)
+    };
+    let nodes = vec![
+        text_node("FriendlyName", "Friendly name", "general", &effective_name),
+        bool_node("logDebug", "Enable Plex Media Server debug logging", "general", s.log_debug),
+        bool_node("LogVerbose", "Enable Plex Media Server verbose logging", "general", s.log_verbose),
+        bool_node("FSEventLibraryUpdatesEnabled", "Scan my library automatically", "library", s.auto_scan_on_change),
+        bool_node("FSEventLibraryPartialScanEnabled", "Run a partial scan when changes are detected", "library", s.partial_scan_on_change),
+        bool_node("ScheduledLibraryUpdatesEnabled", "Scan my library periodically", "library", s.scan_interval_minutes > 0),
+        int_node("ScheduledLibraryUpdateInterval", "Library scan interval (minutes)", "library", s.scan_interval_minutes as i64),
+        bool_node("autoEmptyTrash", "Empty trash automatically after every scan", "library", s.auto_empty_trash),
+        bool_node("allowMediaDeletion", "Allow media deletion", "library", s.allow_media_deletion),
+        bool_node("GdmEnabled", "Enable local network discovery (GDM)", "network", s.gdm_enabled),
+        text_node("LanNetworksBandwidth", "LAN Networks", "network", &s.lan_networks),
+        text_node("customConnections", "Custom server access URLs", "network", &s.custom_connections),
+        bool_node("WebHooksEnabled", "Webhooks", "network", s.webhooks_enabled),
+        int_node("ButlerStartHour", "Time at which tasks start to run", "butler", s.butler_start_hour as i64),
+        int_node("ButlerEndHour", "Time at which tasks stop running", "butler", s.butler_end_hour as i64),
+        bool_node("ButlerDatabaseBackupPathEnabled", "Backup database", "butler", s.butler_backup_db),
+        bool_node("ButlerTaskOptimizeDatabase", "Optimize database", "butler", s.butler_optimize_db),
+        bool_node("ButlerTaskRefreshLocalMedia", "Refresh local metadata", "butler", s.butler_refresh_metadata),
+    ];
+    respond(media_container(nodes.len() as i64).children(nodes), &headers, &query)
+}
+
+pub async fn set_prefs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let mut s = match state.db.get_settings() {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    let parse_b = |v: &str| v == "1" || v.eq_ignore_ascii_case("true");
+    for (k, v) in &query {
+        match k.as_str() {
+            "FriendlyName" => s.friendly_name = v.clone(),
+            "logDebug" => s.log_debug = parse_b(v),
+            "LogVerbose" => s.log_verbose = parse_b(v),
+            "FSEventLibraryUpdatesEnabled" => s.auto_scan_on_change = parse_b(v),
+            "FSEventLibraryPartialScanEnabled" => s.partial_scan_on_change = parse_b(v),
+            "ScheduledLibraryUpdateInterval" => {
+                if let Ok(n) = v.parse::<u32>() {
+                    s.scan_interval_minutes = n;
+                }
+            }
+            "autoEmptyTrash" => s.auto_empty_trash = parse_b(v),
+            "allowMediaDeletion" => s.allow_media_deletion = parse_b(v),
+            "GdmEnabled" => s.gdm_enabled = parse_b(v),
+            "LanNetworksBandwidth" => s.lan_networks = v.clone(),
+            "customConnections" => s.custom_connections = v.clone(),
+            "WebHooksEnabled" => s.webhooks_enabled = parse_b(v),
+            "ButlerStartHour" => {
+                if let Ok(n) = v.parse::<u8>() {
+                    s.butler_start_hour = n.min(23);
+                }
+            }
+            "ButlerEndHour" => {
+                if let Ok(n) = v.parse::<u8>() {
+                    s.butler_end_hour = n.min(23);
+                }
+            }
+            "ButlerDatabaseBackupPathEnabled" => s.butler_backup_db = parse_b(v),
+            "ButlerTaskOptimizeDatabase" => s.butler_optimize_db = parse_b(v),
+            "ButlerTaskRefreshLocalMedia" => s.butler_refresh_metadata = parse_b(v),
+            _ => {}
+        }
+    }
+    if let Err(e) = state.db.save_settings(&s) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    StatusCode::OK.into_response()
+}
+
+pub async fn butler_tasks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let tasks = state.scheduler.list_tasks();
+    let nodes: Vec<PlexNode> = tasks
+        .iter()
+        .map(|t| {
+            PlexNode::new("ButlerTask")
+                .str("name", &t.name)
+                .str("title", &t.label)
+                .str("description", &t.description)
+                .bool("enabled", true)
+        })
+        .collect();
+    respond(media_container(nodes.len() as i64).children(nodes), &headers, &query)
+}
+
+pub async fn butler_run_task(
+    State(state): State<AppState>,
+    AxumPath(task): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state
+        .scheduler
+        .run_task(
+            &task,
+            &state.db,
+            &state.paths,
+            &state.probe,
+            &state.events,
+            &state.sessions,
+        )
+        .await
+    {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn activities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let jobs = state.db.list_recent_scan_jobs(20).unwrap_or_default();
+    let nodes: Vec<PlexNode> = jobs
+        .iter()
+        .filter(|j| j.status == "running")
+        .map(|j| {
+            let pct = if j.total_files > 0 {
+                ((j.processed_files as f64 / j.total_files as f64) * 100.0) as i64
+            } else {
+                0
+            };
+            PlexNode::new("Activity")
+                .int("uuid", j.id)
+                .str("type", "library.update.section")
+                .str("title", "正在扫描媒体库")
+                .int("progress", pct)
+        })
+        .collect();
+    respond(media_container(nodes.len() as i64).children(nodes), &headers, &query)
+}
+
+pub async fn library_optimize(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.run_optimize() {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn library_clean_bundles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match crate::core::scheduler::clean_bundles(&state.db, &state.paths) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn section_empty_trash(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.empty_trash(Some(&id)) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn statistics_bandwidth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let analytics = state.db.get_dashboard_analytics(30).unwrap_or_default();
+    let nodes: Vec<PlexNode> = analytics
+        .daily
+        .iter()
+        .map(|d| {
+            PlexNode::new("StatisticsBandwidth")
+                .str("at", &d.date)
+                .int("bytes", d.bytes_sent)
+                .bool("lan", true)
+        })
+        .collect();
+    respond(media_container(nodes.len() as i64).children(nodes), &headers, &query)
+}
+
+pub async fn status_session_terminate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(sid) = query.get("sessionId").filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "缺少 sessionId");
+    };
+    if state.sessions.terminate_session(&state.db, &state.events, sid) {
+        StatusCode::OK.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+// ---------- Native Plex Single-Media Management Routes ----------
+
+pub async fn metadata_refresh(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match crate::core::scanner::refresh_single_item(&state.db, &state.paths, &id).await {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn metadata_analyze(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match crate::core::scanner::analyze_single_item(&state.db, &state.probe, &id).await {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn metadata_unmatch(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.unmatch_media_item(&id) {
+        Ok(Some(_)) => StatusCode::OK.into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn metadata_split(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.split_media_item(&id) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn metadata_merge(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let ids: Vec<String> = query
+        .get("ids")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    match state.db.merge_media_items(&id, &ids) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn metadata_delete(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let settings = state.db.get_settings().unwrap_or_default();
+    if !settings.allow_media_deletion {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "当前全局设置未开启「允许从磁盘删除媒体文件」",
+        );
+    }
+    let mut del_q = query;
+    del_q.insert("delete_files".to_string(), "true".to_string());
+    crate::api::admin_ext::delete_media(State(state), AxumPath(id), headers, Query(del_q)).await
+}
+
+pub async fn metadata_delete_media(
+    State(state): State<AppState>,
+    AxumPath((id, media_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut q = query;
+    q.entry("delete_file".to_string())
+        .or_insert_with(|| "true".to_string());
+    crate::api::admin_media::delete_media_file(
+        State(state),
+        AxumPath((id, media_id)),
+        headers,
+        Query(q),
+    )
+    .await
+}
+
+pub async fn metadata_related(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "条目不存在");
+    };
+    if !acl::can_access_library(&state.db, &user, &item.library_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问");
+    }
+    let count = query
+        .get("count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(12)
+        .clamp(1, 50);
+    let related = state.db.list_related_items(&item, count).unwrap_or_default();
+    let mut container = PlexNode::new("MediaContainer").int("size", related.len() as i64);
+    for it in &related {
+        container = container.child(item_node(&state, &user.id, it, false));
+    }
+    respond(container, &headers, &query)
+}
+
+pub async fn metadata_set_poster(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    metadata_set_artwork_common(state, id, "primary", headers, query, body).await
+}
+
+pub async fn metadata_set_art(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    metadata_set_artwork_common(state, id, "backdrop", headers, query, body).await
+}
+
+async fn metadata_set_artwork_common(
+    state: AppState,
+    id: String,
+    kind: &str,
+    headers: HeaderMap,
+    mut query: HashMap<String, String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(url) = query.get("url").filter(|u| !u.trim().is_empty()).cloned() {
+        let req = crate::api::admin_ext::SetArtworkReq {
+            image_type: kind.to_string(),
+            url,
+        };
+        return crate::api::admin_ext::set_media_artwork(
+            State(state),
+            AxumPath(id),
+            headers,
+            Query(query),
+            axum::Json(req),
+        )
+        .await;
+    }
+    query.insert("image_type".to_string(), kind.to_string());
+    crate::api::admin_media::upload_artwork(State(state), AxumPath(id), headers, Query(query), body)
+        .await
+}
+
+pub async fn part_set_streams(
+    State(state): State<AppState>,
+    AxumPath(part_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(file) = state.db.get_media_file_by_id(&part_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "分片不存在");
+    };
+    if !acl::can_access_item(&state.db, &user, &file.item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问");
+    }
+    let audio_idx = query
+        .get("audioStreamID")
+        .and_then(|s| s.parse::<i32>().ok());
+    let sub_key = query.get("subtitleStreamID").map(|s| {
+        if s == "0" || s.is_empty() {
+            "none".to_string()
+        } else if let Ok(n) = s.parse::<i32>() {
+            let ext_exists = state.db.get_subtitle(&part_id, n).ok().flatten().is_some();
+            if ext_exists {
+                format!("ext:{n}")
+            } else {
+                format!("int:{n}")
+            }
+        } else {
+            s.clone()
+        }
+    });
+    let apply_to_series = query
+        .get("allParts")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let req = crate::api::admin_media::SetStreamsReq {
+        audio_stream_index: audio_idx,
+        subtitle_stream_key: sub_key,
+        apply_to_series,
+    };
+    crate::api::admin_media::set_stream_prefs(
+        State(state),
+        AxumPath((file.item_id, part_id)),
+        headers,
+        Query(query),
+        axum::Json(req),
+    )
+    .await
+}
+
+pub async fn part_upload_subtitle(
+    State(state): State<AppState>,
+    AxumPath(part_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(file) = state.db.get_media_file_by_id(&part_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "分片不存在");
+    };
+    crate::api::admin_media::upload_subtitle(
+        State(state),
+        AxumPath((file.item_id, part_id)),
+        headers,
+        Query(query),
+        body,
+    )
+    .await
+}
+
+pub async fn metadata_search_subtitles(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "条目不存在");
+    };
+    if !acl::can_access_library(&state.db, &user, &item.library_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问");
+    }
+    let files = state.db.list_media_files_for_item(&id).unwrap_or_default();
+    let Some(file) = files.first() else {
+        return respond(PlexNode::new("MediaContainer").int("size", 0), &headers, &query);
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let req = crate::core::subtitles::SubtitleSearchRequest {
+        query: query.get("title").cloned().unwrap_or_default(),
+        language: query
+            .get("language")
+            .cloned()
+            .unwrap_or_else(|| "zh-CN".to_string()),
+        hearing_impaired: query
+            .get("hearingImpaired")
+            .map(|s| s == "1" || s.eq_ignore_ascii_case("true")),
+        forced: query
+            .get("forced")
+            .map(|s| s == "1" || s.eq_ignore_ascii_case("true")),
+    };
+    let res = crate::core::subtitles::search_subtitles(
+        &settings,
+        &state.subtitle_cache,
+        &item,
+        file,
+        &req,
+    )
+    .await;
+    let Ok(sr) = res else {
+        return respond(PlexNode::new("MediaContainer").int("size", 0), &headers, &query);
+    };
+    let mut mc = PlexNode::new("MediaContainer").int("size", sr.results.len() as i64);
+    for (idx, r) in sr.results.iter().enumerate() {
+        let node = PlexNode::new("Stream")
+            .int("streamType", 3)
+            .int("index", idx as i64)
+            .str("codec", &r.format)
+            .str("language", &r.language_label)
+            .str("languageCode", &r.language)
+            .str("title", &r.title)
+            .str("displayTitle", format!("{} ({})", r.language_label, r.format.to_ascii_uppercase()))
+            .str("providerTitle", &r.provider_label)
+            .opt_float("score", Some(r.score as f64))
+            .bool("perfectMatch", r.perfect_match)
+            .bool("hearingImpaired", r.hearing_impaired)
+            .bool("forced", r.forced)
+            .str("key", &r.candidate_id);
+        mc = mc.child(node);
+    }
+    respond(mc, &headers, &query)
 }
 
 async fn handle_ws(

@@ -1,0 +1,1341 @@
+(() => {
+  const { $, escapeHtml, toast, formatBytes, formatDuration, formatTime, api, openModal, closeModal, state, icon } = window.QI;
+
+  let activeMenuEl = null;
+  let selectionIds = new Set();
+  let lastSelectedId = null;
+  let selectionItemsMap = new Map();
+  let currentContainerIds = [];
+  let onDataChangedCb = null;
+
+  function setChangeHandler(fn) {
+    onDataChangedCb = fn;
+  }
+
+  function triggerRefresh() {
+    if (typeof onDataChangedCb === 'function') onDataChangedCb();
+    else if (window.QnapApp?.reloadCurrent) window.QnapApp.reloadCurrent();
+  }
+
+  // ---------- Context Menu / More Menu ----------
+
+  function closeContextMenu() {
+    if (activeMenuEl) {
+      activeMenuEl.remove();
+      activeMenuEl = null;
+    }
+  }
+
+  document.addEventListener('click', (e) => {
+    if (activeMenuEl && !e.target.closest('.ctx-menu')) closeContextMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeContextMenu();
+  });
+  document.addEventListener('scroll', closeContextMenu, true);
+
+  function positionMenu(menu, x, y) {
+    document.body.appendChild(menu);
+    const mw = menu.offsetWidth || 220;
+    const mh = menu.offsetHeight || 280;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = x;
+    let top = y;
+    if (left + mw > vw - 8) left = Math.max(8, vw - mw - 8);
+    if (top + mh > vh - 8) top = Math.max(8, vh - mh - 8);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  async function openContextMenuForItem(item, x, y, opts = {}) {
+    closeContextMenu();
+    if (!item || !item.id) return;
+    const isAdmin = Boolean(state.user?.is_admin);
+    const ud = item.user_data || {};
+    const t = item.item_type || 'Movie';
+    const isPlayable = t === 'Movie' || t === 'Episode';
+    const hasProgress = (ud.position_ticks || 0) > 0 && !ud.played;
+    const fileCount = item.file_count ?? (opts.files?.length || 0);
+    const isSeriesOrSeason = t === 'Series' || t === 'Season';
+
+    const menu = document.createElement('div');
+    menu.className = 'ctx-menu';
+    menu.setAttribute('role', 'menu');
+
+    const rows = [];
+    const addItem = (ico, label, handler, extraCls = '') => {
+      rows.push({ ico, label, handler, extraCls });
+    };
+    const addSep = () => {
+      if (rows.length && rows[rows.length - 1] !== 'sep') rows.push('sep');
+    };
+
+    // 播放组
+    if (isPlayable) {
+      addItem('play', hasProgress ? '继续播放' : '立即播放', () => playItemById(item.id, opts.selectedFile));
+      if (fileCount > 1) {
+        addItem('layers', '选择版本播放…', () => openPlayVersionModal(item.id));
+      }
+      addItem('copy', '复制直连 URL', () => copyDirectUrlById(item.id, opts.selectedFile));
+      addSep();
+    } else if (isSeriesOrSeason) {
+      addItem('play', '播放下一待看集', () => playNextInTree(item.id));
+      addSep();
+    }
+
+    // 观影状态组
+    if (ud.played && !isSeriesOrSeason) {
+      addItem('eye-off', '标为未观看', () => toggleWatched(item.id, false, isSeriesOrSeason));
+    } else {
+      addItem('check-circle', isSeriesOrSeason ? '全部标为已观看' : '标为已观看', () => toggleWatched(item.id, true, isSeriesOrSeason));
+      if (isSeriesOrSeason) {
+        addItem('eye-off', '全部标为未观看', () => toggleWatched(item.id, false, true));
+      }
+    }
+    if (hasProgress) {
+      addItem('x-circle', '从继续观看移除', () => resetProgress(item.id));
+    }
+    addItem(ud.is_favorite ? 'heart-filled' : 'heart', ud.is_favorite ? '取消收藏' : '收藏', () => toggleFavorite(item.id, !ud.is_favorite));
+    addSep();
+
+    // 导航与归类组
+    if (t === 'Episode' && item.series_id) {
+      addItem('tv', '转到剧集', () => window.QnapApp.navigate(`#!/item/${encodeURIComponent(item.series_id)}`));
+    }
+    if (t === 'Episode' && item.parent_id) {
+      addItem('layers', '转到所属季', () => window.QnapApp.navigate(`#!/item/${encodeURIComponent(item.parent_id)}`));
+    }
+    if (t === 'Season' && item.series_id) {
+      addItem('tv', '转到剧集', () => window.QnapApp.navigate(`#!/item/${encodeURIComponent(item.series_id)}`));
+    }
+    addItem('list-plus', '添加到播放列表…', () => openAddToPlaylistModal([item.id]));
+    if (isAdmin) {
+      addItem('folder-plus', '添加到合集…', () => openAddToCollectionModal([item.id]));
+    }
+    addSep();
+
+    // 元数据管理组（管理员）
+    if (isAdmin) {
+      addItem('edit', '编辑元数据…', () => openEditMetadataModal(item.id));
+      addItem('refresh', '刷新元数据', () => refreshSingleItem(item.id));
+      if (isPlayable || isSeriesOrSeason) {
+        addItem('activity', '分析媒体', () => analyzeSingleItem(item.id));
+      }
+      if (t === 'Movie' || t === 'Series') {
+        addItem('sparkles', item.tmdb_id || item.imdb_id ? '修复匹配…' : '匹配元数据…', () => openFixMatchModal(item));
+        if (item.tmdb_id || item.imdb_id) {
+          addItem('unlock', '取消匹配', () => unmatchItem(item.id));
+        }
+      }
+      if (isPlayable && fileCount > 1) {
+        addItem('split', '拆分多个版本', () => splitVersions(item.id));
+      }
+      addSep();
+    }
+
+    // 字幕、信息与文件组
+    if (isPlayable) {
+      addItem('search', '搜索字幕…', () => openSubtitleSearchModal(item.id));
+      addItem('subtitles', '字幕管理 / 上传…', () => openSubtitleManagerModal(item.id));
+    }
+    addItem('info', '媒体信息 (Get Info)', () => openMediaInfoModal(item.id));
+    addItem('code', '查看 XML', () => openXmlModal(item.id, item.title));
+    if (isPlayable) {
+      addItem('download', '下载原文件', () => downloadPrimaryFile(item.id));
+    }
+    addItem('history', '观看记录', () => openHistoryModal(item.id, item.title));
+
+    if (isAdmin) {
+      addSep();
+      addItem('trash', '删除条目…', () => openDeleteModal(item.id), 'danger');
+    }
+
+    if (rows[rows.length - 1] === 'sep') rows.pop();
+    menu.innerHTML = rows.map((r, idx) => r === 'sep'
+      ? '<div class="ctx-sep"></div>'
+      : `<button type="button" class="ctx-item ${r.extraCls}" data-ctx-idx="${idx}">${icon(r.ico, 'sm')}<span>${escapeHtml(r.label)}</span></button>`).join('');
+
+    menu.querySelectorAll('[data-ctx-idx]').forEach((btn) => {
+      const r = rows[Number(btn.dataset.ctxIdx)];
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        closeContextMenu();
+        r.handler();
+      };
+    });
+
+    activeMenuEl = menu;
+    positionMenu(menu, x, y);
+  }
+
+  // ---------- Card Action Helpers ----------
+
+  async function fetchDetail(itemId) {
+    return api(`/api/admin/media/${encodeURIComponent(itemId)}`);
+  }
+
+  async function playItemById(itemId, forcedFile = null) {
+    try {
+      const d = await fetchDetail(itemId);
+      const files = d.files || [];
+      if (!files.length) return toast('此条目暂无可播放文件', false);
+      const file = forcedFile || files[0];
+      const ud = d.user_data || {};
+      window.QnapPlayer.open({
+        item: d.item,
+        file,
+        startTicks: ud.played ? 0 : (ud.position_ticks || 0),
+        selectedSubtitleKey: file.selected_subtitle_stream_key || null,
+        token: state.token,
+        onClose: triggerRefresh,
+      });
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function playNextInTree(itemId) {
+    try {
+      const d = await fetchDetail(itemId);
+      const ep = d.next_up_episode || d.episodes?.[0] || d.seasons?.[0]?.episodes?.[0];
+      if (!ep) return toast('没有找到可播放的剧集', false);
+      await playItemById(ep.id);
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function openPlayVersionModal(itemId) {
+    const d = await fetchDetail(itemId);
+    const files = d.files || [];
+    const body = openModal('选择版本播放', `
+      <div class="card-list">${files.map((f, i) => `
+        <div class="row-card">
+          <div class="row-meta">
+            <strong>${escapeHtml(f.version_label || `${f.width ? `${f.height}p ` : ''}${String(f.container || '').toUpperCase()}`)}</strong>
+            <div class="muted small">${escapeHtml(f.path)} · ${formatBytes(f.size)}${f.bitrate ? ` · ${Math.round(f.bitrate / 1000)} kbps` : ''}</div>
+          </div>
+          <button class="btn primary small" data-pv-idx="${i}">${icon('play', 'sm')} 播放</button>
+        </div>`).join('')}</div>`, { size: 'small-modal' });
+    body.querySelectorAll('[data-pv-idx]').forEach((b) => {
+      b.onclick = () => {
+        closeModal();
+        const f = files[Number(b.dataset.pvIdx)];
+        window.QnapPlayer.open({
+          item: d.item,
+          file: f,
+          startTicks: d.user_data?.played ? 0 : (d.user_data?.position_ticks || 0),
+          selectedSubtitleKey: f.selected_subtitle_stream_key || null,
+          token: state.token,
+          onClose: triggerRefresh,
+        });
+      };
+    });
+  }
+
+  async function copyDirectUrlById(itemId, forcedFile = null) {
+    try {
+      const d = await fetchDetail(itemId);
+      const f = forcedFile || d.files?.[0];
+      if (!f) return toast('无关联媒体文件', false);
+      const url = window.location.origin + window.QnapPlayer.directUrl(itemId, f.id, state.token);
+      try { await navigator.clipboard.writeText(url); toast('已复制直连 URL（可用于 Infuse / IINA / VLC）'); }
+      catch { prompt('请复制直连 URL：', url); }
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function downloadPrimaryFile(itemId, fileId = null) {
+    try {
+      let fid = fileId;
+      if (!fid) {
+        const d = await fetchDetail(itemId);
+        fid = d.files?.[0]?.id;
+      }
+      if (!fid) return toast('无关联媒体文件', false);
+      const url = `/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(fid)}/download?api_key=${encodeURIComponent(state.token)}`;
+      window.open(url, '_blank');
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function toggleWatched(itemId, played, recursive = false) {
+    try {
+      if (recursive) {
+        await api(`/api/admin/media/${encodeURIComponent(itemId)}/watched`, { method: played ? 'POST' : 'DELETE' });
+      } else {
+        await api(`/Users/${encodeURIComponent(state.user.id)}/PlayedItems/${encodeURIComponent(itemId)}`, { method: played ? 'POST' : 'DELETE' });
+      }
+      toast(played ? '已标为已观看' : '已标为未观看');
+      triggerRefresh();
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function resetProgress(itemId) {
+    try {
+      await api(`/api/admin/media/${encodeURIComponent(itemId)}/reset-progress`, { method: 'POST' });
+      toast('已从继续观看移除');
+      triggerRefresh();
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function toggleFavorite(itemId, fav) {
+    try {
+      await api(`/Users/${encodeURIComponent(state.user.id)}/FavoriteItems/${encodeURIComponent(itemId)}`, { method: fav ? 'POST' : 'DELETE' });
+      toast(fav ? '已收藏' : '已取消收藏');
+      triggerRefresh();
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function refreshSingleItem(itemId) {
+    try {
+      toast('正在刷新元数据…');
+      await api(`/api/admin/media/${encodeURIComponent(itemId)}/refresh`, { method: 'POST' });
+      toast('元数据已刷新（已保留锁定字段）');
+      triggerRefresh();
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function analyzeSingleItem(itemId) {
+    try {
+      toast('正在分析媒体轨与字幕…');
+      const r = await api(`/api/admin/media/${encodeURIComponent(itemId)}/analyze`, { method: 'POST' });
+      toast(`分析完成：处理 ${r.analyzed_files} 个文件`);
+      triggerRefresh();
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function unmatchItem(itemId) {
+    if (!confirm('确认取消匹配？将清空 TMDB / IMDb ID 并解除所有字段锁定。')) return;
+    try {
+      await api(`/api/admin/media/${encodeURIComponent(itemId)}/unmatch`, { method: 'POST' });
+      toast('已取消匹配');
+      triggerRefresh();
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function splitVersions(itemId) {
+    if (!confirm('确认拆分多版本？每个视频文件将成为独立的媒体条目。')) return;
+    try {
+      const r = await api(`/api/admin/media/${encodeURIComponent(itemId)}/split`, { method: 'POST' });
+      toast(`已拆分为 ${(r.created?.length || 0) + 1} 个独立条目`);
+      triggerRefresh();
+    } catch (e) { toast(e.message, false); }
+  }
+
+  function openFixMatchModal(item) {
+    $('#rematch-item-id').value = item.id;
+    $('#rematch-title').textContent = `当前条目：${item.title}${item.year ? ` (${item.year})` : ''}`;
+    $('#rematch-tmdb-id').value = item.tmdb_id || item.imdb_id || '';
+    $('#rematch-search-query').value = item.title || '';
+    $('#rematch-search-year').value = item.year || '';
+    $('#rematch-search-type').value = item.item_type === 'Series' ? 'tv' : 'movie';
+    $('#rematch-results').innerHTML = '<div class="muted small">点击「搜索候选」在线搜索匹配项。</div>';
+    $('#rematch-modal').classList.remove('hidden');
+  }
+
+  async function openAddToPlaylistModal(itemIds) {
+    const pls = await api('/api/admin/playlists');
+    if (!pls.length) return toast('请先创建一个播放列表', false);
+    const body = openModal(`添加到播放列表（${itemIds.length} 项）`, `
+      <div class="card-list">${pls.map((p) => `
+        <div class="row-card">
+          <div><strong>${escapeHtml(p.name)}</strong> <span class="badge">${p.item_count} 条</span></div>
+          <button class="btn primary small" data-pick-pl="${escapeHtml(p.id)}">加入</button>
+        </div>`).join('')}</div>`, { size: 'small-modal' });
+    body.querySelectorAll('[data-pick-pl]').forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await api('/api/admin/media/batch', {
+            method: 'POST',
+            body: JSON.stringify({ action: 'add_playlist', item_ids: itemIds, target_id: b.dataset.pickPl }),
+          });
+          toast('已加入播放列表');
+          closeModal();
+          clearSelection();
+        } catch (e) { toast(e.message, false); }
+      };
+    });
+  }
+
+  async function openAddToCollectionModal(itemIds) {
+    const cols = await api('/api/admin/collections');
+    const body = openModal(`添加到合集（${itemIds.length} 项）`, `
+      <div class="card-list">
+        ${cols.map((c) => `
+          <div class="row-card">
+            <div><strong>${escapeHtml(c.name)}</strong> <span class="badge">${c.item_count} 部</span></div>
+            <button class="btn primary small" data-pick-col="${escapeHtml(c.id)}">加入</button>
+          </div>`).join('')}
+      </div>
+      <div class="rematch-divider"><span>或新建合集并加入</span></div>
+      <form id="quick-col-form" class="inline-controls">
+        <input type="text" id="qc-name" placeholder="新合集名称" style="flex:1" required>
+        <button type="submit" class="btn primary small">创建并加入</button>
+      </form>`, { size: 'small-modal' });
+    body.querySelectorAll('[data-pick-col]').forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await api('/api/admin/media/batch', {
+            method: 'POST',
+            body: JSON.stringify({ action: 'add_collection', item_ids: itemIds, target_id: b.dataset.pickCol }),
+          });
+          toast('已加入合集');
+          closeModal();
+          clearSelection();
+          triggerRefresh();
+        } catch (e) { toast(e.message, false); }
+      };
+    });
+    $('#quick-col-form', body).onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const col = await api('/api/admin/collections', {
+          method: 'POST', body: JSON.stringify({ name: $('#qc-name', body).value.trim(), overview: '' }),
+        });
+        await api('/api/admin/media/batch', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'add_collection', item_ids: itemIds, target_id: col.id }),
+        });
+        toast('已创建并加入合集');
+        closeModal();
+        clearSelection();
+        triggerRefresh();
+      } catch (err) { toast(err.message, false); }
+    };
+  }
+
+  // ---------- Multi-Select Toolbar ----------
+
+  function bindCardSelection(item, card) {
+    selectionItemsMap.set(item.id, item);
+    card.classList.toggle('selected', selectionIds.has(item.id));
+    const chk = card.querySelector('.card-select-btn');
+    if (chk) {
+      chk.onclick = (e) => {
+        e.stopPropagation();
+        if (e.shiftKey && lastSelectedId && currentContainerIds.length) {
+          const a = currentContainerIds.indexOf(lastSelectedId);
+          const b = currentContainerIds.indexOf(item.id);
+          if (a >= 0 && b >= 0) {
+            const [lo, hi] = a < b ? [a, b] : [b, a];
+            for (let i = lo; i <= hi; i++) selectionIds.add(currentContainerIds[i]);
+          }
+        } else {
+          if (selectionIds.has(item.id)) selectionIds.delete(item.id);
+          else selectionIds.add(item.id);
+        }
+        lastSelectedId = item.id;
+        syncSelectionUI();
+      };
+    }
+  }
+
+  function setContainerOrder(items) {
+    currentContainerIds = (items || []).map((i) => i.id);
+    (items || []).forEach((i) => selectionItemsMap.set(i.id, i));
+  }
+
+  function clearSelection() {
+    selectionIds.clear();
+    lastSelectedId = null;
+    syncSelectionUI();
+  }
+
+  function syncSelectionUI() {
+    document.querySelectorAll('.poster-card[data-item-id]').forEach((el) => {
+      el.classList.toggle('selected', selectionIds.has(el.dataset.itemId));
+    });
+    let bar = $('#multi-select-bar');
+    if (selectionIds.size === 0) {
+      if (bar) bar.remove();
+      return;
+    }
+    const isAdmin = Boolean(state.user?.is_admin);
+    const ids = Array.from(selectionIds);
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'multi-select-bar';
+      bar.className = 'multi-select-bar';
+      document.body.appendChild(bar);
+    }
+    bar.innerHTML = `
+      <span class="ms-count">已选 <strong>${ids.length}</strong> 项</span>
+      <button class="btn small" data-ms="all">全选</button>
+      <button class="btn small" data-ms="played">${icon('check-circle', 'sm')} 已看</button>
+      <button class="btn small" data-ms="unplayed">${icon('eye-off', 'sm')} 未看</button>
+      <button class="btn small" data-ms="playlist">${icon('list-plus', 'sm')} 播放列表</button>
+      ${isAdmin ? `
+        <button class="btn small" data-ms="collection">${icon('folder-plus', 'sm')} 合集</button>
+        ${ids.length >= 2 ? `<button class="btn small" data-ms="merge">${icon('merge', 'sm')} 合并版本</button>` : ''}
+        <button class="btn small" data-ms="refresh">${icon('refresh', 'sm')} 刷新</button>
+        <button class="btn small" data-ms="analyze">${icon('activity', 'sm')} 分析</button>
+        <button class="btn danger small" data-ms="delete">${icon('trash', 'sm')} 删除</button>
+      ` : ''}
+      <button class="btn ghost small" data-ms="clear">取消</button>
+    `;
+    bar.querySelectorAll('[data-ms]').forEach((b) => {
+      b.onclick = async () => {
+        const act = b.dataset.ms;
+        if (act === 'clear') return clearSelection();
+        if (act === 'all') {
+          currentContainerIds.forEach((id) => selectionIds.add(id));
+          return syncSelectionUI();
+        }
+        if (act === 'playlist') return openAddToPlaylistModal(ids);
+        if (act === 'collection') return openAddToCollectionModal(ids);
+        if (act === 'delete') {
+          if (!confirm(`确定从媒体库删除所选的 ${ids.length} 个条目？`)) return;
+          await api('/api/admin/media/batch', { method: 'POST', body: JSON.stringify({ action: 'delete', item_ids: ids }) });
+          toast(`已删除 ${ids.length} 项`);
+          clearSelection();
+          return triggerRefresh();
+        }
+        if (act === 'merge') {
+          if (!confirm(`确定将这 ${ids.length} 个条目合并为一个多版本条目？（以第一个选中项为主条目）`)) return;
+          try {
+            await api('/api/admin/media/batch', { method: 'POST', body: JSON.stringify({ action: 'merge', item_ids: ids }) });
+            toast('已合并为多版本条目');
+            clearSelection();
+            triggerRefresh();
+          } catch (e) { toast(e.message, false); }
+          return;
+        }
+        const map = { played: 'mark_played', unplayed: 'mark_unplayed', refresh: 'refresh', analyze: 'analyze' };
+        if (map[act]) {
+          try {
+            await api('/api/admin/media/batch', { method: 'POST', body: JSON.stringify({ action: map[act], item_ids: ids }) });
+            toast('批量操作完成');
+            clearSelection();
+            triggerRefresh();
+          } catch (e) { toast(e.message, false); }
+        }
+      };
+    });
+  }
+
+  // ---------- 5-Tab Edit Metadata Modal (Plex Style + Field Locks) ----------
+
+  async function openEditMetadataModal(itemId) {
+    const [d, allCols] = await Promise.all([
+      fetchDetail(itemId),
+      api('/api/admin/collections').catch(() => []),
+    ]);
+    const item = d.item;
+    const lockedSet = new Set(item.locked_fields || []);
+    const assignedCols = new Set((d.collections || []).map((c) => c.id));
+    const people = item.people || [];
+    const directors = people.filter((p) => p.person_type === 'Director').map((p) => p.name).join(', ');
+    const writers = people.filter((p) => p.person_type === 'Writer').map((p) => p.name).join(', ');
+    const actors = people.filter((p) => p.person_type !== 'Director' && p.person_type !== 'Writer');
+    const prefs = item.item_prefs || {};
+
+    const lockBtn = (field) => {
+      const locked = lockedSet.has(field);
+      return `<button type="button" class="field-lock-btn ${locked ? 'locked' : ''}" data-lock-field="${field}" title="${locked ? '已锁定（点击解锁）' : '点击锁定此字段'}">${icon(locked ? 'lock' : 'unlock', 'sm')}</button>`;
+    };
+
+    const body = openModal(`编辑 · ${item.title}`, `
+      <div class="edit-tabs" role="tablist">
+        <button type="button" class="edit-tab active" data-etab="general">常规</button>
+        <button type="button" class="edit-tab" data-etab="tags">标签与演职员</button>
+        <button type="button" class="edit-tab" data-etab="poster">海报</button>
+        <button type="button" class="edit-tab" data-etab="backdrop">背景图</button>
+        <button type="button" class="edit-tab" data-etab="advanced">高级</button>
+      </div>
+      <form id="edit-meta-form">
+        <div class="edit-pane" data-epane="general">
+          <div class="form-row-2">
+            <label class="lockable-label"><span>标题 ${lockBtn('title')}</span><input type="text" id="em-title" value="${escapeHtml(item.title)}" required></label>
+            <label class="lockable-label"><span>排序标题 ${lockBtn('sort_title')}</span><input type="text" id="em-sort" value="${escapeHtml(item.sort_title || '')}"></label>
+          </div>
+          <div class="form-row-2">
+            <label class="lockable-label"><span>原标题 ${lockBtn('original_title')}</span><input type="text" id="em-orig" value="${escapeHtml(item.original_title || '')}"></label>
+            <label class="lockable-label"><span>年份 ${lockBtn('year')}</span><input type="number" id="em-year" value="${item.year || ''}"></label>
+          </div>
+          <div class="form-row-2">
+            <label class="lockable-label"><span>首映日期 ${lockBtn('premiere_date')}</span><input type="text" id="em-prem" value="${escapeHtml(item.premiere_date || '')}" placeholder="YYYY-MM-DD"></label>
+            <label class="lockable-label"><span>分级 ${lockBtn('content_rating')}</span><input type="text" id="em-cr" value="${escapeHtml(item.content_rating || '')}" placeholder="PG-13 / TV-MA"></label>
+          </div>
+          <div class="form-row-2">
+            <label class="lockable-label"><span>评分 (0-10) ${lockBtn('rating')}</span><input type="number" step="0.1" min="0" max="10" id="em-rating" value="${item.rating ?? ''}"></label>
+            <label class="lockable-label"><span>标语 (Tagline) ${lockBtn('tagline')}</span><input type="text" id="em-tagline" value="${escapeHtml(item.tagline || '')}"></label>
+          </div>
+          <label class="lockable-label"><span>制片厂 / 出品方（逗号分隔） ${lockBtn('studios')}</span><input type="text" id="em-studios" value="${escapeHtml((item.studios || []).join(', '))}"></label>
+          <label class="lockable-label"><span>简介 ${lockBtn('overview')}</span><textarea id="em-overview" rows="4">${escapeHtml(item.overview || '')}</textarea></label>
+        </div>
+
+        <div class="edit-pane hidden" data-epane="tags">
+          <label class="lockable-label"><span>类型 / 流派（逗号分隔） ${lockBtn('genres')}</span><input type="text" id="em-genres" value="${escapeHtml((item.genres || []).join(', '))}"></label>
+          <label class="lockable-label"><span>共享 / 分类标签 Labels（逗号分隔）</span><input type="text" id="em-labels" value="${escapeHtml((item.labels || []).join(', '))}" placeholder="例如：家庭必看, 4K收藏"></label>
+          <div class="form-row-2">
+            <label class="lockable-label"><span>导演（逗号分隔） ${lockBtn('people')}</span><input type="text" id="em-directors" value="${escapeHtml(directors)}"></label>
+            <label class="lockable-label"><span>编剧（逗号分隔）</span><input type="text" id="em-writers" value="${escapeHtml(writers)}"></label>
+          </div>
+          <label>主演（每行一人，格式：姓名 | 饰演角色）
+            <textarea id="em-actors" rows="4" placeholder="张三 | 男主角">${escapeHtml(actors.map((a) => a.role ? `${a.name} | ${a.role}` : a.name).join('\n'))}</textarea>
+          </label>
+          <div class="field-block">
+            <div class="muted small" style="margin-bottom:6px">所属合集</div>
+            <div class="check-chips">${allCols.length ? allCols.map((c) => `
+              <label class="chip-check"><input type="checkbox" data-em-col="${escapeHtml(c.id)}" ${assignedCols.has(c.id) ? 'checked' : ''}><span>${escapeHtml(c.name)}</span></label>`).join('') : '<span class="muted small">暂无合集</span>'}</div>
+          </div>
+        </div>
+
+        <div class="edit-pane hidden" data-epane="poster">
+          <div class="art-pane-head">
+            <img class="art-preview poster" id="art-prev-primary" src="/Items/${encodeURIComponent(item.id)}/Images/Primary?t=${Date.now()}" onerror="this.style.visibility='hidden'">
+            <div class="art-controls">
+              <div class="inline-controls">
+                <label class="btn small primary">${icon('upload', 'sm')} 上传本地图片<input type="file" id="art-file-primary" accept="image/jpeg,image/png,image/webp" hidden></label>
+                <button type="button" class="btn danger small" id="art-del-primary">${icon('trash', 'sm')} 清除海报</button>
+              </div>
+              <div class="inline-controls" style="margin-top:10px">
+                <input type="url" id="art-url-primary" placeholder="输入图片 URL (https://...)" style="flex:1">
+                <button type="button" class="btn small" id="art-apply-url-primary">下载应用</button>
+              </div>
+              <label class="lockable-label" style="margin-top:8px"><span>海报锁定 ${lockBtn('poster')}</span></label>
+            </div>
+          </div>
+          <div class="muted small" style="margin:12px 0 6px">候选海报</div>
+          <div class="art-gallery" id="art-gal-primary"><span class="muted small">正在加载候选…</span></div>
+        </div>
+
+        <div class="edit-pane hidden" data-epane="backdrop">
+          <div class="art-pane-head">
+            <img class="art-preview backdrop" id="art-prev-backdrop" src="/Items/${encodeURIComponent(item.id)}/Images/Backdrop?t=${Date.now()}" onerror="this.style.visibility='hidden'">
+            <div class="art-controls">
+              <div class="inline-controls">
+                <label class="btn small primary">${icon('upload', 'sm')} 上传本地图片<input type="file" id="art-file-backdrop" accept="image/jpeg,image/png,image/webp" hidden></label>
+                <button type="button" class="btn danger small" id="art-del-backdrop">${icon('trash', 'sm')} 清除背景</button>
+              </div>
+              <div class="inline-controls" style="margin-top:10px">
+                <input type="url" id="art-url-backdrop" placeholder="输入背景图 URL (https://...)" style="flex:1">
+                <button type="button" class="btn small" id="art-apply-url-backdrop">下载应用</button>
+              </div>
+              <label class="lockable-label" style="margin-top:8px"><span>背景锁定 ${lockBtn('backdrop')}</span></label>
+            </div>
+          </div>
+          <div class="muted small" style="margin:12px 0 6px">候选背景图</div>
+          <div class="art-gallery backdrop-gal" id="art-gal-backdrop"><span class="muted small">正在加载候选…</span></div>
+        </div>
+
+        <div class="edit-pane hidden" data-epane="advanced">
+          <label class="checkbox-row"><input type="checkbox" id="em-lock-all" ${item.metadata_locked ? 'checked' : ''}> <span>全局锁定元数据（刷新与重新扫描不覆盖此条目）</span></label>
+          ${item.item_type === 'Series' ? `
+            <div class="form-row-2" style="margin-top:12px">
+              <label>剧集排序方式
+                <select id="em-pref-sort">
+                  <option value="oldest" ${prefs.episode_sorting !== 'newest' ? 'selected' : ''}>最旧优先（正序 E01→E10）</option>
+                  <option value="newest" ${prefs.episode_sorting === 'newest' ? 'selected' : ''}>最新优先（倒序 E10→E01）</option>
+                </select>
+              </label>
+              <label>季显示偏好
+                <select id="em-pref-season">
+                  <option value="default" ${prefs.season_display !== 'flat' ? 'selected' : ''}>显示季海报</option>
+                  <option value="flat" ${prefs.season_display === 'flat' ? 'selected' : ''}>默认展开单集列表</option>
+                </select>
+              </label>
+            </div>` : ''}
+          <div class="form-row-2" style="margin-top:12px">
+            <label>条目默认音轨语言偏好
+              <input type="text" id="em-pref-audio" value="${escapeHtml(prefs.preferred_audio_language || '')}" placeholder="留空跟随用户全局设置（如 zh / en / ja）">
+            </label>
+            <label>条目默认字幕语言偏好
+              <input type="text" id="em-pref-sub" value="${escapeHtml(prefs.preferred_subtitle_language || '')}" placeholder="留空跟随用户全局设置">
+            </label>
+          </div>
+          <div class="card" style="background:var(--bg);margin-top:12px">
+            <div class="small muted">外部标识</div>
+            <div class="small" style="margin-top:4px">TMDB ID：<code>${escapeHtml(item.tmdb_id || '未匹配')}</code> · IMDb ID：<code>${escapeHtml(item.imdb_id || '未匹配')}</code></div>
+            <div class="small muted" style="margin-top:6px">当前已锁定字段：<span id="em-locked-summary">${lockedSet.size ? escapeHtml(Array.from(lockedSet).join(', ')) : '无'}</span></div>
+          </div>
+        </div>
+
+        <div class="actions end" style="margin-top:16px">
+          <button type="button" class="btn" id="em-cancel">取消</button>
+          <button type="submit" class="btn primary">保存更改</button>
+        </div>
+      </form>`, { size: 'large-modal' });
+
+    // Tab switching + lazy artwork candidates
+    let artLoaded = false;
+    const loadArtCandidates = async () => {
+      if (artLoaded) return;
+      artLoaded = true;
+      try {
+        const res = await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/candidates`);
+        const renderGal = (id, list, kind) => {
+          const el = $(id, body);
+          if (!list?.length) {
+            el.innerHTML = '<span class="muted small">暂无候选（匹配 TMDB 且配置 API Key 后可浏览更多候选图）</span>';
+            return;
+          }
+          el.innerHTML = list.map((c) => `
+            <div class="art-cand ${c.source === 'current' ? 'active' : ''}" data-apply-kind="${kind}" data-apply-url="${escapeHtml(c.apply_url || '')}">
+              <img src="${escapeHtml(c.url)}" loading="lazy" alt="">
+              <span>${escapeHtml(c.label)}</span>
+            </div>`).join('');
+          el.querySelectorAll('[data-apply-url]').forEach((card) => {
+            card.onclick = async () => {
+              const u = card.dataset.applyUrl;
+              if (!u) return;
+              try {
+                await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork`, {
+                  method: 'POST', body: JSON.stringify({ image_type: kind, url: u }),
+                });
+                toast('已应用图片');
+                const prev = $(kind === 'backdrop' ? '#art-prev-backdrop' : '#art-prev-primary', body);
+                prev.style.visibility = 'visible';
+                prev.src = `/Items/${encodeURIComponent(item.id)}/Images/${kind === 'backdrop' ? 'Backdrop' : 'Primary'}?t=${Date.now()}`;
+                triggerRefresh();
+              } catch (e) { toast(e.message, false); }
+            };
+          });
+        };
+        renderGal('#art-gal-primary', res.posters, 'primary');
+        renderGal('#art-gal-backdrop', res.backdrops, 'backdrop');
+      } catch (e) {
+        $('#art-gal-primary', body).innerHTML = `<span class="error-text small">${escapeHtml(e.message)}</span>`;
+      }
+    };
+
+    body.querySelectorAll('.edit-tab').forEach((tab) => {
+      tab.onclick = () => {
+        const key = tab.dataset.etab;
+        body.querySelectorAll('.edit-tab').forEach((t) => t.classList.toggle('active', t === tab));
+        body.querySelectorAll('.edit-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.epane !== key));
+        if (key === 'poster' || key === 'backdrop') loadArtCandidates();
+      };
+    });
+
+    // Field lock toggles
+    body.querySelectorAll('[data-lock-field]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const k = btn.dataset.lockField;
+        if (lockedSet.has(k)) lockedSet.delete(k);
+        else lockedSet.add(k);
+        const isLocked = lockedSet.has(k);
+        btn.classList.toggle('locked', isLocked);
+        btn.innerHTML = icon(isLocked ? 'lock' : 'unlock', 'sm');
+        const sum = $('#em-locked-summary', body);
+        if (sum) sum.textContent = lockedSet.size ? Array.from(lockedSet).join(', ') : '无';
+      };
+    });
+
+    // Artwork uploads / url / delete
+    const wireArt = (kind) => {
+      const fileInp = $(`#art-file-${kind}`, body);
+      const urlBtn = $(`#art-apply-url-${kind}`, body);
+      const delBtn = $(`#art-del-${kind}`, body);
+      const prev = $(`#art-prev-${kind}`, body);
+      const imgPathName = kind === 'backdrop' ? 'Backdrop' : 'Primary';
+      fileInp.onchange = async () => {
+        const file = fileInp.files?.[0];
+        if (!file) return;
+        try {
+          const resp = await fetch(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/upload?image_type=${kind}&api_key=${encodeURIComponent(state.token)}`, {
+            method: 'POST', body: file,
+          });
+          if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || '上传失败');
+          toast('图片已上传并应用');
+          prev.style.visibility = 'visible';
+          prev.src = `/Items/${encodeURIComponent(item.id)}/Images/${imgPathName}?t=${Date.now()}`;
+          lockedSet.add(kind === 'backdrop' ? 'backdrop' : 'poster');
+          triggerRefresh();
+        } catch (e) { toast(e.message, false); }
+      };
+      urlBtn.onclick = async () => {
+        const u = $(`#art-url-${kind}`, body).value.trim();
+        if (!u) return;
+        try {
+          await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork`, {
+            method: 'POST', body: JSON.stringify({ image_type: kind, url: u }),
+          });
+          toast('图片已下载并应用');
+          prev.style.visibility = 'visible';
+          prev.src = `/Items/${encodeURIComponent(item.id)}/Images/${imgPathName}?t=${Date.now()}`;
+          triggerRefresh();
+        } catch (e) { toast(e.message, false); }
+      };
+      delBtn.onclick = async () => {
+        if (!confirm(`确认清除当前${kind === 'backdrop' ? '背景图' : '海报'}？`)) return;
+        await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork?image_type=${kind}`, { method: 'DELETE' });
+        prev.style.visibility = 'hidden';
+        toast('已清除图片');
+        triggerRefresh();
+      };
+    };
+    wireArt('primary');
+    wireArt('backdrop');
+
+    $('#em-cancel', body).onclick = closeModal;
+    $('#edit-meta-form', body).onsubmit = async (e) => {
+      e.preventDefault();
+      const splitComma = (s) => String(s || '').split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+      const thumbByTypeAndName = new Map();
+      const thumbByName = new Map();
+      (item.people || []).forEach((p) => {
+        if (!p || !p.name || !p.thumb) return;
+        const nameKey = String(p.name).trim().toLowerCase();
+        thumbByTypeAndName.set(`${p.person_type || 'Actor'}|${nameKey}`, p.thumb);
+        if (!thumbByName.has(nameKey)) thumbByName.set(nameKey, p.thumb);
+      });
+      const findThumb = (type, name) => {
+        const nameKey = String(name).trim().toLowerCase();
+        return thumbByTypeAndName.get(`${type}|${nameKey}`) || thumbByName.get(nameKey) || null;
+      };
+      const nextPeople = [];
+      splitComma($('#em-directors', body).value).forEach((name) => nextPeople.push({ name, role: null, person_type: 'Director', thumb: findThumb('Director', name) }));
+      splitComma($('#em-writers', body).value).forEach((name) => nextPeople.push({ name, role: null, person_type: 'Writer', thumb: findThumb('Writer', name) }));
+      $('#em-actors', body).value.split(/\r?\n/).forEach((line) => {
+        const t = line.trim();
+        if (!t) return;
+        const [name, role] = t.split('|').map((x) => x.trim());
+        if (name) nextPeople.push({ name, role: role || null, person_type: 'Actor', thumb: findThumb('Actor', name) });
+      });
+      const collectionIds = Array.from(body.querySelectorAll('[data-em-col]:checked')).map((c) => c.dataset.emCol);
+      const nextPrefs = {
+        ...prefs,
+        preferred_audio_language: $('#em-pref-audio', body).value.trim(),
+        preferred_subtitle_language: $('#em-pref-sub', body).value.trim(),
+      };
+      if ($('#em-pref-sort', body)) nextPrefs.episode_sorting = $('#em-pref-sort', body).value;
+      if ($('#em-pref-season', body)) nextPrefs.season_display = $('#em-pref-season', body).value;
+
+      try {
+        await api(`/api/admin/media/${encodeURIComponent(item.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            title: $('#em-title', body).value.trim(),
+            sort_title: $('#em-sort', body).value.trim(),
+            original_title: $('#em-orig', body).value.trim(),
+            year: $('#em-year', body).value ? Number($('#em-year', body).value) : null,
+            premiere_date: $('#em-prem', body).value.trim(),
+            content_rating: $('#em-cr', body).value.trim(),
+            rating: $('#em-rating', body).value ? Number($('#em-rating', body).value) : null,
+            tagline: $('#em-tagline', body).value.trim(),
+            studios: splitComma($('#em-studios', body).value),
+            overview: $('#em-overview', body).value.trim(),
+            genres: splitComma($('#em-genres', body).value),
+            labels: splitComma($('#em-labels', body).value),
+            people: nextPeople,
+            collection_ids: collectionIds,
+            locked_fields: Array.from(lockedSet),
+            item_prefs: nextPrefs,
+            metadata_locked: $('#em-lock-all', body).checked,
+          }),
+        });
+        toast('元数据已保存');
+        closeModal();
+        triggerRefresh();
+      } catch (err) { toast(err.message, false); }
+    };
+  }
+
+  // ---------- Subtitle Manager Modal ----------
+
+  async function openSubtitleManagerModal(itemId, initialFileId = null) {
+    const d = await fetchDetail(itemId);
+    const files = d.files || [];
+    if (!files.length) return toast('此条目暂无关联视频文件', false);
+    const isAdmin = Boolean(state.user?.is_admin);
+    let currentFile = files.find((f) => f.id === initialFileId) || files[0];
+
+    const renderBody = (body) => {
+      const embedded = (currentFile.streams || []).filter((s) => s.stream_type === 'Subtitle');
+      const external = currentFile.subtitles || [];
+      body.innerHTML = `
+        ${files.length > 1 ? `
+          <label style="margin-bottom:12px">选择视频版本
+            <select id="sm-file-sel">${files.map((f) => `<option value="${escapeHtml(f.id)}" ${f.id === currentFile.id ? 'selected' : ''}>${escapeHtml(f.version_label || f.container.toUpperCase())} (${formatBytes(f.size)})</option>`).join('')}</select>
+          </label>` : ''}
+        ${isAdmin ? `
+          <div class="sub-upload-zone" id="sm-dropzone">
+            <div class="inline-controls" style="justify-content:center;flex-wrap:wrap">
+              <select id="sm-lang" style="width:auto">
+                <option value="zh">中文 (zh)</option>
+                <option value="zh-CN">简体中文 (zh-CN)</option>
+                <option value="zh-TW">繁体中文 (zh-TW)</option>
+                <option value="en">英文 (en)</option>
+                <option value="ja">日语 (ja)</option>
+                <option value="ko">韩语 (ko)</option>
+                <option value="">自动识别</option>
+              </select>
+              <input type="text" id="sm-title" placeholder="字幕标题（可选）" style="width:160px">
+              <label class="checkbox-row"><input type="checkbox" id="sm-forced"> 强制 (Forced)</label>
+              <label class="checkbox-row"><input type="checkbox" id="sm-default" checked> 设为默认</label>
+            </div>
+            <div class="inline-controls" style="justify-content:center;margin-top:10px">
+              <button type="button" class="btn primary small" id="sm-online-search-btn">${icon('search', 'sm')} 在线搜索字幕…</button>
+              <label class="btn small">${icon('upload', 'sm')} 选择并上传字幕<input type="file" id="sm-file-input" accept=".srt,.ass,.ssa,.vtt,.sub" hidden></label>
+              <button type="button" class="btn small" id="sm-rescan-btn">${icon('refresh', 'sm')} 重扫同目录字幕</button>
+            </div>
+            <div class="muted small" style="margin-top:6px">支持拖放 .srt / .ass / .ssa / .vtt / .sub，Web 播放器原生兼容 SRT/VTT/ASS</div>
+          </div>` : ''}
+
+        <h4 style="margin:14px 0 8px">外挂字幕 (${external.length})</h4>
+        ${external.length ? `
+          <table class="data-table">
+            <thead><tr><th>#</th><th>格式</th><th>语言</th><th>标题</th><th>大小</th><th>操作</th></tr></thead>
+            <tbody>${external.map((s) => `
+              <tr>
+                <td>${s.sub_index}</td>
+                <td><span class="badge accent">${escapeHtml(String(s.format || '').toUpperCase())}</span>${s.is_default ? ' <span class="badge ok">默认</span>' : ''}${s.is_forced ? ' <span class="badge">强制</span>' : ''}</td>
+                <td>${escapeHtml(s.language || '-')}</td>
+                <td class="small">${escapeHtml(s.title || s.path.split('/').pop())}</td>
+                <td class="small muted">${formatBytes(s.size)}</td>
+                <td>
+                  <div class="inline-controls">
+                    <button type="button" class="btn small" data-sub-use="${s.sub_index}" title="设为当前播放选中">选中</button>
+                    <a class="btn small" href="/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/${s.sub_index}/download?api_key=${encodeURIComponent(state.token)}" target="_blank">${icon('download', 'sm')}</a>
+                    ${isAdmin ? `
+                      <button type="button" class="btn small" data-sub-edit="${s.sub_index}">${icon('edit', 'sm')}</button>
+                      <button type="button" class="btn danger small" data-sub-del="${s.sub_index}">${icon('trash', 'sm')}</button>
+                    ` : ''}
+                  </div>
+                </td>
+              </tr>`).join('')}</tbody>
+          </table>` : '<div class="muted small">暂无外挂字幕</div>'}
+
+        <h4 style="margin:16px 0 8px">内封字幕轨道 (${embedded.length})</h4>
+        ${embedded.length ? `
+          <table class="data-table">
+            <thead><tr><th>#</th><th>编码</th><th>语言</th><th>标题</th><th>操作</th></tr></thead>
+            <tbody>${embedded.map((s) => `
+              <tr>
+                <td>${s.stream_index}</td>
+                <td><span class="badge">${escapeHtml(String(s.codec || '').toUpperCase())}</span>${s.is_default ? ' <span class="badge ok">默认</span>' : ''}${s.is_forced ? ' <span class="badge">强制</span>' : ''}</td>
+                <td>${escapeHtml(s.language || '-')}</td>
+                <td class="small">${escapeHtml(s.title || '-')}</td>
+                <td><button type="button" class="btn small" data-int-use="${s.stream_index}">设为默认轨</button></td>
+              </tr>`).join('')}</tbody>
+          </table>` : '<div class="muted small">暂无内封字幕轨道</div>'}
+      `;
+
+      const sel = $('#sm-file-sel', body);
+      if (sel) {
+        sel.onchange = () => {
+          currentFile = files.find((f) => f.id === sel.value) || currentFile;
+          renderBody(body);
+        };
+      }
+
+      const doUpload = async (file) => {
+        if (!file) return;
+        const q = new URLSearchParams({
+          filename: file.name,
+          language: $('#sm-lang', body).value,
+          title: $('#sm-title', body).value.trim(),
+          forced: $('#sm-forced', body).checked ? '1' : '0',
+          default: $('#sm-default', body).checked ? '1' : '0',
+          api_key: state.token,
+        });
+        try {
+          const resp = await fetch(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/upload?${q}`, {
+            method: 'POST', body: file,
+          });
+          if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || '上传失败');
+          toast('字幕上传成功');
+          const nd = await fetchDetail(itemId);
+          currentFile = (nd.files || []).find((f) => f.id === currentFile.id) || nd.files?.[0];
+          renderBody(body);
+          triggerRefresh();
+        } catch (e) { toast(e.message, false); }
+      };
+
+      const inp = $('#sm-file-input', body);
+      if (inp) inp.onchange = () => doUpload(inp.files?.[0]);
+
+      const dz = $('#sm-dropzone', body);
+      if (dz) {
+        dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('dragover'); };
+        dz.ondragleave = () => dz.classList.remove('dragover');
+        dz.ondrop = (e) => {
+          e.preventDefault();
+          dz.classList.remove('dragover');
+          doUpload(e.dataTransfer?.files?.[0]);
+        };
+      }
+
+      const osBtn = $('#sm-online-search-btn', body);
+      if (osBtn) osBtn.onclick = () => openSubtitleSearchModal(itemId, currentFile.id);
+
+      const rescan = $('#sm-rescan-btn', body);
+      if (rescan) {
+        rescan.onclick = async () => {
+          try {
+            const r = await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/rescan`, { method: 'POST' });
+            toast(`已重扫字幕：发现 ${r.count} 个外挂字幕`);
+            currentFile.subtitles = r.subtitles || [];
+            renderBody(body);
+            triggerRefresh();
+          } catch (e) { toast(e.message, false); }
+        };
+      }
+
+      body.querySelectorAll('[data-sub-use]').forEach((b) => {
+        b.onclick = async () => {
+          await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/streams`, {
+            method: 'PUT', body: JSON.stringify({ subtitle_stream_key: `ext:${b.dataset.subUse}` }),
+          });
+          toast('已设为默认播放字幕');
+          triggerRefresh();
+        };
+      });
+      body.querySelectorAll('[data-int-use]').forEach((b) => {
+        b.onclick = async () => {
+          await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/streams`, {
+            method: 'PUT', body: JSON.stringify({ subtitle_stream_key: `int:${b.dataset.intUse}` }),
+          });
+          toast('已记录默认内封字幕偏好');
+          triggerRefresh();
+        };
+      });
+      body.querySelectorAll('[data-sub-edit]').forEach((b) => {
+        b.onclick = async () => {
+          const idx = Number(b.dataset.subEdit);
+          const s = (currentFile.subtitles || []).find((x) => x.sub_index === idx);
+          if (!s) return;
+          const lang = prompt('字幕语言代码（如 zh / en / ja）：', s.language || '');
+          if (lang === null) return;
+          const title = prompt('字幕显示标题：', s.title || '');
+          if (title === null) return;
+          try {
+            await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/${idx}`, {
+              method: 'PUT', body: JSON.stringify({ language: lang, title }),
+            });
+            toast('字幕信息已更新');
+            const nd = await fetchDetail(itemId);
+            currentFile = (nd.files || []).find((f) => f.id === currentFile.id) || nd.files?.[0];
+            renderBody(body);
+          } catch (e) { toast(e.message, false); }
+        };
+      });
+      body.querySelectorAll('[data-sub-del]').forEach((b) => {
+        b.onclick = async () => {
+          const idx = Number(b.dataset.subDel);
+          const delDisk = confirm('同时删除磁盘上的字幕文件吗？\n（确定 = 删记录并删文件；取消 = 仅中止，不会删除）');
+          if (!delDisk) return;
+          try {
+            await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/${idx}?delete_file=true`, { method: 'DELETE' });
+            toast('已删除外挂字幕');
+            const nd = await fetchDetail(itemId);
+            currentFile = (nd.files || []).find((f) => f.id === currentFile.id) || nd.files?.[0];
+            renderBody(body);
+            triggerRefresh();
+          } catch (e) { toast(e.message, false); }
+        };
+      });
+    };
+
+    const body = openModal(`字幕管理 · ${d.item.title}`, '', { size: 'large-modal' });
+    renderBody(body);
+  }
+
+  // ---------- Media Info (Get Info) + View XML ----------
+
+  async function openMediaInfoModal(itemId) {
+    const d = await fetchDetail(itemId);
+    const files = d.files || [];
+    const isAdmin = Boolean(state.user?.is_admin);
+    const blocks = files.length ? files.map((f, idx) => `
+      <div class="card" style="background:var(--bg);margin-bottom:12px">
+        <div class="row-card-head" style="margin-bottom:8px">
+          <div style="min-width:0;flex:1">
+            <strong>版本 ${idx + 1}${f.version_label ? ` · ${escapeHtml(f.version_label)}` : ''}</strong>
+            ${f.file_exists === false ? '<span class="badge danger">磁盘文件缺失</span>' : ''}
+            <div class="small" style="word-break:break-all;margin-top:4px"><code>${escapeHtml(f.path)}</code></div>
+          </div>
+          <div class="inline-controls">
+            <a class="btn small" href="/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(f.id)}/download?api_key=${encodeURIComponent(state.token)}" target="_blank">${icon('download', 'sm')} 下载</a>
+            ${isAdmin ? `<button type="button" class="btn danger small" data-del-ver="${escapeHtml(f.id)}">${icon('trash', 'sm')} 移除版本</button>` : ''}
+          </div>
+        </div>
+        <div class="kv-grid small">
+          <div><span class="muted">大小</span><span>${formatBytes(f.size)}</span></div>
+          <div><span class="muted">容器</span><span>${escapeHtml(String(f.container || '-').toUpperCase())}</span></div>
+          <div><span class="muted">总码率</span><span>${f.bitrate ? `${Math.round(f.bitrate / 1000)} kbps` : '-'}</span></div>
+          <div><span class="muted">分辨率</span><span>${f.width && f.height ? `${f.width}×${f.height}` : '-'}</span></div>
+          <div><span class="muted">时长</span><span>${f.duration_ms ? formatDuration(f.duration_ms / 1000) : '-'}</span></div>
+          <div><span class="muted">探测状态</span><span>${escapeHtml(f.probe_status)}</span></div>
+        </div>
+        <table class="data-table" style="margin-top:10px">
+          <thead><tr><th>#</th><th>类型</th><th>编码</th><th>语言</th><th>详细参数</th></tr></thead>
+          <tbody>
+            ${(f.streams || []).map((s) => `
+              <tr>
+                <td>${s.stream_index}</td>
+                <td>${escapeHtml(s.stream_type)}</td>
+                <td>${escapeHtml(s.codec_long_name || s.codec || '-')}</td>
+                <td>${escapeHtml(s.language || '-')}</td>
+                <td class="muted small">${escapeHtml([
+                  s.profile,
+                  s.width && s.height ? `${s.width}×${s.height}` : null,
+                  s.bit_depth ? `${s.bit_depth}bit` : null,
+                  s.video_range,
+                  s.color_primaries,
+                  s.channel_layout || (s.channels ? `${s.channels}ch` : null),
+                  s.is_default ? '默认' : null,
+                  s.is_forced ? '强制' : null,
+                  s.title,
+                ].filter(Boolean).join(' · '))}</td>
+              </tr>`).join('')}
+            ${(f.subtitles || []).map((s) => `
+              <tr>
+                <td>ext:${s.sub_index}</td>
+                <td>外挂字幕</td>
+                <td>${escapeHtml(String(s.format || '').toUpperCase())}</td>
+                <td>${escapeHtml(s.language || '-')}</td>
+                <td class="muted small">${escapeHtml([formatBytes(s.size), s.is_default ? '默认' : null, s.is_forced ? '强制' : null, s.title].filter(Boolean).join(' · '))}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`).join('') : '<div class="muted">此条目为容器节点（剧集/季），无直接视频文件。</div>';
+
+    const body = openModal(`媒体信息 (Get Info) · ${d.item.title}`, `
+      ${blocks}
+      <div class="actions" style="justify-content:space-between;margin-top:12px">
+        <button type="button" class="btn small" id="mi-view-xml">${icon('code', 'sm')} 查看 XML</button>
+        <button type="button" class="btn" id="mi-close">关闭</button>
+      </div>`, { size: 'large-modal' });
+    $('#mi-close', body).onclick = closeModal;
+    $('#mi-view-xml', body).onclick = () => openXmlModal(itemId, d.item.title);
+    body.querySelectorAll('[data-del-ver]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm('确认从媒体库移除此版本文件记录？（仅移除数据库记录，不删除磁盘文件）')) return;
+        try {
+          const r = await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(b.dataset.delVer)}?delete_file=false`, { method: 'DELETE' });
+          toast(r.item_deleted ? '已移除最后一个版本，条目已清空' : '已移除该版本');
+          closeModal();
+          if (r.item_deleted) window.QnapApp.navigate('#!/home');
+          else triggerRefresh();
+        } catch (e) { toast(e.message, false); }
+      };
+    });
+  }
+
+  async function openXmlModal(itemId, title = '') {
+    try {
+      const resp = await fetch(`/api/admin/media/${encodeURIComponent(itemId)}/xml?api_key=${encodeURIComponent(state.token)}`);
+      if (!resp.ok) throw new Error('获取 XML 失败');
+      const xmlText = await resp.text();
+      const body = openModal(`查看 XML · ${title}`, `
+        <pre class="xml-viewer">${escapeHtml(xmlText)}</pre>
+        <div class="actions" style="justify-content:space-between;margin-top:12px">
+          <div class="inline-controls">
+            <button type="button" class="btn small" id="xml-copy">${icon('copy', 'sm')} 复制 XML</button>
+            <a class="btn small" href="/library/metadata/${encodeURIComponent(itemId)}?X-Plex-Token=${encodeURIComponent(state.token)}" target="_blank">新标签打开原生端点</a>
+          </div>
+          <button type="button" class="btn" id="xml-close">关闭</button>
+        </div>`, { size: 'large-modal' });
+      $('#xml-close', body).onclick = closeModal;
+      $('#xml-copy', body).onclick = async () => {
+        try { await navigator.clipboard.writeText(xmlText); toast('已复制 XML'); }
+        catch { toast('复制失败，请手动选中复制', false); }
+      };
+    } catch (e) { toast(e.message, false); }
+  }
+
+  async function openHistoryModal(itemId, title = '') {
+    const rows = await api(`/api/admin/media/${encodeURIComponent(itemId)}/history`);
+    const body = openModal(`观看记录 · ${title}`, rows.length ? `
+      <table class="data-table">
+        <thead><tr><th>时间</th><th>用户</th><th>条目</th><th>客户端 / 协议</th><th>观看时长</th><th>流量</th></tr></thead>
+        <tbody>${rows.map((r) => `
+          <tr>
+            <td class="small muted">${escapeHtml(formatTime(r.started_at))}</td>
+            <td>${escapeHtml(r.username || r.user_id)}</td>
+            <td class="small">${escapeHtml(r.item_title || '-')}</td>
+            <td class="small">${escapeHtml(r.client_name || r.device_name || '-')} <span class="badge">${escapeHtml(r.protocol)}</span></td>
+            <td class="small">${r.duration_watched_sec ? formatDuration(r.duration_watched_sec) : '-'}</td>
+            <td class="small">${formatBytes(r.bytes_sent)}</td>
+          </tr>`).join('')}</tbody>
+      </table>` : '<div class="muted">暂无观看记录</div>', { size: 'large-modal' });
+    body.insertAdjacentHTML('beforeend', '<div class="actions end" style="margin-top:12px"><button class="btn" id="his-close">关闭</button></div>');
+    $('#his-close', body).onclick = closeModal;
+  }
+
+  async function openDeleteModal(itemId) {
+    const d = await fetchDetail(itemId);
+    const settings = await api('/api/admin/settings').catch(() => ({ allow_media_deletion: false }));
+    const paths = (d.files || []).map((f) => f.path);
+    const body = openModal(`删除条目 · ${d.item.title}`, `
+      <p>确定要删除 <strong>${escapeHtml(d.item.title)}</strong> 吗？</p>
+      ${paths.length ? `<div class="card" style="background:var(--bg);margin:10px 0"><div class="small muted">关联文件 (${paths.length})：</div>${paths.map((p) => `<div class="small" style="word-break:break-all"><code>${escapeHtml(p)}</code></div>`).join('')}</div>` : ''}
+      ${settings.allow_media_deletion ? `
+        <label class="checkbox-row" style="margin:10px 0;color:var(--danger)">
+          <input type="checkbox" id="del-disk-chk"> 同时永久删除上述磁盘文件（不可恢复）
+        </label>` : '<div class="muted small" style="margin:10px 0">提示：全局设置未开启「允许从磁盘删除媒体文件」，本次仅移除数据库索引记录。</div>'}
+      <div class="actions end" style="margin-top:14px">
+        <button type="button" class="btn" id="del-cancel">取消</button>
+        <button type="button" class="btn danger" id="del-confirm">确认删除</button>
+      </div>`, { size: 'small-modal' });
+    $('#del-cancel', body).onclick = closeModal;
+    $('#del-confirm', body).onclick = async () => {
+      const delDisk = Boolean($('#del-disk-chk', body)?.checked);
+      try {
+        const r = await api(`/api/admin/media/${encodeURIComponent(itemId)}?delete_files=${delDisk}`, { method: 'DELETE' });
+        toast(delDisk ? `已删除条目与 ${r.files_removed || 0} 个磁盘文件` : '已从媒体库移除条目');
+        closeModal();
+        if (window.location.hash.startsWith('#!/item/')) window.QnapApp.navigate('#!/home');
+        else triggerRefresh();
+      } catch (e) { toast(e.message, false); }
+    };
+  }
+
+  // ---------- Online Subtitle Search Modal (Plex Style) ----------
+
+  async function openSubtitleSearchModal(itemId, initialFileId = null) {
+    const d = await fetchDetail(itemId);
+    const files = d.files || [];
+    if (!files.length) return toast('此条目暂无关联视频文件', false);
+    const isAdmin = Boolean(state.user?.is_admin);
+    let currentFile = files.find((f) => f.id === initialFileId) || files[0];
+    const item = d.item;
+    const defaultQuery = [
+      item.original_title || item.title,
+      item.item_type === 'Episode' && item.season_number && item.episode_number
+        ? `S${String(item.season_number).padStart(2, '0')}E${String(item.episode_number).padStart(2, '0')}`
+        : (item.year || ''),
+    ].filter(Boolean).join(' ');
+
+    const body = openModal(`搜索字幕 · ${item.title}`, `
+      ${files.length > 1 ? `
+        <label style="margin-bottom:10px">目标视频版本
+          <select id="ss-file-sel">${files.map((f) => `<option value="${escapeHtml(f.id)}" ${f.id === currentFile.id ? 'selected' : ''}>${escapeHtml(f.version_label || f.container.toUpperCase())} (${formatBytes(f.size)})</option>`).join('')}</select>
+        </label>` : ''}
+      <form id="ss-form" class="sub-search-bar">
+        <input type="text" id="ss-query" value="${escapeHtml(defaultQuery)}" placeholder="输入片名 / 英文名 / S01E01…" required>
+        <select id="ss-lang">
+          <option value="zh-CN">简体中文</option>
+          <option value="zh-TW">繁体中文</option>
+          <option value="en">英语</option>
+          <option value="ja">日语</option>
+          <option value="ko">韩语</option>
+          <option value="all">全部语言</option>
+        </select>
+        <button type="submit" class="btn primary small">${icon('search', 'sm')} 搜索</button>
+      </form>
+      <div class="sub-search-opts small muted">
+        <label class="checkbox-row"><input type="checkbox" id="ss-forced"> 仅强制字幕 (Forced)</label>
+        <label class="checkbox-row"><input type="checkbox" id="ss-hi"> 仅听障字幕 (SDH/HI)</label>
+        <span class="sub-search-hint small">默认启用迅雷 / 射手精确 Hash 与 SubtitleCat 免 Key 搜索</span>
+      </div>
+      <div id="ss-providers" class="sub-provider-pills"></div>
+      <div id="ss-results" class="sub-results"><div class="muted small">准备搜索…</div></div>
+      <div class="actions" style="justify-content:space-between;margin-top:12px">
+        <div class="inline-controls">
+          <button type="button" class="btn small" id="ss-upload-btn">${icon('upload', 'sm')} 上传本地字幕…</button>
+          ${isAdmin ? `<button type="button" class="btn ghost small" id="ss-cfg-btn">配置 API Key</button>` : ''}
+        </div>
+        <button type="button" class="btn" id="ss-close">关闭</button>
+      </div>`, { size: 'large-modal' });
+
+    const runSearch = async () => {
+      const provEl = $('#ss-providers', body);
+      const resEl = $('#ss-results', body);
+      provEl.innerHTML = '';
+      resEl.innerHTML = '<div class="muted small" style="padding:18px;text-align:center">正在并发检索迅雷 / 射手 / SubtitleCat 等多源字幕…</div>';
+      const q = new URLSearchParams({
+        q: $('#ss-query', body).value.trim(),
+        language: $('#ss-lang', body).value,
+      });
+      if ($('#ss-forced', body).checked) q.set('forced', '1');
+      if ($('#ss-hi', body).checked) q.set('hearing_impaired', '1');
+      try {
+        const resp = await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/search?${q}`);
+        provEl.innerHTML = (resp.providers_status || []).map((p) => {
+          const cls = p.status === 'ok' ? (p.count > 0 ? 'ok' : '') : (p.status === 'error' ? 'err' : 'skip');
+          const txt = p.status === 'ok' ? `${p.count} 条` : (p.status === 'skipped' ? (p.message || '未启用') : (p.message || '失败'));
+          return `<span class="prov-pill ${cls}" title="${escapeHtml(p.message || '')}">${escapeHtml(p.label)}: ${escapeHtml(txt)}</span>`;
+        }).join('');
+
+        const list = resp.results || [];
+        if (!list.length) {
+          resEl.innerHTML = '<div class="muted small" style="padding:20px;text-align:center">暂未搜到匹配字幕，可尝试切换英文原名、去掉年份，或点击左下角上传本地字幕。</div>';
+          return;
+        }
+        resEl.innerHTML = list.map((r) => `
+          <div class="sub-result-row">
+            <div class="sub-result-meta">
+              <div class="sub-result-title" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</div>
+              <div class="sub-result-badges">
+                <span class="badge accent">${escapeHtml(String(r.format || 'SRT').toUpperCase())}</span>
+                <span class="badge">${escapeHtml(r.language_label || r.language)}</span>
+                <span class="badge">${escapeHtml(r.provider_label || r.provider)}</span>
+                ${r.perfect_match ? '<span class="badge ok">Hash 精确匹配</span>' : ''}
+                ${r.forced ? '<span class="badge">强制</span>' : ''}
+                ${r.hearing_impaired ? '<span class="badge">SDH</span>' : ''}
+                ${r.downloads ? `<span class="muted small">${r.downloads} 次下载</span>` : ''}
+                <span class="muted small">匹配度 ${Math.round(r.score)}</span>
+              </div>
+            </div>
+            ${isAdmin ? `<button type="button" class="btn primary small" data-dl-cid="${escapeHtml(r.candidate_id)}">${icon('download', 'sm')} 下载并应用</button>` : '<span class="muted small">仅管理员可下载</span>'}
+          </div>`).join('');
+
+        resEl.querySelectorAll('[data-dl-cid]').forEach((btn) => {
+          btn.onclick = async () => {
+            const orig = btn.innerHTML;
+            btn.disabled = true;
+            btn.textContent = '下载中…';
+            try {
+              await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/download-online`, {
+                method: 'POST',
+                body: JSON.stringify({ candidate_id: btn.dataset.dlCid, set_default: true }),
+              });
+              toast('字幕已下载保存并设为默认选中');
+              closeModal();
+              triggerRefresh();
+            } catch (e) {
+              btn.disabled = false;
+              btn.innerHTML = orig;
+              toast(e.message, false);
+            }
+          };
+        });
+      } catch (e) {
+        resEl.innerHTML = `<div class="error-text small" style="padding:14px">${escapeHtml(e.message)}</div>`;
+      }
+    };
+
+    const fsel = $('#ss-file-sel', body);
+    if (fsel) fsel.onchange = () => { currentFile = files.find((f) => f.id === fsel.value) || currentFile; runSearch(); };
+    $('#ss-form', body).onsubmit = (e) => { e.preventDefault(); runSearch(); };
+    $('#ss-upload-btn', body).onclick = () => openSubtitleManagerModal(itemId, currentFile.id);
+    if ($('#ss-cfg-btn', body)) {
+      $('#ss-cfg-btn', body).onclick = () => { closeModal(); window.QnapApp.navigate('#!/settings/server/agents'); };
+    }
+    $('#ss-close', body).onclick = closeModal;
+
+    await runSearch();
+  }
+
+  window.QnapMediaMenu = {
+    setChangeHandler,
+    closeContextMenu,
+    openContextMenuForItem,
+    bindCardSelection,
+    setContainerOrder,
+    clearSelection,
+    playItemById,
+    playNextInTree,
+    openPlayVersionModal,
+    copyDirectUrlById,
+    downloadPrimaryFile,
+    toggleWatched,
+    resetProgress,
+    toggleFavorite,
+    refreshSingleItem,
+    analyzeSingleItem,
+    unmatchItem,
+    splitVersions,
+    openFixMatchModal,
+    openAddToPlaylistModal,
+    openAddToCollectionModal,
+    openEditMetadataModal,
+    openSubtitleManagerModal,
+    openSubtitleSearchModal,
+    openMediaInfoModal,
+    openXmlModal,
+    openHistoryModal,
+    openDeleteModal,
+  };
+})();

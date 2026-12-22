@@ -3,17 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>QnapInfuse 影音中心</title>
+  <title>QnapInfuse · 影音管理控制台</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
+  <!-- 登录页 -->
   <div id="login-view" class="login-wrap hidden">
     <div class="login-card">
       <div class="brand">
-        <div class="logo-mark">▶</div>
+        <div class="logo-mark">
+          <img class="brand-svg" src="/assets/favicon.svg" width="40" height="40" alt="QnapInfuse">
+        </div>
         <div>
           <h1>QnapInfuse</h1>
-          <p class="muted">纯 Direct Play 零转码 · Jellyfin/Emby + Plex 双协议</p>
+          <p class="muted small">纯 Direct Play 零转码 · Jellyfin/Emby + Plex 双协议</p>
         </div>
       </div>
       <form id="login-form">
@@ -24,244 +29,74 @@
           <input type="password" id="login-pass" placeholder="默认 admin123" autocomplete="current-password" required>
         </label>
         <p id="login-error" class="error-text hidden"></p>
-        <button type="submit" class="btn primary full">登录</button>
+        <button type="submit" class="btn primary full">登录工作台</button>
       </form>
-      <p class="hint muted">首次部署默认管理员：<code>admin</code> / <code>admin123</code>，登录后请及时修改。</p>
+      <p class="hint muted small">首次部署默认管理员：<code>admin</code> / <code>admin123</code>，登录后请及时修改。</p>
     </div>
   </div>
 
+  <!-- 主工作台（Plex Web 深色双模式布局） -->
   <div id="app-view" class="app-shell hidden">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="logo-mark">▶</div>
-        <div>
-          <div class="brand-name">QnapInfuse</div>
-          <div class="brand-ver muted" id="server-ver">v1.0.0</div>
+    <!-- 顶部全局导航栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="sidebar-toggle-btn" title="折叠/展开侧边栏">
+          <svg class="qi-icon lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+        </button>
+        <button class="brand-btn" id="brand-home-btn" title="返回首页">
+          <img class="brand-svg sm" src="/assets/favicon.svg" width="26" height="26" alt="QnapInfuse">
+          <span class="brand-text" id="topbar-server-name">QnapInfuse</span>
+        </button>
+      </div>
+
+      <div class="topbar-search">
+        <span class="search-icon">
+          <svg class="qi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+        </span>
+        <input type="search" id="global-search-input" placeholder="搜索电影、剧集、其他视频…" autocomplete="off">
+        <div id="global-search-dropdown" class="search-dropdown hidden"></div>
+      </div>
+
+      <div class="topbar-right">
+        <button class="icon-btn activity-btn admin-only" id="topbar-activity-btn" title="活动与仪表盘">
+          <svg class="qi-icon lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 20 9 4 6 12 2 12"/></svg>
+          <span id="activity-dot" class="activity-dot hidden"></span>
+          <span id="activity-count" class="activity-count hidden">0</span>
+        </button>
+        <button class="icon-btn" id="topbar-settings-btn" title="设置与管理">
+          <svg class="qi-icon lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+        </button>
+        <div class="user-menu-wrap">
+          <button class="avatar-btn" id="user-menu-btn">
+            <span class="avatar-circle" id="topbar-avatar">A</span>
+            <span class="avatar-name" id="topbar-username">admin</span>
+          </button>
+          <div id="user-menu-dropdown" class="dropdown-menu hidden">
+            <div class="dropdown-head">
+              <strong id="menu-user-name">admin</strong>
+              <span class="muted small" id="menu-user-role">管理员</span>
+            </div>
+            <button class="dropdown-item" data-nav="#!/settings/account">账户设置</button>
+            <button class="dropdown-item" data-nav="#!/settings/devices">已授权设备</button>
+            <button class="dropdown-item admin-only" data-nav="#!/settings/server/dashboard">服务器仪表盘</button>
+            <div class="dropdown-sep"></div>
+            <button class="dropdown-item danger" id="logout-btn">退出登录</button>
+          </div>
         </div>
       </div>
-      <nav class="nav">
-        <div class="nav-group-label">观影</div>
-        <button class="nav-item active" data-tab="home">海报墙首页</button>
-        <button class="nav-item" data-tab="browse">媒体库浏览</button>
-        <button class="nav-item" data-tab="collections">合集</button>
-        <button class="nav-item" data-tab="playlists">播放列表</button>
+    </header>
 
-        <div class="nav-group-label admin-only">管理</div>
-        <button class="nav-item admin-only" data-tab="dashboard">仪表盘与统计</button>
-        <button class="nav-item admin-only" data-tab="libraries">媒体库管理</button>
-        <button class="nav-item admin-only" data-tab="users">用户与权限</button>
-        <button class="nav-item admin-only" data-tab="settings">系统设置</button>
-      </nav>
-      <div class="sidebar-footer">
-        <div>
-          <div class="small" id="current-user">admin</div>
-          <div class="muted small" id="current-role">管理员</div>
-        </div>
-        <button class="btn ghost small" id="logout-btn">退出</button>
-      </div>
-    </aside>
+    <div class="workspace-body">
+      <!-- 移动端抽屉遮罩 -->
+      <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
+      <!-- 左侧边栏（观影模式 / 设置管理模式 动态切换） -->
+      <aside class="sidebar" id="sidebar"></aside>
 
-    <main class="content">
-      <!-- 海报墙首页 -->
-      <section id="tab-home" class="tab-panel active">
-        <div class="page-head">
-          <h2>海报墙首页</h2>
-          <div class="inline-controls">
-            <input type="search" id="home-search" placeholder="搜索电影 / 剧集…">
-            <button class="btn" id="home-refresh-btn">刷新</button>
-          </div>
-        </div>
-
-        <div id="home-continue-block" class="section-block hidden">
-          <h3>继续观看</h3>
-          <div id="home-continue" class="poster-row"></div>
-        </div>
-
-        <div id="home-nextup-block" class="section-block hidden">
-          <h3>接下来看</h3>
-          <div id="home-nextup" class="poster-row"></div>
-        </div>
-
-        <div id="home-libs-block" class="section-block">
-          <h3>我的媒体库</h3>
-          <div id="home-libs" class="chip-grid"></div>
-        </div>
-
-        <div class="section-block">
-          <h3>最新入库</h3>
-          <div id="home-latest" class="poster-row"></div>
-        </div>
-
-        <div id="home-collections-block" class="section-block hidden">
-          <h3>精选合集</h3>
-          <div id="home-collections" class="chip-grid"></div>
-        </div>
-      </section>
-
-      <!-- 媒体库浏览 -->
-      <section id="tab-browse" class="tab-panel">
-        <div class="page-head">
-          <h2>媒体库浏览</h2>
-          <div class="inline-controls">
-            <select id="browse-lib-filter"><option value="">全部媒体库</option></select>
-            <select id="browse-type-filter">
-              <option value="Movie,Series">电影与剧集</option>
-              <option value="Movie">仅电影</option>
-              <option value="Series">仅剧集</option>
-            </select>
-            <input type="search" id="browse-search" placeholder="搜索片名或剧名…">
-            <button class="btn" id="browse-refresh-btn">刷新</button>
-          </div>
-        </div>
-        <div id="browse-grid" class="poster-row"></div>
-      </section>
-
-      <!-- 合集 -->
-      <section id="tab-collections" class="tab-panel">
-        <div class="page-head">
-          <h2>合集</h2>
-          <button class="btn primary admin-only" id="open-add-col-btn">+ 新建合集</button>
-        </div>
-        <div id="collections-list" class="card-list"></div>
-      </section>
-
-      <!-- 播放列表 -->
-      <section id="tab-playlists" class="tab-panel">
-        <div class="page-head">
-          <h2>播放列表</h2>
-          <button class="btn primary" id="open-add-pl-btn">+ 新建播放列表</button>
-        </div>
-        <div id="playlists-list" class="card-list"></div>
-      </section>
-
-      <!-- 仪表盘与统计（管理员） -->
-      <section id="tab-dashboard" class="tab-panel">
-        <div class="page-head">
-          <h2>仪表盘与统计</h2>
-          <button class="btn primary" id="scan-all-btn">扫描全部媒体库</button>
-        </div>
-        <div class="stats-grid">
-          <div class="stat-card"><span class="muted">电影</span><strong id="stat-movies">0</strong></div>
-          <div class="stat-card"><span class="muted">剧集</span><strong id="stat-series">0</strong></div>
-          <div class="stat-card"><span class="muted">分集</span><strong id="stat-episodes">0</strong></div>
-          <div class="stat-card"><span class="muted">合集</span><strong id="stat-collections">0</strong></div>
-          <div class="stat-card"><span class="muted">活跃会话</span><strong id="stat-sessions">0</strong></div>
-          <div class="stat-card"><span class="muted">7 天播放次数</span><strong id="stat-plays-7d">0</strong></div>
-          <div class="stat-card"><span class="muted">7 天流量</span><strong id="stat-bytes-7d">0 B</strong></div>
-          <div class="stat-card"><span class="muted">30 天播放时长</span><strong id="stat-dur-30d">0 分钟</strong></div>
-        </div>
-
-        <div class="card">
-          <h3>活跃播放会话（实时）</h3>
-          <div id="active-sessions-list" class="muted">当前无活跃播放</div>
-        </div>
-
-        <div class="card">
-          <h3>定时任务</h3>
-          <div id="tasks-list" class="muted">加载中…</div>
-        </div>
-
-        <div class="card">
-          <h3>双协议连接信息（纯 Direct Play 零转码）</h3>
-          <div class="kv-grid">
-            <div><span class="muted">Jellyfin / Emby（Infuse）</span><code id="info-url">-</code></div>
-            <div><span class="muted">Plex 原生 API</span><code id="info-plex-url">-</code></div>
-            <div><span class="muted">Server ID</span><code id="info-server-id">-</code></div>
-            <div><span class="muted">ffprobe 探测</span><code id="info-ffprobe">-</code></div>
-          </div>
-          <div class="actions">
-            <button class="btn" id="copy-url-btn">复制服务器地址</button>
-            <button class="btn" id="gen-my-plex-token-btn">生成我的 X-Plex-Token</button>
-          </div>
-        </div>
-
-        <div class="card">
-          <h3>最近播放历史</h3>
-          <div id="history-list" class="muted">暂无播放历史</div>
-        </div>
-
-        <div class="card">
-          <h3>最近扫描任务</h3>
-          <div id="jobs-list" class="muted">暂无扫描记录</div>
-        </div>
-      </section>
-
-      <!-- 媒体库管理（管理员） -->
-      <section id="tab-libraries" class="tab-panel">
-        <div class="page-head">
-          <h2>媒体库管理</h2>
-          <button class="btn primary" id="open-add-lib-btn">+ 添加媒体库</button>
-        </div>
-        <div id="libraries-list" class="card-list"></div>
-      </section>
-
-      <!-- 用户与权限（管理员） -->
-      <section id="tab-users" class="tab-panel">
-        <div class="page-head">
-          <h2>用户与媒体库权限</h2>
-          <button class="btn primary" id="open-add-user-btn">+ 新建用户</button>
-        </div>
-        <div id="users-list" class="card-list"></div>
-      </section>
-
-      <!-- 系统设置（管理员） -->
-      <section id="tab-settings" class="tab-panel">
-        <div class="page-head"><h2>系统设置</h2></div>
-        <div class="card">
-          <h3>刮削、探测与服务参数</h3>
-          <form id="settings-form" class="form-grid">
-            <label>元数据代理地址（免填 TMDB Key，复刻 Plex 模式）
-              <input type="text" id="set-metadata-proxy-url" placeholder="如 https://your-worker.workers.dev 或 http://vps:8787">
-            </label>
-            <label>元数据代理访问口令（可选）
-              <input type="password" id="set-metadata-proxy-token" placeholder="若代理端设置了 PROXY_TOKEN 则填写">
-            </label>
-            <label>TMDB API Key (v3)
-              <input type="text" id="set-tmdb-key" placeholder="配置了上方元数据代理地址时可留空">
-            </label>
-            <label>TMDB API Base URL
-              <input type="text" id="set-tmdb-api-base" placeholder="https://api.themoviedb.org/3">
-            </label>
-            <label>TMDB 图片 CDN Base URL
-              <input type="text" id="set-tmdb-image-base" placeholder="https://image.tmdb.org/t/p">
-            </label>
-            <label>HTTP / SOCKS5 代理
-              <input type="text" id="set-http-proxy" placeholder="如 http://127.0.0.1:7890">
-            </label>
-            <label>刮削语言
-              <input type="text" id="set-language" placeholder="zh-CN">
-            </label>
-            <label>定时扫盘间隔（分钟，0 为关闭）
-              <input type="number" id="set-scan-interval" min="0" value="0">
-            </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="set-enable-ffprobe" checked> 启用可选 ffprobe 精准轨道探测
-            </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="set-gdm-enabled"> 开启 Plex GDM 局域网广播发现 (UDP 32414)
-            </label>
-            <div class="form-actions">
-              <button type="submit" class="btn primary">保存设置</button>
-            </div>
-          </form>
-        </div>
-
-        <div class="card">
-          <h3>修改当前账号密码</h3>
-          <form id="password-form" class="form-grid">
-            <label>当前密码
-              <input type="password" id="pwd-old" required>
-            </label>
-            <label>新密码（至少 6 位）
-              <input type="password" id="pwd-new" minlength="6" required>
-            </label>
-            <div class="form-actions">
-              <button type="submit" class="btn">更新密码</button>
-            </div>
-          </form>
-        </div>
-      </section>
-    </main>
+      <!-- 主内容区 -->
+      <main class="content" id="main-content">
+        <div class="loading-box muted">加载中…</div>
+      </main>
+    </div>
   </div>
 
   <!-- 媒体详情弹窗 -->
@@ -271,41 +106,57 @@
     </div>
   </div>
 
-  <!-- 添加/编辑媒体库弹窗 -->
+  <!-- 添加/编辑媒体库弹窗（支持多目录 + movies/tvshows/other） -->
   <div id="lib-modal" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
         <h3 id="lib-modal-title">添加媒体库</h3>
-        <button class="btn ghost small" id="close-lib-modal">✕</button>
+        <button class="btn ghost small icon-close" id="close-lib-modal" aria-label="关闭"><svg class="qi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
       <form id="lib-form">
         <input type="hidden" id="lib-edit-id">
-        <label>媒体库名称
-          <input type="text" id="lib-name" placeholder="例如：电影 / 电视剧" required>
-        </label>
-        <label id="lib-type-wrap">内容类型
-          <select id="lib-type">
-            <option value="movies">电影 (Movies)</option>
-            <option value="tvshows">剧集 (TV Shows)</option>
-          </select>
-        </label>
-        <label>媒体目录路径
-          <input type="text" id="lib-path" placeholder="/share/Media/Movies" required>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" id="lib-prefer-nfo" checked> 优先读取本地 NFO 与海报
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" id="lib-enable-watch"> 开启实时目录监听（默认关，保护机械硬盘休眠）
-        </label>
+        <div class="form-row-2">
+          <label>媒体库名称
+            <input type="text" id="lib-name" placeholder="例如：电影 / 电视剧 / 家庭视频" required>
+          </label>
+          <label id="lib-type-wrap">内容类型
+            <select id="lib-type">
+              <option value="movies">电影 (Movies)</option>
+              <option value="tvshows">剧集 (TV Shows)</option>
+              <option value="other">其他视频 (Other Videos)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="field-block">
+          <div class="field-label-row">
+            <span>媒体目录路径（支持多目录）</span>
+            <button type="button" class="btn small" id="lib-add-path-btn">+ 追加目录</button>
+          </div>
+          <div id="lib-paths-list" class="paths-list"></div>
+        </div>
+
         <div class="fs-browser">
           <div class="fs-bar">
-            <button type="button" class="btn small" id="fs-up-btn">上级目录</button>
+            <button type="button" class="btn small" id="fs-up-btn">上级</button>
             <code id="fs-current">/</code>
-            <button type="button" class="btn small" id="fs-pick-btn">选中当前目录</button>
+            <button type="button" class="btn small primary" id="fs-pick-btn">加入选中目录</button>
           </div>
           <div id="fs-entries" class="fs-list"></div>
         </div>
+
+        <div class="form-row-2">
+          <label>刮削语言（留空跟随全局）
+            <input type="text" id="lib-language" placeholder="如 zh-CN / en-US">
+          </label>
+          <div class="check-stack">
+            <label class="checkbox-row"><input type="checkbox" id="lib-prefer-nfo" checked> 优先本地 NFO 与海报</label>
+            <label class="checkbox-row"><input type="checkbox" id="lib-auto-col" checked> 自动生成合集</label>
+            <label class="checkbox-row"><input type="checkbox" id="lib-enable-watch"> 实时目录监听（默认关护盘）</label>
+            <label class="checkbox-row"><input type="checkbox" id="lib-hidden-home"> 从首页推荐隐藏</label>
+          </div>
+        </div>
+
         <div class="actions end">
           <button type="button" class="btn" id="cancel-lib-modal">取消</button>
           <button type="submit" class="btn primary">保存媒体库</button>
@@ -314,23 +165,14 @@
     </div>
   </div>
 
-  <!-- 用户弹窗 -->
-  <div id="user-modal" class="modal hidden">
-    <div class="modal-card small-modal">
+  <!-- 通用编辑模态框（编辑元数据 / 新建用户 / 编辑合集 / 更换海报 / Webhook / Get Info） -->
+  <div id="generic-modal" class="modal hidden">
+    <div class="modal-card" id="generic-modal-card">
       <div class="modal-head">
-        <h3>新建用户</h3>
-        <button class="btn ghost small" id="close-user-modal">✕</button>
+        <h3 id="generic-modal-title">编辑</h3>
+        <button class="btn ghost small icon-close" id="close-generic-modal" aria-label="关闭"><svg class="qi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
-      <form id="user-form">
-        <label>用户名 <input type="text" id="new-user-name" required></label>
-        <label>密码（至少 6 位） <input type="password" id="new-user-pass" minlength="6" required></label>
-        <label class="checkbox-row"><input type="checkbox" id="new-user-admin"> 管理员权限</label>
-        <div id="new-user-libs"></div>
-        <div class="actions end">
-          <button type="button" class="btn" id="cancel-user-modal">取消</button>
-          <button type="submit" class="btn primary">创建用户</button>
-        </div>
-      </form>
+      <div id="generic-modal-body"></div>
     </div>
   </div>
 
@@ -339,15 +181,14 @@
     <div class="modal-card match-modal">
       <div class="modal-head">
         <h3>匹配修正（Fix Match）</h3>
-        <button class="btn ghost small" id="close-rematch-modal">✕</button>
+        <button class="btn ghost small icon-close" id="close-rematch-modal" aria-label="关闭"><svg class="qi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
       <p class="muted small" id="rematch-title" style="margin:0 0 12px"></p>
       <input type="hidden" id="rematch-item-id">
-
       <form id="rematch-search-form" class="rematch-search-form">
         <div class="rematch-search-row">
-          <input type="text" id="rematch-search-query" placeholder="输入片名或剧名搜索 TMDB…" required>
-          <input type="number" id="rematch-search-year" placeholder="年份（可选）" min="1880" max="2100">
+          <input type="text" id="rematch-search-query" placeholder="输入片名或剧名搜索…" required>
+          <input type="number" id="rematch-search-year" placeholder="年份" min="1880" max="2100">
           <select id="rematch-search-type">
             <option value="movie">电影</option>
             <option value="tv">剧集</option>
@@ -355,13 +196,8 @@
           <button type="submit" class="btn primary" id="rematch-search-btn">搜索候选</button>
         </div>
       </form>
-
-      <div id="rematch-results" class="rematch-results">
-        <div class="muted small">点击「搜索候选」直接在线搜索匹配项（免 Key 开箱即用；如已配置 TMDB 则自动优先 TMDB）。</div>
-      </div>
-
+      <div id="rematch-results" class="rematch-results"></div>
       <div class="rematch-divider"><span>或手动指定 ID</span></div>
-
       <form id="rematch-form">
         <div class="rematch-manual-row">
           <input type="text" id="rematch-tmdb-id" placeholder="例如：27205（TMDB ID）或 tt10627720（IMDb ID）" required>
@@ -389,7 +225,17 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
+
   <script src="/assets/player.js"></script>
-  <script src="/assets/app.js"></script>
+  <script src="/assets/js/icons.js"></script>
+  <script src="/assets/js/api.js"></script>
+  <script src="/assets/js/media-menu.js"></script>
+  <script src="/assets/js/media-detail.js"></script>
+  <script src="/assets/js/media.js"></script>
+  <script src="/assets/js/settings-status.js"></script>
+  <script src="/assets/js/settings-server.js"></script>
+  <script src="/assets/js/settings-manage.js"></script>
+  <script src="/assets/js/settings-account.js"></script>
+  <script src="/assets/js/app.js"></script>
 </body>
 </html>

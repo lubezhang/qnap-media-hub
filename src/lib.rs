@@ -17,7 +17,7 @@ use std::time::Instant;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::api::{admin, healthz, jellyfin, plex, stream, AppState};
+use crate::api::{admin, admin_ext, admin_media, healthz, jellyfin, plex, stream, AppState};
 
 fn sanitize_query(raw_query: Option<&str>) -> String {
     let Some(q) = raw_query.filter(|s| !s.is_empty()) else {
@@ -158,6 +158,10 @@ fn jellyfin_router() -> Router<AppState> {
             "/Items/{item_id}/Images/{image_type}/{index}",
             get(stream::get_item_image_indexed).head(stream::get_item_image_indexed),
         )
+        .route(
+            "/Images/People/{filename}",
+            get(stream::get_person_image).head(stream::get_person_image),
+        )
         // 视频与外挂字幕直连流
         .route(
             "/Videos/{item_id}/stream",
@@ -213,7 +217,59 @@ fn plex_router() -> Router<AppState> {
             "/library/collections/{id}/children",
             get(plex::routes::collection_children),
         )
-        .route("/library/metadata/{id}", get(plex::routes::metadata_detail))
+        .route(
+            "/library/metadata/{id}",
+            get(plex::routes::metadata_detail).delete(plex::routes::metadata_delete),
+        )
+        .route(
+            "/library/metadata/{id}/refresh",
+            put(plex::routes::metadata_refresh).post(plex::routes::metadata_refresh),
+        )
+        .route(
+            "/library/metadata/{id}/analyze",
+            put(plex::routes::metadata_analyze).post(plex::routes::metadata_analyze),
+        )
+        .route(
+            "/library/metadata/{id}/unmatch",
+            put(plex::routes::metadata_unmatch).post(plex::routes::metadata_unmatch),
+        )
+        .route(
+            "/library/metadata/{id}/split",
+            put(plex::routes::metadata_split).post(plex::routes::metadata_split),
+        )
+        .route(
+            "/library/metadata/{id}/merge",
+            put(plex::routes::metadata_merge).post(plex::routes::metadata_merge),
+        )
+        .route(
+            "/library/metadata/{id}/media/{media_id}",
+            delete(plex::routes::metadata_delete_media),
+        )
+        .route(
+            "/library/metadata/{id}/related",
+            get(plex::routes::metadata_related),
+        )
+        .route(
+            "/library/metadata/{id}/subtitles",
+            get(plex::routes::metadata_search_subtitles),
+        )
+        .route(
+            "/library/metadata/{id}/similar",
+            get(plex::routes::metadata_related),
+        )
+        .route(
+            "/library/metadata/{id}/posters",
+            post(plex::routes::metadata_set_poster).put(plex::routes::metadata_set_poster),
+        )
+        .route(
+            "/library/metadata/{id}/arts",
+            post(plex::routes::metadata_set_art).put(plex::routes::metadata_set_art),
+        )
+        .route("/library/parts/{part_id}", put(plex::routes::part_set_streams))
+        .route(
+            "/library/parts/{part_id}/subtitles",
+            post(plex::routes::part_upload_subtitle),
+        )
         .route(
             "/library/metadata/{id}/children",
             get(plex::routes::metadata_children),
@@ -278,6 +334,38 @@ fn plex_router() -> Router<AppState> {
             get(plex::routes::status_history),
         )
         .route(
+            "/status/sessions/terminate",
+            delete(plex::routes::status_session_terminate),
+        )
+        .route(
+            "/:/prefs",
+            get(plex::routes::get_prefs).put(plex::routes::set_prefs),
+        )
+        .route("/butler", get(plex::routes::butler_tasks))
+        .route("/butler/{task}", post(plex::routes::butler_run_task))
+        .route("/activities", get(plex::routes::activities))
+        .route("/library/optimize", put(plex::routes::library_optimize))
+        .route(
+            "/library/clean/bundles",
+            put(plex::routes::library_clean_bundles),
+        )
+        .route(
+            "/library/sections/{id}/emptyTrash",
+            put(plex::routes::section_empty_trash),
+        )
+        .route(
+            "/diagnostics/logs",
+            get(admin_ext::download_logs),
+        )
+        .route(
+            "/diagnostics/databases",
+            get(admin_ext::download_database),
+        )
+        .route(
+            "/statistics/bandwidth",
+            get(plex::routes::statistics_bandwidth),
+        )
+        .route(
             "/:/websockets/notifications",
             get(plex::routes::ws_notifications),
         )
@@ -289,6 +377,9 @@ pub fn build_app(state: AppState) -> Router {
         // 健康检查与内嵌 Web（根路径按 Plex/浏览器内容协商）
         .route("/healthz", get(healthz))
         .route("/", get(root_handler))
+        .route("/web", get(web::index_html))
+        .route("/web/", get(web::index_html))
+        .route("/web/index.html", get(web::index_html))
         .route("/admin", get(web::index_html))
         .route("/assets/{*path}", get(web::static_asset))
         // 纯 Rust 外挂字幕转 WebVTT
@@ -311,7 +402,6 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/admin/libraries/{id}/scan", post(admin::scan_one))
         .route("/api/admin/scan", post(admin::scan_all))
         .route("/api/admin/media", get(admin::list_media))
-        .route("/api/admin/media/{id}", get(admin::get_media_detail))
         .route("/api/admin/media/{id}/probe", post(admin::probe_media))
         .route("/api/admin/media/{id}/rematch", post(admin::rematch_media))
         .route("/api/admin/tmdb/search", get(admin::search_tmdb))
@@ -370,12 +460,175 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/admin/stats", get(admin::get_stats))
         .route("/api/admin/tasks", get(admin::list_tasks))
         .route("/api/admin/tasks/{name}/run", post(admin::run_task))
-        .route(
-            "/api/admin/settings",
-            get(admin::get_settings).put(admin::save_settings),
-        )
+        .route("/api/admin/settings", get(admin::get_settings).put(admin::save_settings))
         .route("/api/admin/password", put(admin::change_password))
         .route("/api/admin/fs", get(admin::browse_fs))
+        // 扩展管理端 API（WS / 账户 / 设备 / Webhooks / 仪表盘 / 警报 / 维护 / 诊断）
+        .route("/api/admin/ws", get(admin_ext::admin_ws))
+        .route("/api/admin/account", get(admin_ext::get_account))
+        .route(
+            "/api/admin/account/preferences",
+            put(admin_ext::update_account_preferences),
+        )
+        .route("/api/admin/devices", get(admin_ext::list_devices))
+        .route(
+            "/api/admin/devices/{token_id}",
+            delete(admin_ext::revoke_device),
+        )
+        .route(
+            "/api/admin/webhooks",
+            get(admin_ext::list_webhooks).post(admin_ext::create_webhook),
+        )
+        .route(
+            "/api/admin/webhooks/{id}",
+            put(admin_ext::update_webhook).delete(admin_ext::delete_webhook),
+        )
+        .route("/api/admin/webhooks/{id}/test", post(admin_ext::test_webhook))
+        .route("/api/admin/dashboard", get(admin_ext::get_dashboard))
+        .route(
+            "/api/admin/sessions/{session_key}",
+            delete(admin_ext::terminate_session),
+        )
+        .route(
+            "/api/admin/alerts",
+            get(admin_ext::list_alerts).delete(admin_ext::clear_alerts),
+        )
+        .route("/api/admin/jobs", get(admin_ext::list_jobs))
+        .route("/api/admin/logs", get(admin_ext::list_logs))
+        .route(
+            "/api/admin/libraries/{id}/refresh-metadata",
+            post(admin_ext::refresh_library_metadata),
+        )
+        .route(
+            "/api/admin/libraries/{id}/analyze",
+            post(admin_ext::analyze_library),
+        )
+        .route(
+            "/api/admin/libraries/{id}/empty-trash",
+            post(admin_ext::empty_library_trash),
+        )
+        .route(
+            "/api/admin/media/{id}",
+            get(admin_media::get_media_detail)
+                .put(admin_ext::edit_media)
+                .delete(admin_ext::delete_media),
+        )
+        .route("/api/admin/media/batch", post(admin_media::batch_media))
+        .route(
+            "/api/admin/media/{id}/refresh",
+            post(admin_media::refresh_media),
+        )
+        .route(
+            "/api/admin/media/{id}/analyze",
+            post(admin_media::analyze_media),
+        )
+        .route(
+            "/api/admin/media/{id}/split",
+            post(admin_media::split_media),
+        )
+        .route(
+            "/api/admin/media/{id}/merge",
+            post(admin_media::merge_media),
+        )
+        .route(
+            "/api/admin/media/{id}/watched",
+            post(admin_media::mark_watched_tree).delete(admin_media::unmark_watched_tree),
+        )
+        .route(
+            "/api/admin/media/{id}/reset-progress",
+            post(admin_media::reset_progress),
+        )
+        .route(
+            "/api/admin/media/{id}/history",
+            get(admin_media::item_history),
+        )
+        .route("/api/admin/media/{id}/xml", get(admin_media::item_xml))
+        .route(
+            "/api/admin/media/{id}/unmatch",
+            post(admin_ext::unmatch_media),
+        )
+        .route(
+            "/api/admin/media/{id}/artwork",
+            post(admin_ext::set_media_artwork).delete(admin_media::delete_artwork),
+        )
+        .route(
+            "/api/admin/media/{id}/artwork/upload",
+            post(admin_media::upload_artwork),
+        )
+        .route(
+            "/api/admin/media/{id}/artwork/candidates",
+            get(admin_media::artwork_candidates),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}",
+            delete(admin_media::delete_media_file),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/download",
+            get(admin_media::download_media_file).head(admin_media::download_media_file),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/streams",
+            put(admin_media::set_stream_prefs),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/subtitles",
+            get(admin_media::list_file_subtitles),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/subtitles/upload",
+            post(admin_media::upload_subtitle),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/subtitles/rescan",
+            post(admin_media::rescan_subtitles),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/subtitles/search",
+            get(admin_media::search_online_subtitles),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/subtitles/download-online",
+            post(admin_media::download_online_subtitle),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/subtitles/{sub_index}",
+            put(admin_media::update_subtitle).delete(admin_media::delete_subtitle),
+        )
+        .route(
+            "/api/admin/media/{id}/files/{file_id}/subtitles/{sub_index}/download",
+            get(admin_media::download_subtitle).head(admin_media::download_subtitle),
+        )
+        .route(
+            "/api/admin/maintenance/optimize-db",
+            post(admin_ext::maintenance_optimize_db),
+        )
+        .route(
+            "/api/admin/maintenance/clean-bundles",
+            post(admin_ext::maintenance_clean_bundles),
+        )
+        .route(
+            "/api/admin/maintenance/empty-trash",
+            post(admin_ext::maintenance_empty_trash),
+        )
+        .route(
+            "/api/admin/maintenance/backup-db",
+            post(admin_ext::maintenance_backup_db),
+        )
+        .route(
+            "/api/admin/maintenance/backups",
+            get(admin_ext::maintenance_list_backups),
+        )
+        .route(
+            "/api/admin/diagnostics/logs/download",
+            get(admin_ext::download_logs),
+        )
+        .route(
+            "/api/admin/diagnostics/database/download",
+            get(admin_ext::download_database),
+        )
+        .route("/api/admin/network/test-agent", post(admin_ext::test_agent))
+        .route("/api/admin/network/test-remote", post(admin_ext::test_remote))
         // 原生 Plex API（XML/JSON + WS）
         .merge(plex_router())
         // Jellyfin / Emby Direct Mode API（根路径 + /emby + /jellyfin 前缀）
@@ -384,7 +637,7 @@ pub fn build_app(state: AppState) -> Router {
         .nest("/jellyfin", jellyfin_router())
         .route(
             "/favicon.ico",
-            head(jellyfin::no_content_ok).get(jellyfin::no_content_ok),
+            head(web::favicon_ico).get(web::favicon_ico),
         )
         .layer(middleware::from_fn(access_log_middleware))
         .layer(CorsLayer::permissive())

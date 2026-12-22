@@ -27,58 +27,7 @@ fn user_summary(u: &UserRecord, lib_ids: Vec<String>) -> Value {
 }
 
 fn enrich_item(state: &AppState, user_id: &str, item: &MediaItemRecord) -> Value {
-    let ud = state
-        .db
-        .get_user_item_data(user_id, &item.id)
-        .unwrap_or_default();
-    let files = state
-        .db
-        .list_media_files_for_item(&item.id)
-        .unwrap_or_default();
-    let primary_file = files.first();
-    let (height, video_range, video_codec, audio_codec, channels) = if let Some(f) = primary_file {
-        let streams = state.db.list_streams_for_file(&f.id).unwrap_or_default();
-        let vs = streams.iter().find(|s| s.stream_type == "Video");
-        let aus = streams.iter().find(|s| s.stream_type == "Audio");
-        (
-            vs.and_then(|v| v.height).or(f.height),
-            vs.and_then(|v| v.video_range.clone()),
-            vs.and_then(|v| v.codec.clone()).or_else(|| f.video_codec.clone()),
-            aus.and_then(|a| a.codec.clone()).or_else(|| f.audio_codec.clone()),
-            aus.and_then(|a| a.channels),
-        )
-    } else {
-        (None, None, None, None, None)
-    };
-    let pct = match (item.runtime_ticks, ud.position_ticks) {
-        (Some(rt), pos) if rt > 0 && pos > 0 => ((pos as f64 / rt as f64) * 100.0).min(100.0),
-        _ => 0.0,
-    };
-    let mut obj = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
-    if let Value::Object(ref mut map) = obj {
-        map.insert(
-            "user_data".to_string(),
-            json!({
-                "position_ticks": ud.position_ticks,
-                "played": ud.played,
-                "play_count": ud.play_count,
-                "is_favorite": ud.is_favorite,
-                "played_percentage": pct,
-                "last_played_at": ud.last_played_at
-            }),
-        );
-        map.insert(
-            "badges".to_string(),
-            json!({
-                "height": height,
-                "video_range": video_range,
-                "video_codec": video_codec,
-                "audio_codec": audio_codec,
-                "channels": channels
-            }),
-        );
-    }
-    obj
+    crate::api::admin_media::enrich_item_full(state, user_id, item)
 }
 
 #[derive(Deserialize)]
@@ -228,6 +177,11 @@ pub struct CreateLibraryReq {
     pub prefer_nfo: bool,
     #[serde(default)]
     pub enable_watch: bool,
+    pub language: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_collections: bool,
+    #[serde(default)]
+    pub hidden_from_home: bool,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +192,11 @@ pub struct UpdateLibraryReq {
     pub prefer_nfo: bool,
     #[serde(default)]
     pub enable_watch: bool,
+    pub language: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_collections: bool,
+    #[serde(default)]
+    pub hidden_from_home: bool,
 }
 
 fn default_true() -> bool {
@@ -266,25 +225,21 @@ pub async fn create_library(
     if req.name.trim().is_empty() || clean_paths.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "媒体库名称和路径不能为空");
     }
-    let lib = match state
-        .db
-        .create_library(req.name.trim(), &req.collection_type, &clean_paths, req.prefer_nfo)
-    {
+    let lib = match state.db.create_library_ext(
+        req.name.trim(),
+        &req.collection_type,
+        &clean_paths,
+        req.prefer_nfo,
+        req.enable_watch,
+        req.language.as_deref(),
+        req.auto_collections,
+        req.hidden_from_home,
+    ) {
         Ok(l) => l,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
-    let final_lib = if req.enable_watch {
-        state
-            .db
-            .update_library(&lib.id, &lib.name, &lib.paths, lib.prefer_nfo, true)
-            .ok()
-            .flatten()
-            .unwrap_or(lib)
-    } else {
-        lib
-    };
     let _ = state.watcher.reload(&state.db);
-    (StatusCode::CREATED, Json(final_lib)).into_response()
+    (StatusCode::CREATED, Json(lib)).into_response()
 }
 
 pub async fn update_library(
@@ -310,10 +265,16 @@ pub async fn update_library(
     if req.name.trim().is_empty() || clean_paths.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "媒体库名称和路径不能为空");
     }
-    match state
-        .db
-        .update_library(&id, req.name.trim(), &clean_paths, req.prefer_nfo, req.enable_watch)
-    {
+    match state.db.update_library_ext(
+        &id,
+        req.name.trim(),
+        &clean_paths,
+        req.prefer_nfo,
+        req.enable_watch,
+        req.language.as_deref(),
+        req.auto_collections,
+        req.hidden_from_home,
+    ) {
         Ok(Some(lib)) => {
             let _ = state.watcher.reload(&state.db);
             Json(lib).into_response()
@@ -422,6 +383,7 @@ pub async fn list_media(
         allowed_library_ids: acl::visible_library_ids(&state.db, &user).unwrap_or(None),
         item_types: types,
         search_term: query.get("q").filter(|s| !s.trim().is_empty()).cloned(),
+        person: query.get("person").filter(|s| !s.trim().is_empty()).cloned(),
         sort_by: query.get("sort_by").cloned(),
         sort_desc: query
             .get("sort_order")
@@ -1287,7 +1249,10 @@ pub async fn save_settings(
         return r;
     }
     match state.db.save_settings(&s) {
-        Ok(()) => Json(s).into_response(),
+        Ok(()) => {
+            state.logs.set_max_files(s.log_max_files);
+            Json(s).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }

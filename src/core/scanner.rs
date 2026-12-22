@@ -14,8 +14,8 @@ use crate::core::public_meta::{is_public_id, PublicMetadataClient};
 use crate::core::tmdb::{TmdbClient, TmdbSeasonMetadata};
 use crate::core::{nfo, parser};
 use crate::db::{
-    now_iso, stable_id, Database, ItemQuery, LibraryRecord, MediaFileRecord, MediaItemRecord,
-    ScanJobRecord,
+    now_iso, stable_id, Database, ExternalSubtitleRecord, ItemQuery, LibraryRecord,
+    MediaFileRecord, MediaItemRecord, ScanJobRecord,
 };
 
 const TICKS_PER_MINUTE: i64 = 60 * 10_000_000;
@@ -148,11 +148,13 @@ async fn scan_single_library_inner(
     let started_at = now_iso();
     let settings = db.get_settings()?;
     let tmdb = TmdbClient::from_settings(&settings);
-    let public_meta = if tmdb.is_none() {
+    let public_meta = if tmdb.is_none() && settings.enable_public_fallback {
         Some(PublicMetadataClient::from_settings(&settings))
     } else {
         None
     };
+    let allow_local_assets = lib.prefer_nfo && settings.prefer_local_assets;
+    let allow_auto_collections = settings.auto_collections_enabled && lib.auto_collections;
     let active_probe = if settings.enable_ffprobe {
         probe.filter(|p| p.has_ffprobe())
     } else {
@@ -166,6 +168,31 @@ async fn scan_single_library_inner(
     let mut seen_series: HashMap<String, Option<String>> = HashMap::new();
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
     let mut ignore_cache: HashMap<PathBuf, PlexIgnoreRules> = HashMap::new();
+
+    let custom_ignores: Vec<String> = settings
+        .custom_ignore_patterns
+        .lines()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .collect();
+    let matches_custom_ignore = |p: &Path| -> bool {
+        if custom_ignores.is_empty() {
+            return false;
+        }
+        let s = p.to_string_lossy().to_ascii_lowercase();
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        custom_ignores.iter().any(|pat| {
+            let pat_clean = pat.trim_matches('*');
+            if pat_clean.is_empty() {
+                return false;
+            }
+            name.contains(pat_clean) || s.contains(pat_clean)
+        })
+    };
 
     for root_str in &lib.paths {
         let root = Path::new(root_str);
@@ -190,12 +217,18 @@ async fn scan_single_library_inner(
                     if root_ignore.is_dir_ignored(e.path()) {
                         return false;
                     }
+                    if matches_custom_ignore(e.path()) {
+                        return false;
+                    }
                 }
                 true
             })
             .filter_map(|e| e.ok())
             .filter(|e| {
                 if !e.file_type().is_file() || !parser::is_video_file(e.path()) {
+                    return false;
+                }
+                if matches_custom_ignore(e.path()) {
                     return false;
                 }
                 let dir = e.path().parent().unwrap_or(root);
@@ -224,6 +257,7 @@ async fn scan_single_library_inner(
                     lib,
                     root,
                     &file_path,
+                    allow_local_assets,
                     tmdb.as_ref(),
                     public_meta.as_ref(),
                     active_probe,
@@ -231,6 +265,8 @@ async fn scan_single_library_inner(
                     &mut season_cache,
                 )
                 .await
+            } else if lib.collection_type == "other" {
+                process_other_video(db, lib, &file_path, active_probe).await
             } else {
                 // 对齐 Plex Movie Scanner：跳过明显是剧集的文件名
                 let fname = file_path
@@ -252,6 +288,8 @@ async fn scan_single_library_inner(
                     lib,
                     &file_path,
                     dir_file_count,
+                    allow_local_assets,
+                    allow_auto_collections,
                     tmdb.as_ref(),
                     public_meta.as_ref(),
                     active_probe,
@@ -273,9 +311,16 @@ async fn scan_single_library_inner(
         }
     }
 
-    let pruned = db.prune_stale_files(&lib.id, &started_at)?;
-    if pruned > 0 {
-        tracing::info!(library = %lib.name, pruned, "已清理失效媒体文件记录");
+    if settings.auto_empty_trash {
+        let pruned = db.prune_stale_files(&lib.id, &started_at)?;
+        if pruned > 0 {
+            tracing::info!(library = %lib.name, pruned, "已清理失效媒体文件记录");
+        }
+    } else {
+        let trashed = db.mark_stale_files_trashed(&lib.id, &started_at)?;
+        if trashed > 0 {
+            tracing::info!(library = %lib.name, trashed, "已将缺失媒体标记至回收站");
+        }
     }
     Ok((total, processed, matched, failed))
 }
@@ -293,12 +338,15 @@ fn file_stat(path: &Path) -> Result<(i64, i64, String), String> {
     Ok((size, mtime_ms, fp))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_movie(
     db: &Database,
     paths: &AppPaths,
     lib: &LibraryRecord,
     video_path: &Path,
     dir_file_count: usize,
+    allow_local_assets: bool,
+    allow_auto_collections: bool,
     tmdb: Option<&TmdbClient>,
     public_meta: Option<&PublicMetadataClient>,
     probe: Option<&ProbeManager>,
@@ -320,7 +368,7 @@ async fn process_movie(
         .map(|d| PlexMatchHints::load_merged(&[d]))
         .unwrap_or_default();
 
-    let nfo_meta = if lib.prefer_nfo {
+    let nfo_meta = if allow_local_assets {
         nfo::find_movie_nfo(video_path).and_then(|p| nfo::parse_nfo_file(&p))
     } else {
         None
@@ -417,8 +465,10 @@ async fn process_movie(
     let mut col_poster_remote: Option<String> = None;
 
     if let Some(client) = tmdb {
-        let need_online =
-            overview.is_none() || image_paths.primary.is_none() || tmdb_id.is_none();
+        let need_online = overview.is_none()
+            || image_paths.primary.is_none()
+            || tmdb_id.is_none()
+            || people.is_empty();
         if need_online {
             // 级联：1) tmdb_id 直拉 2) imdb_id /find 反查 3) Levenshtein 打分搜索
             let resolved_tmdb_id = if tmdb_id.is_some() {
@@ -478,6 +528,9 @@ async fn process_movie(
                 if people.is_empty() {
                     people = tm.people;
                 }
+                client
+                    .cache_people_avatars(&paths.images_dir, &mut people)
+                    .await;
                 if col_name.is_none() {
                     col_name = tm.collection_name;
                     col_tmdb_id = col_tmdb_id.or(tm.collection_id);
@@ -498,7 +551,8 @@ async fn process_movie(
             }
         }
     } else if let Some(pub_client) = public_meta {
-        let need_online = overview.is_none() || image_paths.primary.is_none();
+        let need_online =
+            overview.is_none() || image_paths.primary.is_none() || people.is_empty();
         if need_online {
             let fetched = if let Some(iid) = imdb_id.as_deref() {
                 pub_client.fetch_movie_by_imdb(iid).await.ok()
@@ -530,9 +584,21 @@ async fn process_movie(
                 if premiere_date.is_none() {
                     premiere_date = tm.premiere_date;
                 }
+                if runtime_ticks.is_none() {
+                    runtime_ticks = tm.runtime_minutes.map(|m| m * TICKS_PER_MINUTE);
+                }
+                if genres.is_empty() {
+                    genres = tm.genres;
+                }
+                if studios.is_empty() {
+                    studios = tm.studios;
+                }
                 if people.is_empty() {
                     people = tm.people;
                 }
+                pub_client
+                    .cache_people_avatars(&paths.images_dir, &mut people)
+                    .await;
                 pub_client
                     .cache_images(
                         &paths.images_dir,
@@ -571,6 +637,12 @@ async fn process_movie(
         people,
         studios,
         image_paths,
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec![],
+        labels: vec![],
+        item_prefs: serde_json::json!({}),
         date_added: now.clone(),
         updated_at: now,
     })?;
@@ -634,26 +706,28 @@ async fn process_movie(
     let subs = parser::discover_external_subtitles(video_path, sub_start);
     db.replace_streams_and_subs(&file_id, &streams, &subs)?;
 
-    if let Some(cname) = col_name
-        .as_deref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        let mut poster_local: Option<String> = None;
-        if let (Some(client), Some(remote)) = (tmdb, col_poster_remote.as_deref()) {
-            let cid_key = col_tmdb_id.as_deref().unwrap_or(cname);
-            poster_local = client
-                .cache_collection_poster(&paths.images_dir, &stable_id(cid_key), remote)
-                .await;
+    if allow_auto_collections {
+        if let Some(cname) = col_name
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let mut poster_local: Option<String> = None;
+            if let (Some(client), Some(remote)) = (tmdb, col_poster_remote.as_deref()) {
+                let cid_key = col_tmdb_id.as_deref().unwrap_or(cname);
+                poster_local = client
+                    .cache_collection_poster(&paths.images_dir, &stable_id(cid_key), remote)
+                    .await;
+            }
+            let _ = db.upsert_auto_collection(
+                &lib.id,
+                cname,
+                col_overview.as_deref(),
+                col_tmdb_id.as_deref(),
+                poster_local.as_deref(),
+                &item_id,
+            );
         }
-        let _ = db.upsert_auto_collection(
-            &lib.id,
-            cname,
-            col_overview.as_deref(),
-            col_tmdb_id.as_deref(),
-            poster_local.as_deref(),
-            &item_id,
-        );
     }
 
     Ok(is_matched)
@@ -666,6 +740,7 @@ async fn process_episode(
     lib: &LibraryRecord,
     library_root: &Path,
     video_path: &Path,
+    allow_local_assets: bool,
     tmdb: Option<&TmdbClient>,
     public_meta: Option<&PublicMetadataClient>,
     probe: Option<&ProbeManager>,
@@ -708,7 +783,7 @@ async fn process_episode(
     let series_tmdb_id: Option<String> = if let Some(cached_tid) = seen_series.get(&series_id) {
         cached_tid.clone()
     } else {
-        let show_nfo = if lib.prefer_nfo {
+        let show_nfo = if allow_local_assets {
             nfo::find_tvshow_nfo(&series_dir).and_then(|p| nfo::parse_nfo_file(&p))
         } else {
             None
@@ -756,8 +831,10 @@ async fn process_episode(
             .unwrap_or_default();
 
         if let Some(client) = tmdb {
-            let need_online =
-                s_overview.is_none() || s_images.primary.is_none() || s_tmdb.is_none();
+            let need_online = s_overview.is_none()
+                || s_images.primary.is_none()
+                || s_tmdb.is_none()
+                || s_people.is_empty();
             if need_online {
                 // 级联：1) tmdb_id 2) tvdb_id /find 3) imdb_id /find 4) Levenshtein 搜索
                 let resolved_tid = if s_tmdb.is_some() {
@@ -817,6 +894,9 @@ async fn process_episode(
                         s_people = tm.people;
                     }
                     client
+                        .cache_people_avatars(&paths.images_dir, &mut s_people)
+                        .await;
+                    client
                         .cache_images(
                             &paths.images_dir,
                             &series_id,
@@ -828,8 +908,10 @@ async fn process_episode(
                 }
             }
         } else if let Some(pub_client) = public_meta {
-            let need_online =
-                s_overview.is_none() || s_images.primary.is_none() || s_tmdb.is_none();
+            let need_online = s_overview.is_none()
+                || s_images.primary.is_none()
+                || s_tmdb.is_none()
+                || s_people.is_empty();
             if need_online {
                 let resolved_id = if let Some(ref existing_tid) = s_tmdb {
                     if existing_tid.starts_with("tvmaze:") {
@@ -900,6 +982,9 @@ async fn process_episode(
                         s_people = tm.people;
                     }
                     pub_client
+                        .cache_people_avatars(&paths.images_dir, &mut s_people)
+                        .await;
+                    pub_client
                         .cache_images(
                             &paths.images_dir,
                             &series_id,
@@ -935,6 +1020,12 @@ async fn process_episode(
             people: s_people,
             studios: s_studios,
             image_paths: s_images,
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
             date_added: now.clone(),
             updated_at: now.clone(),
         })?;
@@ -943,7 +1034,7 @@ async fn process_episode(
         s_tmdb
     };
 
-    let ep_nfo = if lib.prefer_nfo {
+    let ep_nfo = if allow_local_assets {
         nfo::find_episode_nfo(video_path).and_then(|p| nfo::parse_nfo_file(&p))
     } else {
         None
@@ -1005,7 +1096,7 @@ async fn process_episode(
     });
 
     let season_id = stable_id(&format!("season:{series_id}:{season_num}"));
-    let season_nfo = if lib.prefer_nfo {
+    let season_nfo = if allow_local_assets {
         nfo::find_season_nfo(&series_dir, season_dir_opt, season_num)
             .and_then(|p| nfo::parse_nfo_file(&p))
     } else {
@@ -1065,6 +1156,12 @@ async fn process_episode(
         people: vec![],
         studios: vec![],
         image_paths: season_imgs,
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec![],
+        labels: vec![],
+        item_prefs: serde_json::json!({}),
         date_added: now.clone(),
         updated_at: now.clone(),
     })?;
@@ -1133,6 +1230,12 @@ async fn process_episode(
         people: ep_nfo.as_ref().map(|n| n.people.clone()).unwrap_or_default(),
         studios: vec![],
         image_paths: ep_images,
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec![],
+        labels: vec![],
+        item_prefs: serde_json::json!({}),
         date_added: now.clone(),
         updated_at: now,
     })?;
@@ -1300,6 +1403,229 @@ pub async fn probe_item(
     Ok(probed_count)
 }
 
+/// 处理「其他视频 / 家庭视频」媒体库文件：跳过外部刮削，直接按文件名入库。
+async fn process_other_video(
+    db: &Database,
+    lib: &LibraryRecord,
+    video_path: &Path,
+    probe: Option<&ProbeManager>,
+) -> Result<bool, String> {
+    let path_str = video_path.to_string_lossy().to_string();
+    let (size, mtime_ms, fingerprint) = file_stat(video_path)?;
+    let seen_at = now_iso();
+
+    if let Some(existing) = db.get_media_file_by_path(&path_str)? {
+        if existing.fingerprint == fingerprint {
+            db.touch_media_file_seen(&path_str, &seen_at)?;
+            return Ok(true);
+        }
+    }
+
+    let raw_stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("未命名视频");
+    let clean_title = raw_stem
+        .replace(['.', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = if clean_title.is_empty() {
+        raw_stem.to_string()
+    } else {
+        clean_title
+    };
+    let item_id = stable_id(&format!("other:{path_str}"));
+    let image_paths = nfo::discover_movie_images(video_path);
+    let now = now_iso();
+
+    db.upsert_media_item(&MediaItemRecord {
+        id: item_id.clone(),
+        library_id: lib.id.clone(),
+        parent_id: Some(lib.id.clone()),
+        series_id: None,
+        item_type: "Movie".to_string(),
+        sort_title: title.to_ascii_lowercase(),
+        title,
+        original_title: None,
+        year: None,
+        overview: None,
+        premiere_date: None,
+        runtime_ticks: None,
+        rating: None,
+        season_number: None,
+        episode_number: None,
+        tmdb_id: None,
+        imdb_id: None,
+        metadata_locked: false,
+        genres: vec!["其他视频".to_string()],
+        people: vec![],
+        studios: vec![],
+        image_paths,
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec![],
+        labels: vec![],
+        item_prefs: serde_json::json!({}),
+        date_added: now.clone(),
+        updated_at: now,
+    })?;
+
+    let container = parser::container_from_path(video_path);
+    let file_id = stable_id(&format!("file:{path_str}"));
+    let (
+        probe_status,
+        duration_ms,
+        bitrate,
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        chapters_json,
+        probed_at,
+        streams,
+    ) = build_streams_with_optional_probe(
+        video_path,
+        &container,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        probe,
+    )
+    .await;
+    let runtime_ticks = duration_ms.map(|d| d * TICKS_PER_MS);
+    if let Some(rt) = runtime_ticks {
+        let _ = db.update_item_runtime_ticks(&item_id, rt);
+    }
+    db.upsert_media_file(&MediaFileRecord {
+        id: file_id.clone(),
+        item_id,
+        path: path_str,
+        size,
+        mtime_ms,
+        container,
+        version_label: None,
+        fingerprint,
+        probe_status,
+        duration_ms,
+        bitrate,
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        chapters_json,
+        probed_at,
+        last_seen_at: seen_at,
+    })?;
+    let sub_start = streams.iter().map(|s| s.stream_index).max().unwrap_or(-1) + 1;
+    let subs = parser::discover_external_subtitles(video_path, sub_start);
+    db.replace_streams_and_subs(&file_id, &streams, &subs)?;
+    Ok(true)
+}
+
+/// 刷新单个媒体库中所有未锁定条目的元数据（若存在 TMDB/IMDb ID 则重新拉取）。
+pub async fn refresh_library_metadata(
+    db: &Database,
+    paths: &AppPaths,
+    library_id: &str,
+    events: Option<&EventBus>,
+) -> Result<usize, String> {
+    let items = db.list_items_in_library(library_id)?;
+    let targets: Vec<_> = items
+        .into_iter()
+        .filter(|i| {
+            matches!(i.item_type.as_str(), "Movie" | "Series")
+                && !i.metadata_locked
+                && (i.tmdb_id.is_some() || i.imdb_id.is_some())
+        })
+        .collect();
+    let total = targets.len() as i64;
+    let mut refreshed = 0usize;
+    for (idx, item) in targets.iter().enumerate() {
+        let Some(ref_id) = item.tmdb_id.as_deref().or(item.imdb_id.as_deref()) else {
+            continue;
+        };
+        if rematch_item_by_tmdb(db, paths, &item.id, ref_id).await.is_ok() {
+            refreshed += 1;
+        }
+        if let Some(ev) = events {
+            ev.publish(ServerEvent::JobUpdate {
+                job_id: format!("refresh-{library_id}"),
+                job_type: "library.refresh".to_string(),
+                library_id: Some(library_id.to_string()),
+                status: "running".to_string(),
+                processed: (idx + 1) as i64,
+                total,
+                detail: Some(format!("正在刷新元数据：{}", item.title)),
+            });
+        }
+    }
+    if let Some(ev) = events {
+        ev.publish(ServerEvent::JobUpdate {
+            job_id: format!("refresh-{library_id}"),
+            job_type: "library.refresh".to_string(),
+            library_id: Some(library_id.to_string()),
+            status: "completed".to_string(),
+            processed: total,
+            total,
+            detail: Some(format!("刷新完成：更新 {refreshed} 个条目")),
+        });
+    }
+    Ok(refreshed)
+}
+
+/// 批量调用可选 ffprobe 重新分析媒体库内全部视频轨道。
+pub async fn analyze_library(
+    db: &Database,
+    probe: &ProbeManager,
+    library_id: &str,
+    events: Option<&EventBus>,
+) -> Result<usize, String> {
+    if !probe.has_ffprobe() {
+        return Err("未检测到 ffprobe 二进制，当前为轻量解析模式".to_string());
+    }
+    let items = db.list_items_in_library(library_id)?;
+    let targets: Vec<_> = items
+        .into_iter()
+        .filter(|i| matches!(i.item_type.as_str(), "Movie" | "Episode"))
+        .collect();
+    let total = targets.len() as i64;
+    let mut probed = 0usize;
+    for (idx, item) in targets.iter().enumerate() {
+        if let Ok(n) = probe_item(db, probe, &item.id).await {
+            probed += n;
+        }
+        if let Some(ev) = events {
+            ev.publish(ServerEvent::JobUpdate {
+                job_id: format!("analyze-{library_id}"),
+                job_type: "library.analyze".to_string(),
+                library_id: Some(library_id.to_string()),
+                status: "running".to_string(),
+                processed: (idx + 1) as i64,
+                total,
+                detail: Some(format!("正在分析轨道：{}", item.title)),
+            });
+        }
+    }
+    if let Some(ev) = events {
+        ev.publish(ServerEvent::JobUpdate {
+            job_id: format!("analyze-{library_id}"),
+            job_type: "library.analyze".to_string(),
+            library_id: Some(library_id.to_string()),
+            status: "completed".to_string(),
+            processed: total,
+            total,
+            detail: Some(format!("轨道分析完成：共探测 {probed} 个文件")),
+        });
+    }
+    Ok(probed)
+}
+
 pub async fn rematch_item_by_tmdb(
     db: &Database,
     paths: &AppPaths,
@@ -1319,13 +1645,16 @@ pub async fn rematch_item_by_tmdb(
     imgs.primary = None;
     imgs.backdrop = None;
 
-    let (tm, public_client_used) = if use_public {
+    let (mut tm, public_client_used) = if use_public {
         let pub_client = PublicMetadataClient::from_settings(&settings);
-        let fetched = if is_series {
+        let mut fetched = if is_series {
             pub_client.fetch_tv_by_id(raw_id).await?
         } else {
             pub_client.fetch_movie_by_imdb(raw_id).await?
         };
+        pub_client
+            .cache_people_avatars(&paths.images_dir, &mut fetched.people)
+            .await;
         pub_client
             .cache_images(
                 &paths.images_dir,
@@ -1340,11 +1669,14 @@ pub async fn rematch_item_by_tmdb(
         let client = tmdb_opt
             .as_ref()
             .ok_or_else(|| "请先在系统设置中配置元数据代理地址（免 Key）或 TMDB API Key".to_string())?;
-        let fetched = if is_series {
+        let mut fetched = if is_series {
             client.fetch_tv_by_id(raw_id).await?
         } else {
             client.fetch_movie_by_id(raw_id).await?
         };
+        client
+            .cache_people_avatars(&paths.images_dir, &mut fetched.people)
+            .await;
         client
             .cache_images(
                 &paths.images_dir,
@@ -1356,6 +1688,7 @@ pub async fn rematch_item_by_tmdb(
             .await;
         (fetched, None)
     };
+    let _ = &mut tm;
 
     item.title = tm.title;
     item.sort_title = item.title.to_ascii_lowercase();
@@ -1492,4 +1825,332 @@ pub async fn rematch_item_by_tmdb(
     }
 
     Ok(item)
+}
+
+/// 仅重扫单个媒体文件同目录下的外挂字幕并更新 `external_subtitles`（保留内封轨道）。
+pub fn rescan_subtitles_for_file(
+    db: &Database,
+    file_id: &str,
+) -> Result<Vec<ExternalSubtitleRecord>, String> {
+    let Some(file) = db.get_media_file_by_id(file_id)? else {
+        return Err("媒体文件记录不存在".to_string());
+    };
+    let path = Path::new(&file.path);
+    if !path.is_file() {
+        return Err("视频文件在磁盘上不存在".to_string());
+    }
+    let streams = db.list_streams_for_file(file_id)?;
+    let start_idx = streams.iter().map(|s| s.stream_index).max().unwrap_or(0) + 1;
+    let subs = parser::discover_external_subtitles(path, start_idx.max(100));
+    db.replace_external_subtitles_only(file_id, &subs)?;
+    Ok(subs)
+}
+
+/// 对单个条目（电影 / 剧集 / 季 / 单集）执行 ffprobe 探测与外挂字幕重扫。
+pub async fn analyze_single_item(
+    db: &Database,
+    probe: &ProbeManager,
+    item_id: &str,
+) -> Result<usize, String> {
+    let Some(item) = db.get_media_item(item_id)? else {
+        return Err("媒体条目不存在".to_string());
+    };
+    let mut target_item_ids = vec![item.id.clone()];
+    if item.item_type == "Series" {
+        let eq = ItemQuery {
+            series_id: Some(item.id.clone()),
+            item_types: vec!["Episode".to_string()],
+            limit: 2000,
+            ..Default::default()
+        };
+        if let Ok((eps, _)) = db.query_items("", &eq) {
+            target_item_ids.extend(eps.into_iter().map(|e| e.id));
+        }
+    } else if item.item_type == "Season" {
+        let eq = ItemQuery {
+            parent_id: Some(item.id.clone()),
+            item_types: vec!["Episode".to_string()],
+            limit: 1000,
+            ..Default::default()
+        };
+        if let Ok((eps, _)) = db.query_items("", &eq) {
+            target_item_ids.extend(eps.into_iter().map(|e| e.id));
+        }
+    }
+    let mut total_files = 0usize;
+    for tid in target_item_ids {
+        let files = db.list_media_files_for_item(&tid)?;
+        if files.is_empty() {
+            continue;
+        }
+        let n = probe_item(db, probe, &tid).await.unwrap_or(0);
+        total_files += n;
+        for f in files {
+            let _ = rescan_subtitles_for_file(db, &f.id);
+        }
+    }
+    Ok(total_files)
+}
+
+/// 刷新单个条目元数据（重新读本地 NFO/图片，若已匹配 TMDB 则重新拉取，严格尊重字段锁 `locked_fields`）。
+pub async fn refresh_single_item(
+    db: &Database,
+    paths: &AppPaths,
+    item_id: &str,
+) -> Result<MediaItemRecord, String> {
+    let Some(mut item) = db.get_media_item(item_id)? else {
+        return Err("媒体条目不存在".to_string());
+    };
+    // 显式单条目刷新仅遵守字段级锁 `locked_fields`，避免 `manual_match` 设置的整体 `metadata_locked` 阻断刷新
+    let is_locked = |field: &str, item: &MediaItemRecord| -> bool {
+        item.locked_fields
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(field))
+    };
+
+    let files = db.list_media_files_for_item(&item.id)?;
+    let lib = db.get_library(&item.library_id)?;
+    let allow_local = lib.as_ref().map(|l| l.prefer_nfo).unwrap_or(true);
+
+    // 1) 从本地 NFO 与本地图片补充/刷新未锁定字段
+    if allow_local {
+        if let Some(first_file) = files.first() {
+            let vp = Path::new(&first_file.path);
+            let nfo_opt = if item.item_type == "Episode" {
+                nfo::find_episode_nfo(vp).and_then(|p| nfo::parse_nfo_file(&p))
+            } else {
+                nfo::find_movie_nfo(vp).and_then(|p| nfo::parse_nfo_file(&p))
+            };
+            if let Some(n) = nfo_opt {
+                if !is_locked("title", &item) {
+                    if let Some(v) = n.title { item.title = v; }
+                }
+                if !is_locked("original_title", &item) && n.original_title.is_some() {
+                    item.original_title = n.original_title;
+                }
+                if !is_locked("year", &item) && n.year.is_some() {
+                    item.year = n.year;
+                }
+                if !is_locked("overview", &item) && n.overview.is_some() {
+                    item.overview = n.overview;
+                }
+                if !is_locked("premiere_date", &item) && n.premiere_date.is_some() {
+                    item.premiere_date = n.premiere_date;
+                }
+                if !is_locked("rating", &item) && n.rating.is_some() {
+                    item.rating = n.rating;
+                }
+                if !is_locked("genres", &item) && !n.genres.is_empty() {
+                    item.genres = n.genres;
+                }
+                if !is_locked("studios", &item) && !n.studios.is_empty() {
+                    item.studios = n.studios;
+                }
+                if !is_locked("people", &item) && !n.people.is_empty() {
+                    item.people = n.people;
+                }
+                if item.tmdb_id.is_none() { item.tmdb_id = n.tmdb_id; }
+                if item.imdb_id.is_none() { item.imdb_id = n.imdb_id; }
+            }
+            let local_imgs = if item.item_type == "Episode" {
+                nfo::discover_episode_images(vp)
+            } else {
+                nfo::discover_movie_images(vp)
+            };
+            if !is_locked("poster", &item) && local_imgs.primary.is_some() {
+                item.image_paths.primary = local_imgs.primary;
+            }
+            if !is_locked("backdrop", &item) && local_imgs.backdrop.is_some() {
+                item.image_paths.backdrop = local_imgs.backdrop;
+            }
+            if !is_locked("poster", &item) && local_imgs.thumb.is_some() {
+                item.image_paths.thumb = local_imgs.thumb;
+            }
+            if local_imgs.logo.is_some() && item.image_paths.logo.is_none() {
+                item.image_paths.logo = local_imgs.logo;
+            }
+        }
+    }
+
+    // 2) 若已有 TMDB / 公开源 ID 或 IMDb ID，尝试在线拉取最新元数据与演职员头像（只覆盖未锁字段）
+    if (item.tmdb_id.is_some() || item.imdb_id.is_some())
+        && (item.item_type == "Movie" || item.item_type == "Series")
+    {
+        let settings = db.get_settings().unwrap_or_default();
+        let tmdb_opt = TmdbClient::from_settings(&settings);
+        let pub_client_opt = if settings.enable_public_fallback {
+            Some(PublicMetadataClient::from_settings(&settings))
+        } else {
+            None
+        };
+        let mut used_public = false;
+        let is_series = item.item_type == "Series";
+        let raw_tid = item.tmdb_id.clone();
+        let raw_imdb = item.imdb_id.clone();
+
+        let meta_res = if let Some(ref c) = tmdb_opt {
+            let numeric_tid = raw_tid
+                .as_deref()
+                .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()));
+            let resolved_tid = if let Some(tid) = numeric_tid {
+                Some(tid.to_string())
+            } else if let Some(ref iid) = raw_imdb {
+                let found = if is_series {
+                    c.find_tv_by_external_id(iid, "imdb_id").await.ok().flatten()
+                } else {
+                    c.find_movie_by_imdb(iid).await.ok().flatten()
+                };
+                if let Some(ref new_tid) = found {
+                    item.tmdb_id = Some(new_tid.clone());
+                }
+                found
+            } else {
+                None
+            };
+            if let Some(ref tid) = resolved_tid {
+                if is_series {
+                    c.fetch_tv_by_id(tid).await.ok()
+                } else {
+                    c.fetch_movie_by_id(tid).await.ok()
+                }
+            } else {
+                None
+            }
+        } else if let Some(ref pc) = pub_client_opt {
+            used_public = true;
+            if is_series {
+                let resolved_pid = if let Some(ref tid) = raw_tid {
+                    if tid.starts_with("tvmaze:") {
+                        Some(tid.clone())
+                    } else {
+                        None
+                    }
+                } else if let Some(ref iid) = raw_imdb {
+                    pc.find_tv_by_external_id(iid, "imdb_id").await.ok().flatten()
+                } else {
+                    None
+                };
+                if let Some(ref pid) = resolved_pid {
+                    pc.fetch_tv_by_id(pid).await.ok()
+                } else {
+                    None
+                }
+            } else if let Some(ref imdb) = raw_imdb {
+                pc.fetch_movie_by_imdb(imdb).await.ok()
+            } else if let Some(ref tid) = raw_tid {
+                if tid.starts_with("imdb:") || tid.starts_with("tt") {
+                    pc.fetch_movie_by_imdb(tid).await.ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(mut m) = meta_res {
+            if !is_locked("title", &item) && !m.title.is_empty() {
+                item.title = m.title;
+                item.sort_title = item.title.to_ascii_lowercase();
+            }
+            if !is_locked("original_title", &item) && m.original_title.is_some() {
+                item.original_title = m.original_title;
+            }
+            if !is_locked("year", &item) && m.year.is_some() {
+                item.year = m.year;
+            }
+            if !is_locked("overview", &item) && m.overview.is_some() {
+                item.overview = m.overview;
+            }
+            if !is_locked("premiere_date", &item) && m.premiere_date.is_some() {
+                item.premiere_date = m.premiere_date;
+            }
+            if !is_locked("rating", &item) && m.rating.is_some() {
+                item.rating = m.rating;
+            }
+            if let Some(rm) = m.runtime_minutes {
+                item.runtime_ticks = Some(rm * TICKS_PER_MINUTE);
+            }
+            if !is_locked("genres", &item) && !m.genres.is_empty() {
+                item.genres = m.genres;
+            }
+            if !is_locked("studios", &item) && !m.studios.is_empty() {
+                item.studios = m.studios;
+            }
+            if !is_locked("people", &item) && !m.people.is_empty() {
+                if used_public {
+                    if let Some(ref pc) = pub_client_opt {
+                        pc.cache_people_avatars(&paths.images_dir, &mut m.people)
+                            .await;
+                    }
+                } else if let Some(ref c) = tmdb_opt {
+                    c.cache_people_avatars(&paths.images_dir, &mut m.people)
+                        .await;
+                }
+                item.people = m.people;
+            }
+            if m.imdb_id.is_some() && item.imdb_id.is_none() {
+                item.imdb_id = m.imdb_id;
+            }
+            if !m.tmdb_id.starts_with("imdb:") && item.tmdb_id.is_none() {
+                item.tmdb_id = Some(m.tmdb_id.clone());
+            }
+            let mut fetched_imgs = item.image_paths.clone();
+            if used_public {
+                if let Some(ref pc) = pub_client_opt {
+                    pc.cache_images(
+                        &paths.images_dir,
+                        &item.id,
+                        m.poster_path.as_deref(),
+                        m.backdrop_path.as_deref(),
+                        &mut fetched_imgs,
+                    )
+                    .await;
+                }
+            } else if let Some(ref c) = tmdb_opt {
+                c.cache_images(
+                    &paths.images_dir,
+                    &item.id,
+                    m.poster_path.as_deref(),
+                    m.backdrop_path.as_deref(),
+                    &mut fetched_imgs,
+                )
+                .await;
+            }
+            if !is_locked("poster", &item) && fetched_imgs.primary.is_some() {
+                item.image_paths.primary = fetched_imgs.primary;
+            }
+            if !is_locked("backdrop", &item) && fetched_imgs.backdrop.is_some() {
+                item.image_paths.backdrop = fetched_imgs.backdrop;
+            }
+        }
+    }
+
+    // 3) 若条目是单文件影片/单集，同时刷新外挂字幕
+    for f in &files {
+        let _ = rescan_subtitles_for_file(db, &f.id);
+    }
+
+    // 写回 DB（force_update_metadata 完整持久化 tmdb_id/imdb_id/runtime_ticks/people/locked 状态，保留原有 metadata_locked/locked_fields）
+    db.force_update_metadata(&item)?;
+    let patch = crate::db::models::MediaEditPatch {
+        title: Some(item.title.clone()),
+        original_title: item.original_title.clone(),
+        year: item.year,
+        premiere_date: item.premiere_date.clone(),
+        rating: item.rating,
+        overview: item.overview.clone(),
+        genres: Some(item.genres.clone()),
+        studios: Some(item.studios.clone()),
+        people: Some(item.people.clone()),
+        locked_fields: Some(item.locked_fields.clone()),
+        metadata_locked: Some(item.metadata_locked),
+        ..Default::default()
+    };
+    let _ = db.edit_media_item(&item.id, &patch)?;
+    let _ = db.update_item_image_paths_keep_lock(&item.id, &item.image_paths);
+    db.get_media_item(&item.id)?
+        .ok_or_else(|| "刷新后条目丢失".to_string())
 }

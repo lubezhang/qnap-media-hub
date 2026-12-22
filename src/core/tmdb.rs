@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -964,6 +965,76 @@ impl TmdbClient {
         }
         fs::write(dst, &bytes).is_ok()
     }
+
+    pub async fn cache_people_avatars(&self, images_dir: &Path, people: &mut [PersonEntry]) {
+        let targets: Vec<(usize, String)> = people
+            .iter()
+            .enumerate()
+            .take(30)
+            .filter_map(|(i, p)| {
+                let raw = p.thumb.as_deref()?.trim();
+                if raw.is_empty() || raw.starts_with("/Images/People/") {
+                    return None;
+                }
+                if raw.starts_with('/') || raw.starts_with("http://") || raw.starts_with("https://") {
+                    Some((i, raw.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if targets.is_empty() {
+            return;
+        }
+
+        let results: Vec<(usize, Option<String>)> = stream::iter(targets.into_iter().map(|(idx, raw)| async move {
+            let key = crate::core::person_avatar_key(&raw);
+            if let Some((_p, url)) = crate::core::find_cached_person_avatar(images_dir, &key) {
+                return (idx, Some(url));
+            }
+            let (dl_url, send_token) = if raw.starts_with('/') {
+                (self.image_url("w185", &raw, false), self.use_proxy_images)
+            } else {
+                (raw, false)
+            };
+            let mut req = self.http.get(&dl_url);
+            if send_token {
+                if let TmdbTransport::Proxy {
+                    token: Some(t), ..
+                } = &self.transport
+                {
+                    req = req.header("X-Proxy-Token", t);
+                }
+            }
+            let Ok(resp) = req.send().await else {
+                return (idx, None);
+            };
+            if !resp.status().is_success() {
+                return (idx, None);
+            }
+            let Ok(bytes) = resp.bytes().await else {
+                return (idx, None);
+            };
+            let cached = crate::core::save_person_avatar(images_dir, &key, &bytes);
+            (idx, cached)
+        }))
+        .buffer_unordered(6)
+        .collect()
+        .await;
+
+        for (idx, cached_url) in results {
+            people[idx].thumb = cached_url;
+        }
+        // 确保未处理且仍为远程裸路径的条目不残留无效 thumb（超过 30 人的尾项若为 TMDB 相对路径则置空）
+        for p in people.iter_mut().skip(30) {
+            if let Some(ref t) = p.thumb {
+                if !t.starts_with("/Images/People/") && !t.starts_with("http://") && !t.starts_with("https://") {
+                    p.thumb = None;
+                }
+            }
+        }
+    }
 }
 
 fn pick_best_image(
@@ -1031,30 +1102,50 @@ fn extract_people(credits: Option<Credits>) -> Vec<PersonEntry> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for cast in c.cast.into_iter().take(15) {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut push_unique = |name: String, role: Option<String>, person_type: &str, thumb: Option<String>| {
+        let name_clean = name.trim().to_string();
+        if name_clean.is_empty() {
+            return;
+        }
+        let key = (person_type.to_string(), name_clean.to_lowercase());
+        if !seen.insert(key) {
+            return;
+        }
+        let clean_thumb = thumb
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         out.push(PersonEntry {
-            name: cast.name,
-            role: cast.character,
-            person_type: "Actor".to_string(),
+            name: name_clean,
+            role: role.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
+            person_type: person_type.to_string(),
+            thumb: clean_thumb,
         });
+    };
+
+    // 对齐 Plex TheMovieDB.bundle：严格按 TMDB credits.cast 的 order 字段升序排序
+    let mut sorted_cast = c.cast;
+    sorted_cast.sort_by_key(|m| m.order.unwrap_or(i32::MAX));
+    for cast in sorted_cast.into_iter().take(30) {
+        push_unique(cast.name, cast.character, "Actor", cast.profile_path);
     }
     for crew in c.crew.into_iter() {
         match crew.job.as_deref() {
-            Some("Director") => out.push(PersonEntry {
-                name: crew.name,
-                role: Some("Director".to_string()),
-                person_type: "Director".to_string(),
-            }),
-            Some("Writer") | Some("Screenplay") | Some("Author") => out.push(PersonEntry {
-                name: crew.name,
-                role: crew.job,
-                person_type: "Writer".to_string(),
-            }),
-            Some("Producer") => out.push(PersonEntry {
-                name: crew.name,
-                role: Some("Producer".to_string()),
-                person_type: "Producer".to_string(),
-            }),
+            Some("Director") => push_unique(
+                crew.name,
+                Some("Director".to_string()),
+                "Director",
+                crew.profile_path,
+            ),
+            Some("Writer") | Some("Screenplay") | Some("Author") => {
+                push_unique(crew.name, crew.job, "Writer", crew.profile_path)
+            }
+            Some("Producer") => push_unique(
+                crew.name,
+                Some("Producer".to_string()),
+                "Producer",
+                crew.profile_path,
+            ),
             _ => {}
         }
     }
@@ -1128,12 +1219,16 @@ struct Credits {
 struct CastEntry {
     name: String,
     character: Option<String>,
+    profile_path: Option<String>,
+    #[serde(default)]
+    order: Option<i32>,
 }
 
 #[derive(Deserialize)]
 struct CrewEntry {
     name: String,
     job: Option<String>,
+    profile_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1259,5 +1354,51 @@ mod tests {
             build_bilingual_query_variants("肖申克的救赎"),
             vec!["肖申克的救赎"]
         );
+    }
+
+    #[test]
+    fn extract_people_keeps_profile_path_and_deduplicates() {
+        let credits = Credits {
+            cast: vec![
+                CastEntry {
+                    name: "Carrie-Anne Moss".into(),
+                    character: Some("Trinity".into()),
+                    profile_path: Some("/carrie.jpg".into()),
+                    order: Some(2),
+                },
+                CastEntry {
+                    name: "Keanu Reeves".into(),
+                    character: Some("Neo".into()),
+                    profile_path: Some("/keanu.jpg".into()),
+                    order: Some(0),
+                },
+                CastEntry {
+                    name: "keanu reeves".into(),
+                    character: Some("Duplicate".into()),
+                    profile_path: None,
+                    order: Some(1),
+                },
+            ],
+            crew: vec![
+                CrewEntry {
+                    name: "Lana Wachowski".into(),
+                    job: Some("Director".into()),
+                    profile_path: Some("/lana.jpg".into()),
+                },
+                CrewEntry {
+                    name: "Lana Wachowski".into(),
+                    job: Some("Writer".into()),
+                    profile_path: Some("/lana.jpg".into()),
+                },
+            ],
+        };
+        let people = extract_people(Some(credits));
+        assert_eq!(people.len(), 4);
+        assert_eq!(people[0].name, "Keanu Reeves");
+        assert_eq!(people[0].thumb.as_deref(), Some("/keanu.jpg"));
+        assert_eq!(people[1].name, "Carrie-Anne Moss");
+        assert_eq!(people[2].person_type, "Director");
+        assert_eq!(people[2].thumb.as_deref(), Some("/lana.jpg"));
+        assert_eq!(people[3].person_type, "Writer");
     }
 }

@@ -49,7 +49,13 @@ pub fn spawn_gdm_responder(config: Arc<AppConfig>, db: Database) {
                     Ok(Ok((n, peer))) => {
                         let text = String::from_utf8_lossy(&buf[..n]);
                         if text.starts_with("M-SEARCH") {
-                            let resp = build_gdm_response(&config);
+                            let server_name = db
+                                .get_settings()
+                                .ok()
+                                .map(|s| s.friendly_name)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| config.server_name.clone());
+                            let resp = build_gdm_response_with_name(&config, &server_name);
                             let _ = sock.send_to(resp.as_bytes(), peer).await;
                         }
                     }
@@ -67,6 +73,10 @@ pub fn spawn_gdm_responder(config: Arc<AppConfig>, db: Database) {
 }
 
 pub fn build_gdm_response(config: &AppConfig) -> String {
+    build_gdm_response_with_name(config, &config.server_name)
+}
+
+pub fn build_gdm_response_with_name(config: &AppConfig, server_name: &str) -> String {
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -82,7 +92,7 @@ Updated-At: {}\r\n\
 Version: {}\r\n\
 \r\n",
         config.server_id,
-        config.server_name,
+        server_name,
         config.port,
         config.server_id,
         updated_at,

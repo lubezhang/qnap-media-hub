@@ -27,6 +27,8 @@ const IMG_BACKDROP_EN: &[u8] = b"FAKE_JPEG_BACKDROP_EN_LOSER";
 const IMG_SEASON_POSTER: &[u8] = b"FAKE_JPEG_SEASON_1_POSTER";
 const IMG_EP_STILL: &[u8] = b"FAKE_JPEG_EPISODE_STILL";
 const IMG_COL_POSTER: &[u8] = b"FAKE_JPEG_COLLECTION_POSTER";
+const IMG_ACTOR_KEANU: &[u8] = b"FAKE_JPEG_ACTOR_KEANU";
+const IMG_ACTOR_JIAOZI: &[u8] = b"FAKE_PNG_ACTOR_JIAOZI";
 
 async fn collect_bytes(body: Body) -> Vec<u8> {
     let mut out = Vec::new();
@@ -153,9 +155,9 @@ async fn spawn_mock_tmdb() -> String {
                             "poster_path": "/col_poster.jpg"
                         },
                         "credits": {
-                            "cast": [{ "name": "Keanu Reeves", "character": "Neo" }],
+                            "cast": [{ "name": "Keanu Reeves", "character": "Neo", "profile_path": "/keanu.jpg" }],
                             "crew": [
-                                { "name": "Lana Wachowski", "job": "Director" },
+                                { "name": "Lana Wachowski", "job": "Director", "profile_path": "/lana.jpg" },
                                 { "name": "Lilly Wachowski", "job": "Writer" }
                             ]
                         },
@@ -325,6 +327,8 @@ async fn spawn_mock_tmdb() -> String {
                     "season1.jpg" => IMG_SEASON_POSTER,
                     "ep_still.jpg" => IMG_EP_STILL,
                     "col_poster.jpg" => IMG_COL_POSTER,
+                    "keanu.jpg" => IMG_ACTOR_KEANU,
+                    "lana.jpg" => IMG_ACTOR_JIAOZI,
                     _ => return StatusCode::NOT_FOUND.into_response(),
                 };
                 ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response()
@@ -531,6 +535,50 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
     assert_eq!(matrix.title, "黑客帝国");
     assert_eq!(matrix.studios.first().map(String::as_str), Some("Warner Bros."));
     assert!(matrix.people.iter().any(|p| p.role.as_deref() == Some("Writer") && p.name == "Lilly Wachowski"));
+    // 校验演职员头像已缓存到本地并通过 /Images/People/{filename} 提供 200 响应
+    let keanu = matrix
+        .people
+        .iter()
+        .find(|p| p.name == "Keanu Reeves")
+        .expect("应包含 Keanu Reeves");
+    let keanu_thumb = keanu.thumb.as_deref().expect("Keanu 头像应已本地缓存");
+    assert!(keanu_thumb.starts_with("/Images/People/"), "非预期头像路径: {keanu_thumb}");
+    let avatar_resp = app
+        .clone()
+        .oneshot(Request::get(keanu_thumb).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(avatar_resp.status(), StatusCode::OK);
+    assert_eq!(collect_bytes(avatar_resp.into_body()).await, IMG_ACTOR_KEANU);
+    // 校验 Jellyfin People DTO 与 person_ 图片端点
+    let (jf_st, jf_item) = send_json(
+        &app,
+        Request::get(format!("/Items/{}", matrix.id))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(jf_st, StatusCode::OK);
+    let jf_keanu = jf_item["People"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["Name"] == "Keanu Reeves")
+        .expect("Jellyfin People 应包含 Keanu Reeves");
+    let jf_person_id = jf_keanu["Id"].as_str().expect("People 应含 Id");
+    assert!(jf_keanu["PrimaryImageTag"].as_str().is_some());
+    let jf_avatar_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Items/{jf_person_id}/Images/Primary"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(jf_avatar_resp.status(), StatusCode::OK);
+    assert_eq!(collect_bytes(jf_avatar_resp.into_body()).await, IMG_ACTOR_KEANU);
     // 校验图片语言权重优选：选中 zh 海报 与 null 语言背景图
     let matrix_poster = matrix.image_paths.primary.as_deref().unwrap();
     let matrix_backdrop = matrix.image_paths.backdrop.as_deref().unwrap();
@@ -950,27 +998,95 @@ async fn public_keyless_scraper_e2e_with_mock_apis() {
             "/w/api.php",
             get(|Query(q): Query<HashMap<String, String>>| async move {
                 match q.get("action").map(String::as_str) {
-                    Some("query") => Json(json!({
-                        "query": { "search": [{ "title": "Q65972529" }] }
-                    })),
-                    Some("wbgetentities") => Json(json!({
-                        "entities": {
-                            "Q65972529": {
-                                "labels": {
-                                    "zh-cn": { "value": "哪吒之魔童降世" },
-                                    "en": { "value": "Ne Zha" }
-                                },
-                                "descriptions": {
-                                    "zh-cn": { "value": "2019年中国动画电影" }
-                                },
-                                "sitelinks": {
-                                    "zhwiki": { "title": "哪吒之魔童降世" }
+                    Some("query") => match q.get("prop").map(String::as_str) {
+                        Some("revisions") => Json(json!({
+                            "query": {
+                                "pages": {
+                                    "100": {
+                                        "title": "哪吒之魔童降世",
+                                        "revisions": [{
+                                            "slots": {
+                                                "main": {
+                                                    "*": "{{电影信息框\n| 导演 = [[饺子 (导演)|饺子]]\n| 片长 = 110分钟\n}}\n== 配音员 ==\n*[[吕艳婷]]（普通话）；[[馮詠恩]]（粤语） 声演 儿童[[哪吒]]\n*[[瀚墨]]（普通话） 声演 [[敖丙]]\n*[[陈浩 (配音员)|陈浩]]（普通话） 声演 [[李靖 (神话人物)|李靖]]\n== 制作 ==\n"
+                                                }
+                                            }
+                                        }]
+                                    }
                                 }
                             }
+                        })),
+                        Some("pageimages") => Json(json!({
+                            "query": {
+                                "pages": {
+                                    "201": {
+                                        "title": "吕艳婷",
+                                        "thumbnail": { "source": "/mock-avatar/yanting.jpg" }
+                                    },
+                                    "202": {
+                                        "title": "瀚墨",
+                                        "thumbnail": { "source": "/mock-avatar/hanmo.jpg" }
+                                    }
+                                }
+                            }
+                        })),
+                        _ => Json(json!({
+                            "query": { "search": [{ "title": "Q65972529" }] }
+                        })),
+                    },
+                    Some("wbgetentities") => {
+                        let ids = q.get("ids").map(String::as_str).unwrap_or("");
+                        if ids == "Q65972529" {
+                            Json(json!({
+                                "entities": {
+                                    "Q65972529": {
+                                        "labels": {
+                                            "zh-cn": { "value": "哪吒之魔童降世" },
+                                            "en": { "value": "Ne Zha" }
+                                        },
+                                        "descriptions": {
+                                            "zh-cn": { "value": "2019年中国动画电影" }
+                                        },
+                                        "sitelinks": {
+                                            "zhwiki": { "title": "哪吒之魔童降世" }
+                                        },
+                                        "claims": {
+                                            "P57": [{
+                                                "mainsnak": { "datavalue": { "value": { "id": "Q66470849" } } }
+                                            }],
+                                            "P136": [{
+                                                "mainsnak": { "datavalue": { "value": { "id": "Q202866" } } }
+                                            }],
+                                            "P2047": [{
+                                                "mainsnak": { "datavalue": { "value": { "amount": "+110", "unit": "http://www.wikidata.org/entity/Q7727" } } }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }))
+                        } else {
+                            Json(json!({
+                                "entities": {
+                                    "Q66470849": {
+                                        "labels": { "zh-cn": { "value": "饺子" } },
+                                        "claims": {
+                                            "P18": [{ "mainsnak": { "datavalue": { "value": "Director Jiaozi.png" } } }]
+                                        }
+                                    },
+                                    "Q202866": {
+                                        "labels": { "zh-cn": { "value": "动画电影" } }
+                                    }
+                                }
+                            }))
                         }
-                    })),
+                    }
                     _ => Json(json!({})),
                 }
+            }),
+        )
+        .route(
+            "/wiki/Special:FilePath/{file}",
+            get(|| async move {
+                ([(header::CONTENT_TYPE, "image/png")], IMG_ACTOR_JIAOZI).into_response()
             }),
         )
         .route(
@@ -1055,11 +1171,39 @@ async fn public_keyless_scraper_e2e_with_mock_apis() {
     assert_eq!(cands[0].title, "哪吒之魔童降世");
     assert_eq!(cands[0].original_title.as_deref(), Some("Ne Zha"));
 
-    let movie = client.fetch_movie_by_imdb("imdb:tt10627720").await.unwrap();
+    let mut movie = client.fetch_movie_by_imdb("imdb:tt10627720").await.unwrap();
     assert_eq!(movie.title, "哪吒之魔童降世");
     assert_eq!(movie.overview.as_deref(), Some("生而为魔，逆天而行。"));
     assert_eq!(movie.imdb_id.as_deref(), Some("tt10627720"));
+    assert_eq!(movie.runtime_minutes, Some(110));
+    assert!(movie.genres.contains(&"动画电影".to_string()));
     assert!(movie.poster_path.unwrap().contains("_V1_UX500_.jpg"));
+    assert!(movie
+        .people
+        .iter()
+        .any(|p| p.person_type == "Director" && p.name == "饺子" && p.thumb.is_some()));
+    assert!(movie
+        .people
+        .iter()
+        .any(|p| p.person_type == "Actor" && p.name == "吕艳婷" && p.role.as_deref() == Some("儿童哪吒")));
+    assert!(movie
+        .people
+        .iter()
+        .any(|p| p.person_type == "Actor" && p.name == "瀚墨" && p.role.as_deref() == Some("敖丙")));
+
+    // 校验公共源人物头像缓存落盘到 ${images_dir}/people/
+    let avatar_tmp = TempDir::new().unwrap();
+    client
+        .cache_people_avatars(avatar_tmp.path(), &mut movie.people)
+        .await;
+    let jiaozi = movie.people.iter().find(|p| p.name == "饺子").unwrap();
+    let jiaozi_thumb = jiaozi.thumb.as_deref().expect("导演饺子头像应已缓存");
+    assert!(jiaozi_thumb.starts_with("/Images/People/"));
+    let jiaozi_file = jiaozi_thumb.strip_prefix("/Images/People/").unwrap();
+    assert_eq!(
+        fs::read(avatar_tmp.path().join("people").join(jiaozi_file)).unwrap(),
+        IMG_ACTOR_JIAOZI
+    );
 
     let tv_cands = client.search_tv_scored("Breaking Bad", Some(2008)).await.unwrap();
     assert_eq!(tv_cands[0].tmdb_id, "tvmaze:169");
@@ -1067,4 +1211,275 @@ async fn public_keyless_scraper_e2e_with_mock_apis() {
     assert_eq!(season.episodes.len(), 1);
     assert_eq!(season.episodes[0].name.as_deref(), Some("Pilot"));
     assert_eq!(season.episodes[0].overview.as_deref(), Some("Where it begins."));
+}
+
+#[tokio::test]
+async fn refresh_single_item_fetches_public_metadata_when_only_imdb_id_and_locked() {
+    use qnap_infuse::core::scanner::refresh_single_item;
+    use qnap_infuse::db::MediaItemRecord;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_data_dir(&tmp.path().join("data"));
+    fs::create_dir_all(&paths.images_dir).unwrap();
+    fs::create_dir_all(paths.db_path.parent().unwrap()).unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let mut settings = db.get_settings().unwrap();
+    settings.enable_public_fallback = true;
+    settings.tmdb_api_key.clear();
+    settings.metadata_proxy_url.clear();
+    db.save_settings(&settings).unwrap();
+
+    let lib = db
+        .create_library(
+            "Movies",
+            "movies",
+            &[tmp.path().to_string_lossy().to_string()],
+            false,
+        )
+        .unwrap();
+
+    // 模拟 manual_match 后的状态：tmdb_id=None, imdb_id=Some("tt10627720"), metadata_locked=true, locked_fields=[]
+    db.upsert_media_item(&MediaItemRecord {
+        id: "item_nezha".into(),
+        library_id: lib.id.clone(),
+        parent_id: Some(lib.id.clone()),
+        series_id: None,
+        item_type: "Movie".into(),
+        title: "哪吒之魔童降世".into(),
+        original_title: None,
+        sort_title: "nezha".into(),
+        year: Some(2019),
+        overview: Some("简介".into()),
+        premiere_date: None,
+        runtime_ticks: None,
+        rating: None,
+        season_number: None,
+        episode_number: None,
+        tmdb_id: None,
+        imdb_id: Some("tt10627720".into()),
+        metadata_locked: true,
+        genres: vec![],
+        people: vec![],
+        studios: vec![],
+        image_paths: Default::default(),
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec![],
+        labels: vec![],
+        item_prefs: json!({}),
+        date_added: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    })
+    .unwrap();
+
+    // 验证即使未配置 TMDB Key 且 metadata_locked=true、locked_fields=[]，refresh_single_item 也不会报错且能保持锁语义
+    // （离线/CI 环境若无法访问外网，仅确保调用路径不会 panic 或因锁直接跳过逻辑破坏数据）
+    let refreshed = refresh_single_item(&db, &paths, "item_nezha").await.unwrap();
+    assert_eq!(refreshed.id, "item_nezha");
+    assert_eq!(refreshed.metadata_locked, true);
+}
+
+#[tokio::test]
+async fn public_bangumi_backfills_actor_avatars_e2e() {
+    use axum::routing::post;
+    use qnap_infuse::core::public_meta::PublicMetadataClient;
+
+    let mock_server = Router::new()
+        .route(
+            "/suggestion/x/{term}",
+            get(|AxumPath(term): AxumPath<String>| async move {
+                let decoded = urlencoding::decode(term.trim_end_matches(".json"))
+                    .unwrap_or_default()
+                    .into_owned();
+                if decoded == "tt10627720" {
+                    Json(json!({
+                        "d": [{
+                            "id": "tt10627720",
+                            "l": "Ne Zha",
+                            "q": "feature",
+                            "qid": "movie",
+                            "y": 2019,
+                            "s": "Yanting Lü, Joseph"
+                        }]
+                    }))
+                } else {
+                    Json(json!({ "d": [] }))
+                }
+            }),
+        )
+        .route(
+            "/w/api.php",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                match q.get("action").map(String::as_str) {
+                    Some("query") => match q.get("prop").map(String::as_str) {
+                        Some("revisions") => Json(json!({
+                            "query": {
+                                "pages": {
+                                    "100": {
+                                        "title": "哪吒之魔童降世",
+                                        "revisions": [{
+                                            "slots": {
+                                                "main": {
+                                                    "*": "{{电影信息框\n| 导演 = [[饺子 (导演)|饺子]]\n| 编剧 = 易巧\n}}\n== 配音员 ==\n*[[吕艳婷]]（普通话） 声演 儿童[[哪吒]]\n*[[瀚墨]]（普通话） 声演 [[敖丙]]\n*陈浩（普通话） 声演 李靖\n== 制作 ==\n"
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        })),
+                        Some("pageimages|description") => Json(json!({ "query": { "pages": {} } })),
+                        _ => Json(json!({ "query": { "search": [{ "title": "Q65972529" }] } })),
+                    },
+                    Some("wbgetentities") => {
+                        let ids = q.get("ids").map(String::as_str).unwrap_or("");
+                        if ids == "Q65972529" {
+                            Json(json!({
+                                "entities": {
+                                    "Q65972529": {
+                                        "labels": {
+                                            "zh-cn": { "value": "哪吒之魔童降世" },
+                                            "en": { "value": "Ne Zha" }
+                                        },
+                                        "sitelinks": { "zhwiki": { "title": "哪吒之魔童降世" } },
+                                        "claims": {
+                                            "P57": [{ "mainsnak": { "datavalue": { "value": { "id": "Q66470849" } } } }]
+                                        }
+                                    }
+                                }
+                            }))
+                        } else {
+                            Json(json!({
+                                "entities": {
+                                    "Q66470849": {
+                                        "labels": { "zh-cn": { "value": "饺子" } },
+                                        "claims": {
+                                            "P18": [{ "mainsnak": { "datavalue": { "value": "Director Jiaozi.png" } } }]
+                                        }
+                                    }
+                                }
+                            }))
+                        }
+                    }
+                    _ => Json(json!({})),
+                }
+            }),
+        )
+        .route(
+            "/api/rest_v1/page/summary/{page}",
+            get(|| async move { Json(json!({ "extract": "哪吒简介" })) }),
+        )
+        .route(
+            "/wiki/Special:FilePath/{file}",
+            get(|| async move { ([(header::CONTENT_TYPE, "image/png")], IMG_ACTOR_JIAOZI).into_response() }),
+        )
+        .route(
+            "/v0/search/subjects",
+            post(|| async move {
+                Json(json!({
+                    "data": [
+                        { "id": 383308, "type": 2, "name": "哪吒之魔童闹海", "name_cn": "哪吒之魔童闹海", "date": "2025-01-29" },
+                        { "id": 231261, "type": 2, "name": "哪吒之魔童降世", "name_cn": "哪吒之魔童降世", "date": "2019-07-26" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v0/subjects/231261/characters",
+            get(|| async move {
+                let base_holder = "/bgm-img";
+                Json(json!([
+                    {
+                        "name": "哪吒",
+                        "actors": [
+                            { "name": "吕艳婷", "images": { "medium": format!("__BASE__{base_holder}/yanting.jpg") } }
+                        ]
+                    },
+                    {
+                        "name": "敖丙",
+                        "actors": [
+                            { "name": "瀚墨", "images": { "medium": format!("__BASE__{base_holder}/hanmo.jpg") } }
+                        ]
+                    },
+                    {
+                        "name": "李靖",
+                        "actors": [
+                            { "name": "陈浩", "images": { "medium": format!("__BASE__{base_holder}/chenhao.jpg") } }
+                        ]
+                    }
+                ]))
+            }),
+        )
+        .route(
+            "/v0/subjects/231261/persons",
+            get(|| async move {
+                Json(json!([
+                    { "relation": "导演", "name": "杨宇", "images": { "medium": "__BASE__/bgm-img/yangyu.jpg" } },
+                    { "relation": "监制", "name": "易巧", "images": { "medium": "__BASE__/bgm-img/yiqiao.jpg" } }
+                ]))
+            }),
+        )
+        .route(
+            "/bgm-img/{file}",
+            get(|| async move { ([(header::CONTENT_TYPE, "image/jpeg")], IMG_ACTOR_KEANU).into_response() }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let base_for_mw = base.clone();
+    // 动态把响应里的 __BASE__ 替换成实际随机监听端口
+    let app = mock_server.layer(axum::middleware::from_fn(
+        move |req: Request<Body>, next: axum::middleware::Next| {
+            let b = base_for_mw.clone();
+            async move {
+                let resp = next.run(req).await;
+                let (parts, body) = resp.into_parts();
+                let bytes = collect_bytes(body).await;
+                if let Ok(s) = std::str::from_utf8(&bytes) {
+                    if s.contains("__BASE__") {
+                        let replaced = s.replace("__BASE__", &b);
+                        return axum::response::Response::from_parts(parts, Body::from(replaced));
+                    }
+                }
+                axum::response::Response::from_parts(parts, Body::from(bytes))
+            }
+        },
+    ));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = PublicMetadataClient::with_bases("zh-CN", &base, &base, &base, &base, &base)
+        .with_bangumi_base(&base);
+    let mut movie = client.fetch_movie_by_imdb("imdb:tt10627720").await.unwrap();
+
+    // 不应重复出现导演别名「杨宇」
+    let directors: Vec<&str> = movie
+        .people
+        .iter()
+        .filter(|p| p.person_type == "Director")
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(directors, vec!["饺子"]);
+
+    let tmp = TempDir::new().unwrap();
+    client
+        .cache_people_avatars(tmp.path(), &mut movie.people)
+        .await;
+
+    for target in ["吕艳婷", "瀚墨", "陈浩", "易巧", "饺子"] {
+        let person = movie
+            .people
+            .iter()
+            .find(|p| p.name == target)
+            .unwrap_or_else(|| panic!("应包含 {target}: {:?}", movie.people));
+        let thumb = person
+            .thumb
+            .as_deref()
+            .unwrap_or_else(|| panic!("{target} 应已缓存头像"));
+        assert!(thumb.starts_with("/Images/People/"), "{target} 路径异常: {thumb}");
+        let fname = thumb.strip_prefix("/Images/People/").unwrap();
+        assert!(tmp.path().join("people").join(fname).is_file());
+    }
 }

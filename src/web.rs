@@ -11,6 +11,10 @@ pub async fn index_html() -> Response {
     serve_asset("index.html")
 }
 
+pub async fn favicon_ico() -> Response {
+    serve_asset("favicon.ico")
+}
+
 pub async fn static_asset(axum::extract::Path(path): axum::extract::Path<String>) -> Response {
     serve_asset(path.trim_start_matches('/'))
 }

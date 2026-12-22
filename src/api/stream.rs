@@ -264,7 +264,29 @@ pub async fn stream_subtitle(
         .0
 }
 
-/// 统一 WebVTT 外挂字幕接口：`.vtt` 直出，`.srt` 纯 Rust 实时转换为 WebVTT（零转码、零外部进程）。
+/// 为下载响应附加 Content-Disposition: attachment 头部，复用 Range 零拷贝流式输出。
+pub async fn serve_file_download(
+    path: &Path,
+    filename: &str,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Response {
+    let ct = mime_guess::from_path(path).first_or_octet_stream();
+    let etag = format!("\"{}-dl\"", filename.len());
+    let (mut resp, _) =
+        serve_file_with_range(path, method, headers, ct.as_ref(), etag, None).await;
+    if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
+        let safe_name = filename.replace('"', "_").replace('\r', "").replace('\n', "");
+        let encoded = urlencoding::encode(&safe_name);
+        let disp = format!("attachment; filename=\"{safe_name}\"; filename*=UTF-8''{encoded}");
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+        }
+    }
+    resp
+}
+
+/// 统一 WebVTT 外挂字幕接口：`.vtt` 直出，`.srt`/`.ass`/`.ssa` 纯 Rust 实时转换为 WebVTT（零转码、零外部进程）。
 pub async fn stream_subtitle_vtt(
     State(state): State<AppState>,
     AxumPath((item_id, file_id, index_str)): AxumPath<(String, String, String)>,
@@ -295,10 +317,13 @@ pub async fn stream_subtitle_vtt(
     } else if fmt == "srt" {
         let text = String::from_utf8_lossy(&bytes);
         probe::srt_to_webvtt(&text)
+    } else if fmt == "ass" || fmt == "ssa" {
+        let text = String::from_utf8_lossy(&bytes);
+        probe::ass_to_webvtt(&text)
     } else {
         return json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "纯直连模式仅支持浏览器加载 VTT/SRT 字幕，ASS/SUP 请使用 Infuse 播放",
+            "纯直连模式仅支持浏览器加载 VTT/SRT/ASS/SSA 字幕，PGS/VobSub 请使用 Infuse 播放",
         );
     };
 
@@ -316,6 +341,33 @@ pub async fn get_item_image(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    // 也支持 Jellyfin/Infuse 人物头像：item_id 形如 `person_p_0123456789abcdef`
+    if let Some(stem) = item_id.strip_prefix("person_") {
+        if !stem.is_empty()
+            && stem.len() <= 64
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            if let Some((path, _url)) =
+                crate::core::find_cached_person_avatar(&state.paths.images_dir, stem)
+            {
+                let mime = mime_guess::from_path(&path).first_or_octet_stream();
+                let etag = format!("\"{stem}\"");
+                return serve_file_with_range(
+                    &path,
+                    &method,
+                    &headers,
+                    mime.as_ref(),
+                    etag,
+                    Some("public, max-age=604800"),
+                )
+                .await
+                .0;
+            }
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
     // 也支持合集封面读取
     if let Ok(Some(col)) = state.db.get_collection(&item_id) {
         if let Some(p_str) = col.poster_path {
@@ -364,14 +416,19 @@ pub async fn get_item_image(
     };
     let path = Path::new(&p_str);
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let etag = format!("\"{}-{}\"", item.id, image_type.to_ascii_lowercase());
+    let etag = format!(
+        "\"{}-{}-{}\"",
+        item.id,
+        image_type.to_ascii_lowercase(),
+        item.updated_at
+    );
     serve_file_with_range(
         path,
         &method,
         &headers,
         mime.as_ref(),
         etag,
-        Some("public, max-age=86400"),
+        Some("public, max-age=300"),
     )
     .await
     .0
@@ -384,6 +441,33 @@ pub async fn get_item_image_indexed(
     headers: HeaderMap,
 ) -> Response {
     get_item_image(state, AxumPath((item_id, image_type)), method, headers).await
+}
+
+pub async fn get_person_image(
+    State(state): State<AppState>,
+    AxumPath(filename): AxumPath<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::core::is_safe_person_filename(&filename) {
+        return json_error(StatusCode::BAD_REQUEST, "非法的人物头像文件名");
+    }
+    let path = state.paths.images_dir.join("people").join(&filename);
+    if !path.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mime = mime_guess::from_path(&path).first_or_octet_stream();
+    let etag = format!("\"{filename}\"");
+    serve_file_with_range(
+        &path,
+        &method,
+        &headers,
+        mime.as_ref(),
+        etag,
+        Some("public, max-age=604800"),
+    )
+    .await
+    .0
 }
 
 #[cfg(test)]

@@ -113,6 +113,7 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
     let mut stack: Vec<String> = Vec::new();
     let mut cur_actor_name: Option<String> = None;
     let mut cur_actor_role: Option<String> = None;
+    let mut cur_actor_thumb: Option<String> = None;
     let mut cur_uid_type: Option<String> = None;
     let mut cur_uid_default = false;
     let mut buf = Vec::new();
@@ -124,6 +125,7 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
                 if tag == "actor" {
                     cur_actor_name = None;
                     cur_actor_role = None;
+                    cur_actor_thumb = None;
                 } else if tag == "uniqueid" {
                     cur_uid_type = None;
                     cur_uid_default = false;
@@ -147,6 +149,7 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
                             name,
                             role: cur_actor_role.take().filter(|s| !s.is_empty()),
                             person_type: "Actor".to_string(),
+                            thumb: cur_actor_thumb.take().filter(|s| !s.is_empty()),
                         });
                     }
                 }
@@ -167,6 +170,7 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
                 match (parent, cur) {
                     (Some("actor"), "name") => cur_actor_name = Some(text),
                     (Some("actor"), "role") => cur_actor_role = Some(text),
+                    (Some("actor"), "thumb") => cur_actor_thumb = Some(text),
                     (Some("set"), "name") if meta.collection_name.is_none() => {
                         meta.collection_name = Some(text);
                     }
@@ -225,16 +229,19 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
                         name: text,
                         role: None,
                         person_type: "Director".to_string(),
+                        thumb: None,
                     }),
                     (_, "writer") | (_, "credits") => meta.people.push(PersonEntry {
                         name: text,
                         role: None,
                         person_type: "Writer".to_string(),
+                        thumb: None,
                     }),
                     (_, "producer") => meta.people.push(PersonEntry {
                         name: text,
                         role: None,
                         person_type: "Producer".to_string(),
+                        thumb: None,
                     }),
                     (_, "season") if meta.season.is_none() => meta.season = text.parse::<i32>().ok(),
                     (_, "episode") if meta.episode.is_none() => {
@@ -427,7 +434,7 @@ mod tests {
           <uniqueid type="tvdb">9999</uniqueid>
           <genre>科幻</genre>
           <set><name>诺兰精选</name><overview>导演合集</overview></set>
-          <actor><name>莱昂纳多</name><role>Cobb</role></actor>
+          <actor><name>莱昂纳多</name><role>Cobb</role><thumb>https://example.com/leo.jpg</thumb></actor>
           <writer>Christopher Nolan</writer>
         </movie>"#;
         let m = parse_nfo_str(xml);
@@ -445,6 +452,8 @@ mod tests {
         assert_eq!(m.collection_name.as_deref(), Some("诺兰精选"));
         assert_eq!(m.collection_overview.as_deref(), Some("导演合集"));
         assert_eq!(m.people.len(), 2);
+        assert_eq!(m.people[0].thumb.as_deref(), Some("https://example.com/leo.jpg"));
+        assert_eq!(m.people[1].thumb, None);
     }
 
     #[test]

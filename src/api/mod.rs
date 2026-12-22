@@ -1,4 +1,6 @@
 pub mod admin;
+pub mod admin_ext;
+pub mod admin_media;
 pub mod jellyfin;
 pub mod plex;
 pub mod stream;
@@ -15,8 +17,10 @@ use serde_json::json;
 use crate::auth;
 use crate::config::{AppConfig, AppPaths};
 use crate::core::events::{EventBus, SessionTracker};
+use crate::core::log_capture::LogBuffer;
 use crate::core::probe::ProbeManager;
 use crate::core::scheduler::SchedulerHandle;
+use crate::core::subtitles::SubtitleSearchCache;
 use crate::core::watcher::LibraryWatcher;
 use crate::db::{Database, UserRecord};
 
@@ -30,6 +34,9 @@ pub struct AppState {
     pub sessions: SessionTracker,
     pub watcher: LibraryWatcher,
     pub scheduler: SchedulerHandle,
+    pub logs: LogBuffer,
+    pub subtitle_cache: SubtitleSearchCache,
+    pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl AppState {
@@ -43,6 +50,17 @@ impl AppState {
         db: Database,
         probe: ProbeManager,
     ) -> Self {
+        let log_file = paths.logs_dir.join("qnap-infuse.log");
+        Self::with_components(config, paths, db, probe, LogBuffer::new(Some(log_file), 5))
+    }
+
+    pub fn with_components(
+        config: Arc<AppConfig>,
+        paths: Arc<AppPaths>,
+        db: Database,
+        probe: ProbeManager,
+        logs: LogBuffer,
+    ) -> Self {
         Self {
             config,
             paths,
@@ -52,7 +70,19 @@ impl AppState {
             sessions: SessionTracker::new(),
             watcher: LibraryWatcher::default_watcher(),
             scheduler: SchedulerHandle::new(),
+            logs,
+            subtitle_cache: SubtitleSearchCache::new(),
+            started_at: chrono::Utc::now(),
         }
+    }
+
+    pub fn effective_server_name(&self) -> String {
+        self.db
+            .get_settings()
+            .ok()
+            .map(|s| s.friendly_name)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.config.server_name.clone())
     }
 }
 

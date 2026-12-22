@@ -7,6 +7,24 @@
 
   const $ = (sel) => document.querySelector(sel);
 
+  function getWebPrefs() {
+    try {
+      return JSON.parse(localStorage.getItem('qnap_infuse_web_prefs') || '{}') || {};
+    } catch {
+      return {};
+    }
+  }
+
+  function applySubtitleStyle() {
+    const wp = getWebPrefs();
+    const root = document.documentElement.style;
+    const sizeMap = { small: '16px', medium: '20px', large: '26px' };
+    root.setProperty('--sub-size', sizeMap[wp.sub_size] || '20px');
+    root.setProperty('--sub-color', wp.sub_color || '#ffffff');
+    const alpha = typeof wp.sub_bg_opacity === 'number' ? wp.sub_bg_opacity : 0.65;
+    root.setProperty('--sub-bg', `rgba(0,0,0,${Math.max(0, Math.min(1, alpha))})`);
+  }
+
   function directUrl(itemId, fileId, token) {
     const q = new URLSearchParams({ static: 'true', MediaSourceId: fileId, api_key: token });
     return `/Videos/${encodeURIComponent(itemId)}/stream?${q.toString()}`;
@@ -61,11 +79,13 @@
     }
   }
 
-  function openPlayer({ item, file, startTicks = 0, token, onClose }) {
+  function openPlayer({ item, file, startTicks = 0, selectedSubtitleKey = null, token, onClose }) {
+    applySubtitleStyle();
     window.__onPlayerClosed = onClose;
     activeItem = item;
     activeToken = token;
 
+    const wp = getWebPrefs();
     const modal = $('#player-modal');
     const video = $('#player-video');
     const titleEl = $('#player-title');
@@ -79,25 +99,33 @@
     errBox.classList.add('hidden');
     errBox.textContent = '';
 
-    // 清理旧轨道
     video.querySelectorAll('track').forEach((t) => t.remove());
     subSelect.innerHTML = '<option value="-1">关闭字幕</option>';
 
-    const subs = (file.subtitles || []).filter((s) => ['srt', 'vtt'].includes(String(s.format || '').toLowerCase()));
+    const subs = (file.subtitles || []).filter((s) => ['srt', 'vtt', 'ass', 'ssa'].includes(String(s.format || '').toLowerCase()));
+    let defaultSubIdx = -1;
+    const explicitExtIdx = selectedSubtitleKey && String(selectedSubtitleKey).startsWith('ext:')
+      ? Number(String(selectedSubtitleKey).slice(4))
+      : null;
     subs.forEach((sub, idx) => {
       const track = document.createElement('track');
       track.kind = 'subtitles';
       track.label = sub.title || sub.language || `字幕 ${idx + 1}`;
       track.srclang = sub.language || 'zh';
       track.src = subtitleVttUrl(item.id, file.id, sub.sub_index, token);
-      if (sub.is_default || idx === 0) track.default = false;
+      track.default = false;
       track.dataset.subIdx = String(idx);
       video.appendChild(track);
 
       const opt = document.createElement('option');
       opt.value = String(idx);
-      opt.textContent = track.label;
+      opt.textContent = `${track.label} (${String(sub.format || '').toUpperCase()})`;
       subSelect.appendChild(opt);
+      if (explicitExtIdx !== null && sub.sub_index === explicitExtIdx) {
+        defaultSubIdx = idx;
+      } else if (explicitExtIdx === null && selectedSubtitleKey !== 'none' && defaultSubIdx === -1 && sub.is_default && wp.auto_select_sub !== false) {
+        defaultSubIdx = idx;
+      }
     });
 
     subSelect.onchange = () => {
@@ -106,6 +134,10 @@
         video.textTracks[i].mode = i === chosen ? 'showing' : 'disabled';
       }
     };
+
+    if (defaultSubIdx >= 0) {
+      subSelect.value = String(defaultSubIdx);
+    }
 
     copyBtn.onclick = async () => {
       try {
@@ -123,6 +155,9 @@
     video.onloadedmetadata = () => {
       if (startSec > 2 && (!video.duration || startSec < video.duration - 5)) {
         try { video.currentTime = startSec; } catch { /* ignore */ }
+      }
+      if (defaultSubIdx >= 0 && video.textTracks[defaultSubIdx]) {
+        video.textTracks[defaultSubIdx].mode = 'showing';
       }
       video.play().catch(() => {});
     };
@@ -159,5 +194,5 @@
     });
   });
 
-  window.QnapPlayer = { open: openPlayer, close: closePlayer, directUrl };
+  window.QnapPlayer = { open: openPlayer, close: closePlayer, directUrl, applySubtitleStyle };
 })();

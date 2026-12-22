@@ -1,0 +1,1173 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::{json_error, require_user, AppState, JELLYFIN_COMPAT_VERSION, SERVER_VERSION};
+use crate::auth::acl;
+use crate::core::{scanner, scheduler, webhook};
+use crate::db::{now_iso, MediaEditPatch, UserPreferencesRecord};
+
+// ---------- WebSocket 实时管理事件总线 ----------
+
+pub async fn admin_ws(
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let event_rx = state.events.subscribe();
+    let log_rx = state.logs.subscribe();
+    ws.on_upgrade(move |socket| handle_admin_ws(socket, event_rx, log_rx))
+}
+
+async fn handle_admin_ws(
+    mut socket: WebSocket,
+    mut event_rx: tokio::sync::broadcast::Receiver<crate::core::events::ServerEvent>,
+    mut log_rx: tokio::sync::broadcast::Receiver<crate::core::log_capture::LogEntry>,
+) {
+    loop {
+        tokio::select! {
+            ev = event_rx.recv() => {
+                match ev {
+                    Ok(event) => {
+                        let payload = json!({ "channel": "event", "data": event }).to_string();
+                        if socket.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            lg = log_rx.recv() => {
+                match lg {
+                    Ok(entry) => {
+                        let payload = json!({ "channel": "log", "data": entry }).to_string();
+                        if socket.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Ping(d))) => {
+                        if socket.send(Message::Pong(d)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// ---------- Account & Preferences ----------
+
+pub async fn get_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let prefs = state
+        .db
+        .get_user_preferences(&user.id)
+        .unwrap_or_else(|_| UserPreferencesRecord::default_for(&user.id));
+    let visible_libs = acl::visible_libraries(&state.db, &user).unwrap_or_default();
+    Json(json!({
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "is_admin": user.is_admin,
+            "created_at": user.created_at,
+        },
+        "preferences": prefs,
+        "libraries": visible_libs,
+        "server_name": state.effective_server_name(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct UpdatePrefsReq {
+    pub preferred_audio_language: Option<String>,
+    pub preferred_subtitle_language: Option<String>,
+    pub subtitle_mode: Option<u8>,
+    pub auto_select_audio: Option<bool>,
+    pub web_prefs: Option<Value>,
+}
+
+pub async fn update_account_preferences(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<UpdatePrefsReq>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let mut prefs = state
+        .db
+        .get_user_preferences(&user.id)
+        .unwrap_or_else(|_| UserPreferencesRecord::default_for(&user.id));
+    if let Some(a) = req.preferred_audio_language {
+        prefs.preferred_audio_language = a.trim().to_string();
+    }
+    if let Some(s) = req.preferred_subtitle_language {
+        prefs.preferred_subtitle_language = s.trim().to_string();
+    }
+    if let Some(m) = req.subtitle_mode {
+        prefs.subtitle_mode = m.min(2);
+    }
+    if let Some(auto) = req.auto_select_audio {
+        prefs.auto_select_audio = auto;
+    }
+    if let Some(wp) = req.web_prefs {
+        prefs.web_prefs = wp;
+    }
+    match state.db.save_user_preferences(&prefs) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+// ---------- Authorized Devices ----------
+
+pub async fn list_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let filter = if user.is_admin && query.get("scope").map(|s| s.as_str()) == Some("all") {
+        None
+    } else if user.is_admin && !query.contains_key("scope") {
+        None
+    } else {
+        Some(user.id.as_str())
+    };
+    match state.db.list_all_tokens(filter) {
+        Ok(tokens) => Json(tokens).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn revoke_device(
+    State(state): State<AppState>,
+    AxumPath(token_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let owner_filter = if user.is_admin {
+        None
+    } else {
+        Some(user.id.as_str())
+    };
+    match state.db.revoke_token_by_id(&token_id, owner_filter) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "设备授权记录不存在或无权撤销"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+// ---------- Webhooks ----------
+
+#[derive(Deserialize)]
+pub struct WebhookReq {
+    pub name: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn list_webhooks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let filter = if user.is_admin {
+        None
+    } else {
+        Some(user.id.as_str())
+    };
+    match state.db.list_webhooks(filter) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn create_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<WebhookReq>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let url = req.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return json_error(StatusCode::BAD_REQUEST, "Webhook URL 必须以 http:// 或 https:// 开头");
+    }
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未命名 Webhook");
+    match state
+        .db
+        .create_webhook(&user.id, name, url, &req.events, req.enabled)
+    {
+        Ok(hook) => (StatusCode::CREATED, Json(hook)).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn update_webhook(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<WebhookReq>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(existing) = state.db.get_webhook(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "Webhook 不存在");
+    };
+    if !user.is_admin && existing.user_id != user.id {
+        return json_error(StatusCode::FORBIDDEN, "无权修改该 Webhook");
+    }
+    let url = req.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return json_error(StatusCode::BAD_REQUEST, "Webhook URL 必须以 http:// 或 https:// 开头");
+    }
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&existing.name);
+    let events = if req.events.is_empty() {
+        existing.events
+    } else {
+        req.events
+    };
+    match state.db.update_webhook(&id, name, url, &events, req.enabled) {
+        Ok(Some(hook)) => Json(hook).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "Webhook 不存在"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn delete_webhook(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(existing) = state.db.get_webhook(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "Webhook 不存在");
+    };
+    if !user.is_admin && existing.user_id != user.id {
+        return json_error(StatusCode::FORBIDDEN, "无权删除该 Webhook");
+    }
+    match state.db.delete_webhook(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn test_webhook(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(hook) = state.db.get_webhook(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "Webhook 不存在");
+    };
+    if !user.is_admin && hook.user_id != user.id {
+        return json_error(StatusCode::FORBIDDEN, "无权测试该 Webhook");
+    }
+    match webhook::send_test_webhook(&state.db, &hook, &state.effective_server_name()).await {
+        Ok(code) => Json(json!({ "ok": true, "status": code })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------- Dashboard / Alerts / Jobs / Logs ----------
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if path.is_file() {
+        return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    if !path.is_dir() {
+        return 0;
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                total += e.metadata().map(|m| m.len()).unwrap_or(0);
+            } else if p.is_dir() {
+                total += dir_size_bytes(&p);
+            }
+        }
+    }
+    total
+}
+
+fn detect_lan_ip() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = sock.connect("192.0.2.1:80");
+    let addr = sock.local_addr().ok()?;
+    if addr.ip().is_loopback() || addr.ip().is_unspecified() {
+        None
+    } else {
+        Some(addr.ip().to_string())
+    }
+}
+
+pub async fn get_dashboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let days = query
+        .get("days")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(7)
+        .clamp(1, 90);
+    let counts = state.db.get_counts().unwrap_or_default();
+    let collections_count = state.db.list_collections(None, None).map(|c| c.len()).unwrap_or(0);
+    let playlists_count = state
+        .db
+        .list_playlists_for_user(&user.id, true)
+        .map(|p| p.len())
+        .unwrap_or(0);
+    let trashed_count = state.db.count_trashed_items(None).unwrap_or(0);
+    let analytics = state.db.get_dashboard_analytics(days).unwrap_or_default();
+    let active_sessions = state.sessions.list_active();
+    let recent_history = state.db.list_playback_history(20).unwrap_or_default();
+    let recent_jobs = state.db.list_recent_scan_jobs(15).unwrap_or_default();
+    let alerts_recent = state.db.list_alerts(None, None, 10).unwrap_or_default();
+    let settings = state.db.get_settings().unwrap_or_default();
+    let uptime_sec = (chrono::Utc::now() - state.started_at).num_seconds().max(0);
+
+    let db_size = dir_size_bytes(&state.paths.db_path);
+    let cache_size = dir_size_bytes(&state.paths.images_dir);
+    let logs_size = dir_size_bytes(&state.paths.logs_dir);
+    let tmp_size = dir_size_bytes(&state.paths.tmp_dir);
+    let backups_size = dir_size_bytes(
+        &state
+            .paths
+            .db_path
+            .parent()
+            .unwrap_or(&state.paths.data_dir)
+            .join("backups"),
+    );
+
+    Json(json!({
+        "server_name": state.effective_server_name(),
+        "server_id": state.config.server_id,
+        "version": SERVER_VERSION,
+        "jellyfin_compat": JELLYFIN_COMPAT_VERSION,
+        "schema_version": state.db.schema_version(),
+        "direct_play_only": true,
+        "ffprobe_available": state.probe.has_ffprobe(),
+        "uptime_sec": uptime_sec,
+        "lan_ip": detect_lan_ip(),
+        "port": state.config.port,
+        "device_model": std::env::var("QNAP_INFUSE_DEVICE_MODEL").ok(),
+        "platform_version": std::env::var("QNAP_INFUSE_PLATFORM_VERSION").ok(),
+        "gdm_enabled": settings.gdm_enabled,
+        "remote_access_enabled": settings.remote_access_enabled,
+        "stats": counts,
+        "collections_count": collections_count,
+        "playlists_count": playlists_count,
+        "trashed_count": trashed_count,
+        "storage": {
+            "db_bytes": db_size,
+            "cache_bytes": cache_size,
+            "logs_bytes": logs_size,
+            "tmp_bytes": tmp_size,
+            "backups_bytes": backups_size,
+        },
+        "analytics": analytics,
+        "active_sessions": active_sessions,
+        "history": recent_history,
+        "recent_jobs": recent_jobs,
+        "recent_alerts": alerts_recent,
+    }))
+    .into_response()
+}
+
+pub async fn terminate_session(
+    State(state): State<AppState>,
+    AxumPath(session_key): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    if state
+        .sessions
+        .terminate_session(&state.db, &state.events, &session_key)
+    {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        json_error(StatusCode::NOT_FOUND, "活跃会话不存在或已结束")
+    }
+}
+
+pub async fn list_alerts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let level = query.get("level").map(|s| s.as_str());
+    let category = query.get("category").map(|s| s.as_str());
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100);
+    match state.db.list_alerts(level, category, limit) {
+        Ok(alerts) => Json(alerts).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn clear_alerts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.clear_alerts() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn list_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let jobs = state.db.list_recent_scan_jobs(50).unwrap_or_default();
+    let tasks = state.scheduler.list_tasks();
+    Json(json!({
+        "scan_jobs": jobs,
+        "scheduled_tasks": tasks,
+        "active_sessions": state.sessions.list_active().len(),
+    }))
+    .into_response()
+}
+
+pub async fn list_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let level = query.get("level").map(|s| s.as_str());
+    let q = query.get("q").map(|s| s.as_str());
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200);
+    Json(state.logs.recent(level, q, limit)).into_response()
+}
+
+// ---------- Library Advanced Operations ----------
+
+pub async fn refresh_library_metadata(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match scanner::refresh_library_metadata(&state.db, &state.paths, &id, Some(&state.events)).await
+    {
+        Ok(count) => Json(json!({ "ok": true, "refreshed": count })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn analyze_library(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match scanner::analyze_library(&state.db, &state.probe, &id, Some(&state.events)).await {
+        Ok(count) => Json(json!({ "ok": true, "probed": count })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn empty_library_trash(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.empty_trash(Some(&id)) {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+// ---------- Media Edit / Unmatch / Artwork / Delete ----------
+
+pub async fn edit_media(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(patch): Json<MediaEditPatch>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.edit_media_item(&id, &patch) {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "媒体条目不存在"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn unmatch_media(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.unmatch_media_item(&id) {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "媒体条目不存在"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SetArtworkReq {
+    pub image_type: String,
+    pub url: String,
+}
+
+pub async fn set_media_artwork(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<SetArtworkReq>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    let url = req.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return json_error(StatusCode::BAD_REQUEST, "图片地址必须以 http:// 或 https:// 开头");
+    }
+    let kind = match req.image_type.to_ascii_lowercase().as_str() {
+        "backdrop" | "art" | "fanart" => "backdrop",
+        _ => "primary",
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(20));
+    if !settings.http_proxy.trim().is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(settings.http_proxy.trim()) {
+            builder = builder.proxy(p);
+        }
+    }
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let resp = match client.get(url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                &format!("下载图片失败: HTTP {}", r.status().as_u16()),
+            )
+        }
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, &format!("下载图片失败: {e}")),
+    };
+    let bytes = match resp.bytes().await {
+        Ok(b) if !b.is_empty() && b.len() <= 15 * 1024 * 1024 => b,
+        _ => return json_error(StatusCode::BAD_REQUEST, "图片为空或超过 15MB 上限"),
+    };
+    let _ = fs::create_dir_all(&state.paths.images_dir);
+    let dest: PathBuf = state
+        .paths
+        .images_dir
+        .join(format!("{}-{kind}-custom.jpg", item.id));
+    if let Err(e) = fs::write(&dest, &bytes) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存图片失败: {e}"));
+    }
+    let mut imgs = item.image_paths.clone();
+    let p_str = dest.to_string_lossy().to_string();
+    if kind == "backdrop" {
+        imgs.backdrop = Some(p_str);
+    } else {
+        imgs.primary = Some(p_str);
+    }
+    if let Err(e) = state.db.update_item_image_paths(&id, &imgs) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    Json(json!({ "ok": true, "image_paths": imgs })).into_response()
+}
+
+pub async fn delete_media(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    let delete_files = query
+        .get("delete_files")
+        .map(|s| s == "true" || s == "1")
+        .unwrap_or(false);
+    let settings = state.db.get_settings().unwrap_or_default();
+    if delete_files && !settings.allow_media_deletion {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "当前全局设置未开启「允许从磁盘删除媒体文件」",
+        );
+    }
+    let lib_roots: Vec<PathBuf> = if delete_files {
+        state
+            .db
+            .get_library(&item.library_id)
+            .ok()
+            .flatten()
+            .map(|l| {
+                l.paths
+                    .iter()
+                    .filter_map(|p| fs::canonicalize(p).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let paths = match state.db.delete_media_item(&id) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    let mut files_removed = 0usize;
+    if delete_files {
+        for raw in paths {
+            let p = Path::new(&raw);
+            if let Ok(canon) = fs::canonicalize(p) {
+                if lib_roots.iter().any(|r| canon.starts_with(r)) && fs::remove_file(&canon).is_ok()
+                {
+                    files_removed += 1;
+                }
+            }
+        }
+    }
+    Json(json!({ "ok": true, "files_removed": files_removed })).into_response()
+}
+
+// ---------- Maintenance & Diagnostics ----------
+
+pub async fn maintenance_optimize_db(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.run_optimize() {
+        Ok(()) => {
+            state.events.emit_alert(
+                &state.db,
+                "info",
+                "maintenance",
+                "数据库优化完成",
+                Some("已执行 SQLite PRAGMA optimize"),
+            );
+            Json(json!({ "ok": true, "message": "SQLite PRAGMA optimize 完成" })).into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn maintenance_clean_bundles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match scheduler::clean_bundles(&state.db, &state.paths) {
+        Ok((removed_imgs, removed_tmp, freed)) => Json(json!({
+            "ok": true,
+            "removed_images": removed_imgs,
+            "removed_tmp": removed_tmp,
+            "freed_bytes": freed,
+            "message": format!("已清理 {removed_imgs} 个孤立图片、{removed_tmp} 个临时文件（释放 {freed} B）")
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn maintenance_empty_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.empty_trash(None) {
+        Ok(removed) => Json(json!({
+            "ok": true,
+            "removed": removed,
+            "message": format!("已清空全局回收站，移除 {removed} 条失效记录")
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn maintenance_backup_db(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let keep = state
+        .db
+        .get_settings()
+        .map(|s| s.butler_backup_keep)
+        .unwrap_or(4);
+    match scheduler::create_database_backup(&state.db, &state.paths, keep) {
+        Ok((name, size, pruned)) => {
+            state.events.emit_alert(
+                &state.db,
+                "info",
+                "maintenance",
+                "手动数据库备份完成",
+                Some(&format!("{name} ({size} B)")),
+            );
+            Json(json!({
+                "ok": true,
+                "name": name,
+                "size": size,
+                "pruned": pruned,
+                "message": format!("已备份 {name}（{size} B）")
+            }))
+            .into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn maintenance_list_backups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    Json(scheduler::list_database_backups(&state.paths)).into_response()
+}
+
+pub async fn download_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let log_file = state.paths.logs_dir.join("qnap-infuse.log");
+    let mut body = String::new();
+    body.push_str(&format!(
+        "=== QnapInfuse 诊断日志 ({}) ===\n版本: {}\nSchema: v{}\nffprobe: {}\n导出时间: {}\n\n",
+        state.effective_server_name(),
+        SERVER_VERSION,
+        state.db.schema_version(),
+        if state.probe.has_ffprobe() { "可用" } else { "未安装" },
+        now_iso()
+    ));
+    let mem = state.logs.export_text();
+    if !mem.is_empty() {
+        body.push_str("--- 内存环形缓冲区 ---\n");
+        body.push_str(&mem);
+    } else if let Ok(disk) = fs::read_to_string(&log_file) {
+        let start = disk.len().saturating_sub(256 * 1024);
+        body.push_str("--- 磁盘日志尾部 ---\n");
+        body.push_str(&disk[start..]);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"qnap-infuse-logs.txt\""),
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub async fn download_database(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let _ = fs::create_dir_all(&state.paths.tmp_dir);
+    let tmp_backup = state.paths.tmp_dir.join(format!(
+        "db-export-{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(e) = state.db.vacuum_into_backup(&tmp_backup) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    let bytes = fs::read(&tmp_backup).unwrap_or_default();
+    let _ = fs::remove_file(&tmp_backup);
+    if bytes.is_empty() {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "导出数据库快照为空");
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"qnap-infuse-backup.db\""),
+        )
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ---------- Network & Agent Tests ----------
+
+pub async fn test_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let settings = state.db.get_settings().unwrap_or_default();
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
+    if !settings.http_proxy.trim().is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(settings.http_proxy.trim()) {
+            builder = builder.proxy(p);
+        }
+    }
+    let Ok(client) = builder.build() else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "无法初始化 HTTP 客户端");
+    };
+
+    let (provider, test_url) = if !settings.metadata_proxy_url.trim().is_empty() {
+        (
+            "metadata_proxy",
+            format!(
+                "{}/healthz",
+                settings.metadata_proxy_url.trim().trim_end_matches('/')
+            ),
+        )
+    } else if !settings.tmdb_api_key.trim().is_empty() {
+        (
+            "tmdb",
+            format!(
+                "{}/configuration?api_key={}",
+                settings.tmdb_api_base.trim().trim_end_matches('/'),
+                urlencoding::encode(settings.tmdb_api_key.trim())
+            ),
+        )
+    } else {
+        (
+            "public_meta",
+            "https://api.tvmaze.com/search/shows?q=dune".to_string(),
+        )
+    };
+
+    let started = Instant::now();
+    match client.get(&test_url).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ms = started.elapsed().as_millis();
+            Json(json!({
+                "ok": status < 400,
+                "provider": provider,
+                "status": status,
+                "latency_ms": ms,
+                "message": if status < 400 {
+                    format!("{provider} 连通正常（HTTP {status}，{ms} ms）")
+                } else {
+                    format!("{provider} 返回异常状态码 HTTP {status}")
+                }
+            }))
+            .into_response()
+        }
+        Err(e) => Json(json!({
+            "ok": false,
+            "provider": provider,
+            "error": e.to_string(),
+            "message": format!("{provider} 连接失败：{e}")
+        }))
+        .into_response(),
+    }
+}
+
+pub async fn test_remote(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let settings = state.db.get_settings().unwrap_or_default();
+    let lan_ip = detect_lan_ip();
+    let local_url = lan_ip
+        .as_deref()
+        .map(|ip| format!("http://{ip}:{}", state.config.port))
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.config.port));
+
+    let public_check = if !settings.public_url.trim().is_empty() {
+        let target = format!("{}/healthz", settings.public_url.trim().trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .build()
+            .ok();
+        if let Some(c) = client {
+            let started = Instant::now();
+            match c.get(&target).send().await {
+                Ok(r) => json!({
+                    "reachable": r.status().is_success(),
+                    "status": r.status().as_u16(),
+                    "latency_ms": started.elapsed().as_millis(),
+                    "url": target
+                }),
+                Err(e) => json!({
+                    "reachable": false,
+                    "error": e.to_string(),
+                    "url": target
+                }),
+            }
+        } else {
+            json!({ "reachable": false, "error": "客户端初始化失败" })
+        }
+    } else {
+        json!({ "configured": false })
+    };
+
+    Json(json!({
+        "lan_ip": lan_ip,
+        "local_port": state.config.port,
+        "local_url": local_url,
+        "remote_access_enabled": settings.remote_access_enabled,
+        "public_url": settings.public_url,
+        "public_port": settings.public_port,
+        "public_check": public_check,
+    }))
+    .into_response()
+}

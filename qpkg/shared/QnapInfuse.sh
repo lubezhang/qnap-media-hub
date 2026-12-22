@@ -87,7 +87,7 @@ case "$1" in
     # 清理脏 PID 文件
     [ -f "$PID_FILE" ] && /bin/rm -f "$PID_FILE"
 
-    /bin/mkdir -p "$DATA_DIR/db" "$DATA_DIR/cache/images" "$LOG_DIR" "$TMP_DIR"
+    /bin/mkdir -p "$DATA_DIR/db/backups" "$DATA_DIR/cache/images" "$LOG_DIR" "$TMP_DIR"
     rotate_log_if_large
     mount_optional_data_share
 
@@ -97,6 +97,18 @@ case "$1" in
     export TMPDIR="$TMP_DIR"
     export PATH="${QPKG_DIR}/bin:${PATH}"
     export RUST_LOG="${RUST_LOG:-info}"
+
+    # 参考 plex.sh 采集 QNAP 设备型号与 QTS 版本供管理仪表盘展示
+    if [ -x /sbin/getsysinfo ]; then
+      export QNAP_INFUSE_DEVICE_MODEL="$(/sbin/getsysinfo model 2>/dev/null || true)"
+    fi
+    if [ -x /sbin/getcfg ]; then
+      QTS_VER="$(/sbin/getcfg system version 2>/dev/null || true)"
+      QTS_NUM="$(/sbin/getcfg system Number 2>/dev/null || true)"
+      if [ -n "$QTS_VER" ]; then
+        export QNAP_INFUSE_PLATFORM_VERSION="QTS ${QTS_VER}${QTS_NUM:+.${QTS_NUM}}"
+      fi
+    fi
 
     # 提升并发文件句柄上限，适配 4K Remux 高频 HTTP Range seek
     ulimit -n 8192 2>/dev/null || true

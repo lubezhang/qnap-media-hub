@@ -1,0 +1,457 @@
+(() => {
+  const { $, escapeHtml, toast, api, state } = window.QI;
+
+  function advToggleHtml() {
+    return `<button class="btn small ${state.showAdvanced ? 'primary' : ''}" id="toggle-adv-btn">${state.showAdvanced ? '隐藏高级' : '显示高级'}</button>`;
+  }
+
+  function bindAdvToggle(root, rerender) {
+    const b = $('#toggle-adv-btn', root);
+    if (b) {
+      b.onclick = () => {
+        state.showAdvanced = !state.showAdvanced;
+        localStorage.setItem('qnap_infuse_adv', state.showAdvanced ? '1' : '0');
+        rerender();
+      };
+    }
+  }
+
+  async function savePatch(current, patch) {
+    const merged = Object.assign({}, current, patch);
+    const saved = await api('/api/admin/settings', { method: 'PUT', body: JSON.stringify(merged) });
+    if (saved.friendly_name && saved.friendly_name.trim()) {
+      state.serverName = saved.friendly_name.trim();
+      const el = $('#topbar-server-name');
+      if (el) el.textContent = state.serverName;
+    }
+    toast('设置已保存');
+    return saved;
+  }
+
+  function settingShell(root, title, subtitle, innerHtml, { hasSave = true, extraHead = '' } = {}) {
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h2>${escapeHtml(title)}</h2>
+          <div class="page-subtitle">${escapeHtml(subtitle)}</div>
+        </div>
+        <div class="inline-controls">${extraHead}${advToggleHtml()}</div>
+      </div>
+      <div class="card ${state.showAdvanced ? 'show-advanced' : ''}">
+        <form id="srv-set-form">
+          ${innerHtml}
+          ${hasSave ? `<div class="actions end" style="margin-top:16px"><button type="submit" class="btn primary">保存更改</button></div>` : ''}
+        </form>
+      </div>`;
+  }
+
+  async function renderGeneral(root) {
+    const s = await api('/api/admin/settings');
+    settingShell(root, '常规', '服务器显示名称、日志级别与诊断轮转设置', `
+      <div class="setting-row">
+        <div class="setting-info"><strong>友好名称</strong><div class="muted small">在 Infuse、Plex 客户端、GDM 发现与顶栏中显示的名称（留空使用 config.toml 默认值）</div></div>
+        <div class="setting-control"><input id="s-friendly" value="${escapeHtml(s.friendly_name || '')}" placeholder="例如：客厅 QNAP 影院"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>启用调试日志 (Debug)</strong><div class="muted small">记录更详细的 HTTP、扫描与刮削调试日志（实时推送至「控制台」）</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-debug" ${s.log_debug ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>启用详尽日志 (Verbose)</strong><div class="muted small">排查极端兼容性问题时临时开启</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-verbose" ${s.log_verbose ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>日志文件轮转保留数</strong><div class="muted small">单文件超过 5MB 自动轮转，存放于 <code>data/logs/</code>（绝不写 QTS /tmp）</div></div>
+        <div class="setting-control narrow"><input type="number" min="1" max="20" id="s-logfiles" value="${s.log_max_files || 5}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>启用可选 ffprobe 精准轨道探测</strong><div class="muted small">自动发现宿主机的 ffprobe 提取 HDR10/DV/声道与章节信息；缺失时平滑降级轻量解析</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-ffprobe" ${s.enable_ffprobe !== false ? 'checked' : ''}> 开启</label></div>
+      </div>`);
+    bindAdvToggle(root, () => renderGeneral(root));
+    $('#srv-set-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        friendly_name: $('#s-friendly', root).value.trim(),
+        log_debug: $('#s-debug', root).checked,
+        log_verbose: $('#s-verbose', root).checked,
+        log_max_files: Number($('#s-logfiles', root).value || 5),
+        enable_ffprobe: $('#s-ffprobe', root).checked,
+      });
+    };
+  }
+
+  async function renderRemoteAccess(root) {
+    const s = await api('/api/admin/settings');
+    settingShell(root, '远程访问', '零云端外网直连配置（反向代理 / DDNS / 端口映射自检，无 plex.tv Relay）', `
+      <div id="remote-check-box" class="notice info">点击右上角「检测连通性」可实时探测局域网地址与公网 URL 可达性。</div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>标记已启用远程访问</strong><div class="muted small">用于仪表盘状态指示与自定义访问入口管理</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-rem-en" ${s.remote_access_enabled ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>公网访问 URL</strong><div class="muted small">如 <code>https://nas.example.com:8620</code>（推荐前置 Caddy/Nginx/Cloudflare Tunnel）</div></div>
+        <div class="setting-control"><input id="s-pub-url" value="${escapeHtml(s.public_url || '')}" placeholder="https://your-ddns:8620"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>手动指定公网端口</strong><div class="muted small">0 表示与监听端口一致</div></div>
+        <div class="setting-control narrow"><input type="number" min="0" max="65535" id="s-pub-port" value="${s.public_port || 0}"></div>
+      </div>`, { extraHead: `<button type="button" class="btn small" id="btn-test-remote">检测连通性</button>` });
+    bindAdvToggle(root, () => renderRemoteAccess(root));
+    $('#btn-test-remote', root).onclick = async () => {
+      const box = $('#remote-check-box', root);
+      box.textContent = '正在检测…';
+      try {
+        const r = await api('/api/admin/network/test-remote', { method: 'POST' });
+        const pc = r.public_check || {};
+        box.className = `notice ${pc.reachable ? 'ok' : 'info'}`;
+        box.innerHTML = `局域网直连：<code>${escapeHtml(r.local_url)}</code> · 公网自检：${pc.configured === false ? '未配置公网 URL' : pc.reachable ? `连通正常（HTTP ${pc.status}，${pc.latency_ms} ms）` : `不可达（${escapeHtml(pc.error || pc.status || '超时')}）`}`;
+      } catch (e) { box.textContent = e.message; }
+    };
+    $('#srv-set-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        remote_access_enabled: $('#s-rem-en', root).checked,
+        public_url: $('#s-pub-url', root).value.trim(),
+        public_port: Number($('#s-pub-port', root).value || 0),
+      });
+    };
+  }
+
+  async function renderAgents(root) {
+    const s = await api('/api/admin/settings');
+    settingShell(root, '元数据代理', '免 Key 元数据代签代理（复刻 Plex /services/tmdb 同构模式）、TMDB API 与本地 NFO 优先级', `
+      <div id="agent-test-box" class="notice info">优先级：本地 NFO/海报 → 自建元数据代理（免 Key） → TMDB API v3 → 公共兜底刮削。</div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>元数据代理地址</strong><div class="muted small">如 Cloudflare Worker 或自建 VPS 代理（留空则走下方 TMDB 或公共兜底）</div></div>
+        <div class="setting-control"><input id="s-proxy-url" value="${escapeHtml(s.metadata_proxy_url || '')}" placeholder="https://your-worker.workers.dev"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>元数据代理访问口令</strong><div class="muted small">若代理端配置了 PROXY_TOKEN 则填写</div></div>
+        <div class="setting-control"><input type="password" id="s-proxy-tok" value="${escapeHtml(s.metadata_proxy_token || '')}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>TMDB API Key (v3)</strong><div class="muted small">配置上方代理地址时可留空</div></div>
+        <div class="setting-control"><input id="s-tmdb-key" value="${escapeHtml(s.tmdb_api_key || '')}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>刮削语言</strong><div class="muted small">默认 zh-CN</div></div>
+        <div class="setting-control narrow"><input id="s-lang" value="${escapeHtml(s.language || 'zh-CN')}"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>TMDB API Base URL</strong></div>
+        <div class="setting-control"><input id="s-tmdb-api" value="${escapeHtml(s.tmdb_api_base || 'https://api.themoviedb.org/3')}"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>TMDB 图片 CDN Base URL</strong></div>
+        <div class="setting-control"><input id="s-tmdb-img" value="${escapeHtml(s.tmdb_image_base || 'https://image.tmdb.org/t/p')}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>优先读取本地媒体资源</strong><div class="muted small">优先使用影片目录内的 .nfo、poster.jpg、fanart.jpg</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-local-assets" ${s.prefer_local_assets !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>无 Key 时启用公共元数据兜底</strong><div class="muted small">使用 TVmaze / IMDb 公开建议接口辅助搜索</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-pub-fb" ${s.enable_public_fallback !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>OpenSubtitles API Key（可选）</strong><div class="muted small">留空时仍默认启用免 Key 的迅雷 / 射手精确 Hash 与 SubtitleCat 字幕搜索</div></div>
+        <div class="setting-control"><input type="password" id="s-os-key" value="${escapeHtml(s.opensubtitles_api_key || '')}" placeholder="可选，在 opensubtitles.com 获取"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>伪射手 Assrt Token（可选）</strong><div class="muted small">配置后可额外检索国内中文字幕聚合库</div></div>
+        <div class="setting-control"><input type="password" id="s-assrt-tok" value="${escapeHtml(s.assrt_token || '')}" placeholder="可选，在 assrt.net 获取"></div>
+      </div>`, { extraHead: `<button type="button" class="btn small" id="btn-test-agent">测试代理连通</button>` });
+    bindAdvToggle(root, () => renderAgents(root));
+    $('#btn-test-agent', root).onclick = async () => {
+      const box = $('#agent-test-box', root);
+      box.textContent = '正在测试连通性…';
+      try {
+        const r = await api('/api/admin/network/test-agent', { method: 'POST' });
+        box.className = `notice ${r.ok ? 'ok' : ''}`;
+        box.textContent = r.message || (r.ok ? '连通正常' : '连接失败');
+      } catch (e) { box.textContent = e.message; }
+    };
+    $('#srv-set-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        metadata_proxy_url: $('#s-proxy-url', root).value.trim(),
+        metadata_proxy_token: $('#s-proxy-tok', root).value.trim(),
+        tmdb_api_key: $('#s-tmdb-key', root).value.trim(),
+        language: $('#s-lang', root).value.trim() || 'zh-CN',
+        tmdb_api_base: $('#s-tmdb-api', root).value.trim() || 'https://api.themoviedb.org/3',
+        tmdb_image_base: $('#s-tmdb-img', root).value.trim() || 'https://image.tmdb.org/t/p',
+        prefer_local_assets: $('#s-local-assets', root).checked,
+        enable_public_fallback: $('#s-pub-fb', root).checked,
+        opensubtitles_api_key: $('#s-os-key', root).value.trim(),
+        assrt_token: $('#s-assrt-tok', root).value.trim(),
+      });
+    };
+  }
+
+  async function renderLibrarySettings(root) {
+    const s = await api('/api/admin/settings');
+    settingShell(root, '媒体库', '扫描策略、回收站、删除保护与自定义忽略规则', `
+      <div class="setting-row">
+        <div class="setting-info"><strong>定时扫描间隔（分钟）</strong><div class="muted small">0 表示关闭定时扫描（保护机械硬盘休眠）</div></div>
+        <div class="setting-control narrow"><input type="number" min="0" id="s-scan-iv" value="${s.scan_interval_minutes || 0}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>检测到变化时自动扫描</strong><div class="muted small">配合各媒体库「实时目录监听」开关使用</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-auto-scan" ${s.auto_scan_on_change ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>变更时仅执行局部扫描</strong></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-part-scan" ${s.partial_scan_on_change !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>每次扫描后自动清空回收站</strong><div class="muted small">关闭时，缺失文件将先进入软删除回收站（适合外接硬盘临时离线场景）</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-auto-trash" ${s.auto_empty_trash !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>允许从磁盘删除媒体文件</strong><div class="muted small">安全防护开关，默认关闭避免误删</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-allow-del" ${s.allow_media_deletion ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>自动标记已看阈值 (%)</strong><div class="muted small">Jellyfin / Plex 播放进度超过该百分比自动标记已看并触发 scrobble Webhook</div></div>
+        <div class="setting-control narrow"><input type="number" min="50" max="99" id="s-watched-pct" value="${s.watched_threshold_percent || 90}"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>追加自定义忽略规则（每行一条）</strong><div class="muted small">内置 <code>.@__thumb</code>、<code>@Recycle</code>、<code>#recycle</code>、<code>@Recently-Snapshot</code> 强制永久过滤，不可关闭</div></div>
+        <div class="setting-control"><textarea id="s-ignores" placeholder="例如：\n*sample*\nextras\n预告片">${escapeHtml(s.custom_ignore_patterns || '')}</textarea></div>
+      </div>`);
+    bindAdvToggle(root, () => renderLibrarySettings(root));
+    $('#srv-set-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        scan_interval_minutes: Number($('#s-scan-iv', root).value || 0),
+        auto_scan_on_change: $('#s-auto-scan', root).checked,
+        partial_scan_on_change: $('#s-part-scan', root).checked,
+        auto_empty_trash: $('#s-auto-trash', root).checked,
+        allow_media_deletion: $('#s-allow-del', root).checked,
+        watched_threshold_percent: Number($('#s-watched-pct', root).value || 90),
+        custom_ignore_patterns: $('#s-ignores', root).value,
+      });
+    };
+  }
+
+  async function renderNetwork(root) {
+    const s = await api('/api/admin/settings');
+    settingShell(root, '网络', 'GDM 局域网发现、HTTP 代理、局域网段与 Webhook 总开关', `
+      <div class="setting-row">
+        <div class="setting-info"><strong>开启 Plex GDM 局域网广播发现 (UDP 32414)</strong><div class="muted small">允许局域网内 Plex 兼容客户端自动发现本服务器</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-gdm" ${s.gdm_enabled ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>启用全局 Webhooks 分发</strong><div class="muted small">关闭后将暂停向所有已配置的 Webhook 推送播放/入库事件</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-wh-en" ${s.webhooks_enabled !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>出站 HTTP / SOCKS5 代理</strong><div class="muted small">供 TMDB 刮削、代理测速与 Webhook 请求使用（如 <code>http://127.0.0.1:7890</code>）</div></div>
+        <div class="setting-control"><input id="s-http-proxy" value="${escapeHtml(s.http_proxy || '')}" placeholder="http://127.0.0.1:7890"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>局域网网段 (LAN Networks)</strong><div class="muted small">逗号分隔 CIDR，对齐 Plex <code>LanNetworksBandwidth</code></div></div>
+        <div class="setting-control"><input id="s-lan" value="${escapeHtml(s.lan_networks || '')}"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>自定义服务器访问 URL</strong><div class="muted small">逗号分隔，用于通知客户端直连地址</div></div>
+        <div class="setting-control"><input id="s-custom-conn" value="${escapeHtml(s.custom_connections || '')}" placeholder="http://192.168.1.10:8620"></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>允许免鉴权网段 (慎用)</strong><div class="muted small">默认留空，推荐始终启用 Token 鉴权</div></div>
+        <div class="setting-control"><input id="s-no-auth" value="${escapeHtml(s.allowed_networks_no_auth || '')}"></div>
+      </div>`);
+    bindAdvToggle(root, () => renderNetwork(root));
+    $('#srv-set-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        gdm_enabled: $('#s-gdm', root).checked,
+        webhooks_enabled: $('#s-wh-en', root).checked,
+        http_proxy: $('#s-http-proxy', root).value.trim(),
+        lan_networks: $('#s-lan', root).value.trim(),
+        custom_connections: $('#s-custom-conn', root).value.trim(),
+        allowed_networks_no_auth: $('#s-no-auth', root).value.trim(),
+      });
+    };
+  }
+
+  async function renderLanguages(root) {
+    const s = await api('/api/admin/settings');
+    settingShell(root, '语言', '全局默认音轨、字幕偏好与自动选择规则', `
+      <div class="setting-row">
+        <div class="setting-info"><strong>自动选择音轨与字幕</strong></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-auto-aud" ${s.auto_select_audio !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>首选音轨语言</strong></div>
+        <div class="setting-control narrow"><input id="s-aud-lang" value="${escapeHtml(s.default_audio_language || 'zh')}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>首选字幕语言</strong></div>
+        <div class="setting-control narrow"><input id="s-sub-lang" value="${escapeHtml(s.default_subtitle_language || 'zh')}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>默认字幕模式</strong></div>
+        <div class="setting-control">
+          <select id="s-sub-mode">
+            <option value="0" ${s.default_subtitle_mode === 0 ? 'selected' : ''}>手动选择 (Manual)</option>
+            <option value="1" ${s.default_subtitle_mode === 1 ? 'selected' : ''}>外语音频时显示 (Foreign Audio)</option>
+            <option value="2" ${s.default_subtitle_mode === 2 ? 'selected' : ''}>始终开启 (Always On)</option>
+          </select>
+        </div>
+      </div>`);
+    bindAdvToggle(root, () => renderLanguages(root));
+    $('#srv-set-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        auto_select_audio: $('#s-auto-aud', root).checked,
+        default_audio_language: $('#s-aud-lang', root).value.trim() || 'zh',
+        default_subtitle_language: $('#s-sub-lang', root).value.trim() || 'zh',
+        default_subtitle_mode: Number($('#s-sub-mode', root).value),
+      });
+    };
+  }
+
+  async function renderButler(root) {
+    const [s, tasks] = await Promise.all([api('/api/admin/settings'), api('/api/admin/tasks')]);
+    settingShell(root, '计划任务 (Butler)', '每日夜间维护窗口及自动备份/优化/清理策略', `
+      <div class="setting-row">
+        <div class="setting-info"><strong>维护窗口起始小时 (0–23)</strong></div>
+        <div class="setting-control narrow"><input type="number" min="0" max="23" id="s-b-start" value="${s.butler_start_hour ?? 2}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>维护窗口结束小时 (0–23)</strong></div>
+        <div class="setting-control narrow"><input type="number" min="0" max="23" id="s-b-end" value="${s.butler_end_hour ?? 5}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>自动热备份数据库</strong><div class="muted small">使用 SQLite <code>VACUUM INTO</code> 备份至 <code>data/db/backups/</code></div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-b-bak" ${s.butler_backup_db !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>保留历史备份份数</strong></div>
+        <div class="setting-control narrow"><input type="number" min="1" max="30" id="s-b-keep" value="${s.butler_backup_keep || 4}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>自动优化数据库 (PRAGMA optimize)</strong></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-b-opt" ${s.butler_optimize_db !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>自动清空回收站</strong></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-b-trash" ${s.butler_empty_trash !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>自动清理过期缩略图缓存 (30天)</strong></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-b-thumb" ${s.butler_cleanup_thumbs !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>每 5 分钟回收过期播放会话</strong></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-b-ses" ${s.butler_cleanup_sessions !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>窗口内定期刷新未锁定条目元数据</strong></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-b-meta" ${s.butler_refresh_metadata ? 'checked' : ''}> 开启</label></div>
+      </div>`);
+    bindAdvToggle(root, () => renderButler(root));
+    $('#srv-set-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        butler_start_hour: Number($('#s-b-start', root).value || 2),
+        butler_end_hour: Number($('#s-b-end', root).value || 5),
+        butler_backup_db: $('#s-b-bak', root).checked,
+        butler_backup_keep: Number($('#s-b-keep', root).value || 4),
+        butler_optimize_db: $('#s-b-opt', root).checked,
+        butler_empty_trash: $('#s-b-trash', root).checked,
+        butler_cleanup_thumbs: $('#s-b-thumb', root).checked,
+        butler_cleanup_sessions: $('#s-b-ses', root).checked,
+        butler_refresh_metadata: $('#s-b-meta', root).checked,
+      });
+    };
+
+    const taskCard = document.createElement('div');
+    taskCard.className = 'card';
+    taskCard.innerHTML = `<h3>立即执行维护任务</h3>` + tasks.map((t) => `
+      <div class="job-row">
+        <div><strong>${escapeHtml(t.label || t.name)}</strong><div class="muted small">${escapeHtml(t.description)} ${t.last_result ? `· 上次：${escapeHtml(t.last_result)}` : ''}</div></div>
+        <button class="btn small" data-run-task="${escapeHtml(t.name)}">立即运行</button>
+      </div>`).join('');
+    root.appendChild(taskCard);
+    taskCard.querySelectorAll('[data-run-task]').forEach((b) => {
+      b.onclick = async () => {
+        try {
+          const r = await api(`/api/admin/tasks/${encodeURIComponent(b.dataset.runTask)}/run`, { method: 'POST' });
+          toast(r.result || '已完成'); renderButler(root);
+        } catch (err) { toast(err.message, false); }
+      };
+    });
+  }
+
+  async function renderExtras(root) {
+    const s = await api('/api/admin/settings');
+    settingShell(root, '花絮与合集', '自动系列合集聚合与本地花絮检测选项', `
+      <div class="setting-row">
+        <div class="setting-info"><strong>自动生成合集</strong><div class="muted small">扫描 NFO <code>&lt;set&gt;</code> 与 TMDB <code>belongs_to_collection</code> 时自动聚合</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-ac-en" ${s.auto_collections_enabled !== false ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row adv-only">
+        <div class="setting-info"><strong>合集最小影片数量</strong><div class="muted small">达到该数量时在合集视图中聚合展示</div></div>
+        <div class="setting-control narrow"><input type="number" min="1" max="20" id="s-ac-min" value="${s.min_collection_size || 1}"></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>识别本地花絮目录</strong><div class="muted small">扫描时识别本地 Trailers / Featurettes 辅助素材标记</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-ext" ${s.detect_local_extras !== false ? 'checked' : ''}> 开启</label></div>
+      </div>`);
+    bindAdvToggle(root, () => renderExtras(root));
+    $('#srv-set-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        auto_collections_enabled: $('#s-ac-en', root).checked,
+        min_collection_size: Number($('#s-ac-min', root).value || 1),
+        detect_local_extras: $('#s-ext', root).checked,
+      });
+    };
+  }
+
+  function renderDirectPlayInfo(root) {
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h2>转码器与 DLNA（架构说明）</h2>
+          <div class="page-subtitle">为何 QnapInfuse 坚持纯 Direct Play 零转码设计</div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>纯直连零转码 (Zero-Transcode Direct Play)</h3>
+        <p class="muted" style="line-height:1.7">
+          ARM64 QNAP NAS 通常配备 2–4 GB 内存与较弱 CPU，服务端软件转码会迅速拉满 CPU、消耗大量内存并在 QTS 上产生数十 GB 临时分片。
+          而 Apple 生态的 <strong>Infuse</strong> 以及桌面端 <strong>IINA / VLC / MPV</strong> 原生支持 4K Remux、HEVC 10-bit、杜比视界、TrueHD、DTS-HD 与 ASS 特效字幕的本地硬解播放。
+        </p>
+        <div class="kv-grid small" style="margin-top:12px">
+          <div><span class="muted">转码器 (Transcoder)</span><span class="badge ok">已禁用 · 纯直连 206 流</span></div>
+          <div><span class="muted">优化版本 (Optimized Versions)</span><span class="badge">不需要预转码副本</span></div>
+          <div><span class="muted">DLNA / UPnP 服务端</span><span class="badge">推荐使用 Jellyfin / Plex 协议直连</span></div>
+          <div><span class="muted">Live TV & DVR / 旧版插件</span><span class="badge">不捆绑闭源与 Python 2.7 包袱</span></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>推荐客户端连接方式</h3>
+        <div class="kv-grid small">
+          <div><span class="muted">iOS / iPadOS / macOS / Apple TV</span><strong>Infuse Direct Mode（Jellyfin 或 Emby 协议）</strong></div>
+          <div><span class="muted">Plex 兼容客户端</span><strong>原生 Plex API（XML/JSON + X-Plex-Token）</strong></div>
+          <div><span class="muted">浏览器在线观看</span><strong>MP4 / H.264 / AAC 原生直连 + 外挂 SRT 自动转 VTT</strong></div>
+        </div>
+      </div>`;
+  }
+
+  window.QnapServerSettings = {
+    renderGeneral,
+    renderRemoteAccess,
+    renderAgents,
+    renderLibrarySettings,
+    renderNetwork,
+    renderLanguages,
+    renderButler,
+    renderExtras,
+    renderDirectPlayInfo,
+  };
+})();

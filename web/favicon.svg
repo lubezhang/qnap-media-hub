@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="qi-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#252b31"/>
+      <stop offset="100%" stop-color="#15181b"/>
+    </linearGradient>
+    <linearGradient id="qi-beam" x1="18" y1="14" x2="50" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7c344"/>
+      <stop offset="100%" stop-color="#df9300"/>
+    </linearGradient>
+    <linearGradient id="qi-facet" x1="16" y1="18" x2="36" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe082" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#e5a00d" stop-opacity="0.28"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#qi-bg)" stroke="#384049" stroke-width="2"/>
+  <path d="M18 19.5C18 17.57 20.11 16.38 21.76 17.38L33.5 24.5L21.76 46.62C20.11 47.62 18 46.43 18 44.5V19.5Z" fill="url(#qi-facet)"/>
+  <path d="M24.2 17.7C24.2 15.72 26.38 14.52 28.05 15.58L47.35 27.88C48.9 28.86 48.9 31.14 47.35 32.12L28.05 44.42C26.38 45.48 24.2 44.28 24.2 42.3V17.7Z" fill="url(#qi-beam)"/>
+  <path d="M24.2 30L46.9 28.9L28.05 15.58C26.38 14.52 24.2 15.72 24.2 17.7V30Z" fill="#fff3c4" fill-opacity="0.22"/>
+</svg>

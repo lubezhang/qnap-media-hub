@@ -371,6 +371,127 @@ pub fn srt_to_webvtt(srt: &str) -> String {
     out
 }
 
+/// 纯 Rust 将 `.ass`/`.ssa` 字幕内容转换为 WebVTT（剥离 `{\...}` 特效标签，零外部进程依赖）。
+pub fn ass_to_webvtt(ass: &str) -> String {
+    let normalized = ass
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+
+    let mut out = String::with_capacity(normalized.len() / 2 + 32);
+    out.push_str("WEBVTT\n\n");
+
+    let mut in_events = false;
+    let mut format_cols: Vec<String> = Vec::new();
+    let mut cue_idx = 0usize;
+
+    for raw_line in normalized.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Format:") {
+            format_cols = rest
+                .split(',')
+                .map(|c| c.trim().to_ascii_lowercase())
+                .collect();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Dialogue:") {
+            let max_cols = if format_cols.is_empty() {
+                10
+            } else {
+                format_cols.len()
+            };
+            let parts: Vec<&str> = rest.splitn(max_cols, ',').collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let start_i = format_cols.iter().position(|c| c == "start").unwrap_or(1);
+            let end_i = format_cols.iter().position(|c| c == "end").unwrap_or(2);
+            let text_i = format_cols
+                .iter()
+                .position(|c| c == "text")
+                .unwrap_or(parts.len() - 1);
+            let (Some(start_raw), Some(end_raw), Some(text_raw)) =
+                (parts.get(start_i), parts.get(end_i), parts.get(text_i))
+            else {
+                continue;
+            };
+            let start = ass_time_to_vtt(start_raw.trim());
+            let end = ass_time_to_vtt(end_raw.trim());
+            if start.is_empty() || end.is_empty() {
+                continue;
+            }
+            let cleaned = strip_ass_tags(text_raw)
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " ");
+            let cleaned = cleaned.trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            cue_idx += 1;
+            out.push_str(&format!("{cue_idx}\n{start} --> {end}\n{cleaned}\n\n"));
+        }
+    }
+
+    out
+}
+
+fn ass_time_to_vtt(t: &str) -> String {
+    // ASS: H:MM:SS.cc -> VTT: HH:MM:SS.ccc
+    let mut parts = t.split(':');
+    let Some(h_s) = parts.next() else {
+        return String::new();
+    };
+    let Some(m_s) = parts.next() else {
+        return String::new();
+    };
+    let Some(sec_s) = parts.next() else {
+        return String::new();
+    };
+    let Ok(h) = h_s.trim().parse::<u32>() else {
+        return String::new();
+    };
+    let Ok(m) = m_s.trim().parse::<u32>() else {
+        return String::new();
+    };
+    let (s_part, frac_part) = sec_s.split_once('.').unwrap_or((sec_s, "00"));
+    let Ok(s) = s_part.trim().parse::<u32>() else {
+        return String::new();
+    };
+    let frac_digits: String = frac_part.chars().take(3).collect();
+    let ms = if frac_digits.len() == 2 {
+        format!("{frac_digits}0")
+    } else if frac_digits.len() == 1 {
+        format!("{frac_digits}00")
+    } else if frac_digits.is_empty() {
+        "000".to_string()
+    } else {
+        frac_digits
+    };
+    format!("{h:02}:{m:02}:{s:02}.{ms}")
+}
+
+fn strip_ass_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 #[derive(Deserialize, Default)]
 struct FfprobeOutput {
     format: Option<FfprobeFormat>,
@@ -444,6 +565,16 @@ mod tests {
         assert!(vtt.contains("00:00:01.250 --> 00:00:04.500"));
         assert!(vtt.contains("你好，世界！"));
         assert!(!vtt.contains("00:00:01,250"));
+    }
+
+    #[test]
+    fn converts_ass_to_webvtt() {
+        let ass = "\u{feff}[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:02.50,0:00:05.75,Default,,0,0,0,,{\\an8\\b1}第一行\\N第二行\n";
+        let vtt = ass_to_webvtt(ass);
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:02.500 --> 00:00:05.750"));
+        assert!(vtt.contains("第一行\n第二行"));
+        assert!(!vtt.contains("\\an8"));
     }
 
     #[test]

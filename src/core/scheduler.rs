@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use chrono::Timelike;
 use serde::Serialize;
 
 use crate::config::AppPaths;
@@ -14,6 +16,7 @@ use crate::db::{now_iso, Database};
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskStatus {
     pub name: String,
+    pub label: String,
     pub description: String,
     pub last_run_at: Option<String>,
     pub last_result: Option<String>,
@@ -29,25 +32,57 @@ impl SchedulerHandle {
         let tasks = vec![
             TaskStatus {
                 name: "incremental_scan".to_string(),
-                description: "定时全库增量扫描（按系统设置周期执行）".to_string(),
+                label: "定时增量扫描".to_string(),
+                description: "按系统设置周期扫描全部媒体库新增与变更文件".to_string(),
+                last_run_at: None,
+                last_result: None,
+            },
+            TaskStatus {
+                name: "refresh_metadata".to_string(),
+                label: "定期刷新元数据".to_string(),
+                description: "维护窗口内重新检查未锁定条目的元数据与海报".to_string(),
+                last_run_at: None,
+                last_result: None,
+            },
+            TaskStatus {
+                name: "backup_database".to_string(),
+                label: "数据库热备份".to_string(),
+                description: "使用 SQLite VACUUM INTO 备份至 data/db/backups/".to_string(),
+                last_run_at: None,
+                last_result: None,
+            },
+            TaskStatus {
+                name: "db_optimize".to_string(),
+                label: "优化数据库".to_string(),
+                description: "执行 SQLite PRAGMA optimize 优化查询索引".to_string(),
+                last_run_at: None,
+                last_result: None,
+            },
+            TaskStatus {
+                name: "clean_bundles".to_string(),
+                label: "清理孤立缓存包".to_string(),
+                description: "移除未被引用的图片缓存及超过 24h 的 tmp 临时文件".to_string(),
                 last_run_at: None,
                 last_result: None,
             },
             TaskStatus {
                 name: "cleanup_thumbs".to_string(),
+                label: "清理过期缩略图".to_string(),
                 description: "清理超过 30 天未访问的图片缩略图缓存".to_string(),
                 last_run_at: None,
                 last_result: None,
             },
             TaskStatus {
                 name: "cleanup_sessions".to_string(),
+                label: "回收过期会话".to_string(),
                 description: "回收超过 5 分钟无心跳的过期播放会话".to_string(),
                 last_run_at: None,
                 last_result: None,
             },
             TaskStatus {
-                name: "db_optimize".to_string(),
-                description: "执行 SQLite PRAGMA optimize 优化查询索引".to_string(),
+                name: "empty_trash".to_string(),
+                label: "清空回收站".to_string(),
+                description: "彻底清理标记为缺失的文件记录与空合集".to_string(),
                 last_run_at: None,
                 last_result: None,
             },
@@ -81,11 +116,48 @@ impl SchedulerHandle {
     ) -> Result<String, String> {
         let msg = match name {
             "incremental_scan" => {
-                let job = scanner::scan_all_libraries_with_probe(db, paths, Some(probe), Some(events)).await?;
+                let job =
+                    scanner::scan_all_libraries_with_probe(db, paths, Some(probe), Some(events))
+                        .await?;
                 format!(
                     "完成：处理 {} / {} 个文件，失败 {}",
                     job.processed_files, job.total_files, job.failed_count
                 )
+            }
+            "refresh_metadata" => {
+                let libs = db.list_libraries()?;
+                let mut total = 0usize;
+                for lib in libs {
+                    if let Ok(n) =
+                        scanner::refresh_library_metadata(db, paths, &lib.id, Some(events)).await
+                    {
+                        total += n;
+                    }
+                }
+                format!("已触发刷新 {total} 个媒体条目元数据")
+            }
+            "backup_database" => {
+                let keep = db
+                    .get_settings()
+                    .map(|s| s.butler_backup_keep)
+                    .unwrap_or(4);
+                let (file, size, pruned) = create_database_backup(db, paths, keep)?;
+                events.emit_alert(
+                    db,
+                    "info",
+                    "maintenance",
+                    "数据库备份完成",
+                    Some(&format!("{file} ({size} B，清理旧备份 {pruned} 份)")),
+                );
+                format!("已生成备份 {file}（{size} B，清理旧备份 {pruned} 份）")
+            }
+            "db_optimize" => {
+                db.run_optimize()?;
+                "SQLite PRAGMA optimize 完成".to_string()
+            }
+            "clean_bundles" => {
+                let (removed_imgs, removed_tmp, freed) = clean_bundles(db, paths)?;
+                format!("已清理 {removed_imgs} 个孤立图片、{removed_tmp} 个临时文件（释放 {freed} B）")
             }
             "cleanup_thumbs" => {
                 let thumbs_dir = paths.images_dir.join("thumbs");
@@ -96,9 +168,9 @@ impl SchedulerHandle {
                 let removed = sessions.cleanup_stale(db, 300);
                 format!("已回收 {removed} 个超时会话")
             }
-            "db_optimize" => {
-                db.run_optimize()?;
-                "SQLite PRAGMA optimize 完成".to_string()
+            "empty_trash" => {
+                let removed = db.empty_trash(None)?;
+                format!("已清空回收站，移除 {removed} 条失效记录")
             }
             _ => return Err(format!("未知任务: {name}")),
         };
@@ -118,38 +190,24 @@ impl SchedulerHandle {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             let mut last_scan = Instant::now();
-            let mut last_optimize = Instant::now();
             let mut last_session_cleanup = Instant::now();
-            let mut last_thumb_cleanup = Instant::now();
+            let mut last_butler_date: Option<String> = None;
 
             loop {
                 ticker.tick().await;
+                let settings = db.get_settings().unwrap_or_default();
 
-                if last_session_cleanup.elapsed() >= Duration::from_secs(300) {
+                if settings.butler_cleanup_sessions
+                    && last_session_cleanup.elapsed() >= Duration::from_secs(300)
+                {
                     last_session_cleanup = Instant::now();
                     let _ = handle
                         .run_task("cleanup_sessions", &db, &paths, &probe, &events, &sessions)
                         .await;
                 }
 
-                if last_thumb_cleanup.elapsed() >= Duration::from_secs(24 * 3600) {
-                    last_thumb_cleanup = Instant::now();
-                    let _ = handle
-                        .run_task("cleanup_thumbs", &db, &paths, &probe, &events, &sessions)
-                        .await;
-                }
-
-                if last_optimize.elapsed() >= Duration::from_secs(6 * 3600) {
-                    last_optimize = Instant::now();
-                    let _ = handle
-                        .run_task("db_optimize", &db, &paths, &probe, &events, &sessions)
-                        .await;
-                }
-
-                let interval_min = db
-                    .get_settings()
-                    .map(|s| s.scan_interval_minutes)
-                    .unwrap_or(0);
+                // 定时全库增量扫描（独立于夜间窗口）
+                let interval_min = settings.scan_interval_minutes;
                 if interval_min > 0
                     && last_scan.elapsed() >= Duration::from_secs(interval_min as u64 * 60)
                 {
@@ -157,6 +215,44 @@ impl SchedulerHandle {
                     let _ = handle
                         .run_task("incremental_scan", &db, &paths, &probe, &events, &sessions)
                         .await;
+                }
+
+                // Butler 夜间维护窗口（每日一次）
+                let now_local = chrono::Local::now();
+                let hour = now_local.hour() as u8;
+                let today = now_local.format("%Y-%m-%d").to_string();
+                let in_window = is_hour_in_window(
+                    hour,
+                    settings.butler_start_hour,
+                    settings.butler_end_hour,
+                );
+                if in_window && last_butler_date.as_deref() != Some(today.as_str()) {
+                    last_butler_date = Some(today);
+                    if settings.butler_backup_db {
+                        let _ = handle
+                            .run_task("backup_database", &db, &paths, &probe, &events, &sessions)
+                            .await;
+                    }
+                    if settings.butler_empty_trash {
+                        let _ = handle
+                            .run_task("empty_trash", &db, &paths, &probe, &events, &sessions)
+                            .await;
+                    }
+                    if settings.butler_cleanup_thumbs {
+                        let _ = handle
+                            .run_task("cleanup_thumbs", &db, &paths, &probe, &events, &sessions)
+                            .await;
+                    }
+                    if settings.butler_optimize_db {
+                        let _ = handle
+                            .run_task("db_optimize", &db, &paths, &probe, &events, &sessions)
+                            .await;
+                    }
+                    if settings.butler_refresh_metadata {
+                        let _ = handle
+                            .run_task("refresh_metadata", &db, &paths, &probe, &events, &sessions)
+                            .await;
+                    }
                 }
             }
         });
@@ -167,6 +263,167 @@ impl Default for SchedulerHandle {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn is_hour_in_window(hour: u8, start: u8, end: u8) -> bool {
+    if start == end {
+        return true;
+    }
+    if start < end {
+        hour >= start && hour < end
+    } else {
+        hour >= start || hour < end
+    }
+}
+
+pub fn create_database_backup(
+    db: &Database,
+    paths: &AppPaths,
+    keep: u32,
+) -> Result<(String, u64, usize), String> {
+    let backup_dir = paths
+        .db_path
+        .parent()
+        .unwrap_or(&paths.data_dir)
+        .join("backups");
+    fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+    let fname = format!(
+        "qnap-infuse-{}.db",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let dest = backup_dir.join(&fname);
+    let size = db.vacuum_into_backup(&dest)?;
+    let pruned = prune_old_backups(&backup_dir, keep.clamp(1, 30) as usize);
+    Ok((fname, size, pruned))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupFileInfo {
+    pub name: String,
+    pub size: u64,
+    pub modified_at: String,
+}
+
+pub fn list_database_backups(paths: &AppPaths) -> Vec<BackupFileInfo> {
+    let backup_dir = paths
+        .db_path
+        .parent()
+        .unwrap_or(&paths.data_dir)
+        .join("backups");
+    if !backup_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    if let Ok(entries) = fs::read_dir(&backup_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if !name.ends_with(".db") {
+                continue;
+            }
+            if let Ok(meta) = e.metadata() {
+                let modified_at = meta
+                    .modified()
+                    .ok()
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                    .unwrap_or_default();
+                items.push(BackupFileInfo {
+                    name,
+                    size: meta.len(),
+                    modified_at,
+                });
+            }
+        }
+    }
+    items.sort_by(|a, b| b.name.cmp(&a.name));
+    items
+}
+
+fn prune_old_backups(dir: &Path, keep: usize) -> usize {
+    let mut files: Vec<_> = match fs::read_dir(dir) {
+        Ok(rd) => rd
+            .flatten()
+            .filter(|e| e.path().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("db"))
+            .collect(),
+        Err(_) => return 0,
+    };
+    files.sort_by_key(|e| e.file_name());
+    if files.len() <= keep {
+        return 0;
+    }
+    let to_remove = files.len() - keep;
+    let mut removed = 0usize;
+    for e in files.into_iter().take(to_remove) {
+        if fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub fn clean_bundles(db: &Database, paths: &AppPaths) -> Result<(usize, usize, u64), String> {
+    let refs: HashSet<String> = db.list_all_referenced_image_paths()?;
+    let mut canonical_refs = HashSet::new();
+    for r in &refs {
+        let p = Path::new(r);
+        if let Ok(c) = fs::canonicalize(p) {
+            canonical_refs.insert(c);
+        }
+        canonical_refs.insert(p.to_path_buf());
+    }
+
+    let mut removed_imgs = 0usize;
+    let mut freed = 0u64;
+    if paths.images_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&paths.images_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                if !canonical_refs.contains(&canon) && !canonical_refs.contains(&p) {
+                    let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&p).is_ok() {
+                        removed_imgs += 1;
+                        freed += sz;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut removed_tmp = 0usize;
+    if paths.tmp_dir.is_dir() {
+        let now = SystemTime::now();
+        let max_age = Duration::from_secs(24 * 3600);
+        if let Ok(entries) = fs::read_dir(&paths.tmp_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Ok(meta) = e.metadata() {
+                    if let Ok(mod_t) = meta.modified() {
+                        if now.duration_since(mod_t).map(|d| d > max_age).unwrap_or(false) {
+                            let sz = meta.len();
+                            if fs::remove_file(&p).is_ok() {
+                                removed_tmp += 1;
+                                freed += sz;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((removed_imgs, removed_tmp, freed))
 }
 
 fn cleanup_old_files(dir: &Path, max_age: Duration) -> usize {

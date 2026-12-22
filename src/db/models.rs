@@ -11,8 +11,12 @@ pub struct UserRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenRecord {
+    #[serde(default)]
+    pub token_id: String,
     pub token_preview: String,
     pub user_id: String,
+    #[serde(default)]
+    pub username: Option<String>,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub client_name: Option<String>,
@@ -29,6 +33,12 @@ pub struct LibraryRecord {
     pub paths: Vec<String>,
     pub prefer_nfo: bool,
     pub enable_watch: bool,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_collections: bool,
+    #[serde(default)]
+    pub hidden_from_home: bool,
     pub created_at: String,
 }
 
@@ -37,6 +47,8 @@ pub struct PersonEntry {
     pub name: String,
     pub role: Option<String>,
     pub person_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -83,6 +95,18 @@ pub struct MediaItemRecord {
     pub people: Vec<PersonEntry>,
     pub studios: Vec<String>,
     pub image_paths: ImagePaths,
+    #[serde(default)]
+    pub trashed_at: Option<String>,
+    #[serde(default)]
+    pub tagline: Option<String>,
+    #[serde(default)]
+    pub content_rating: Option<String>,
+    #[serde(default)]
+    pub locked_fields: Vec<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub item_prefs: serde_json::Value,
     pub date_added: String,
     pub updated_at: String,
 }
@@ -245,6 +269,7 @@ pub struct ItemQuery {
     pub item_types: Vec<String>,
     pub ids: Vec<String>,
     pub search_term: Option<String>,
+    pub person: Option<String>,
     pub recursive: bool,
     pub sort_by: Option<String>,
     pub sort_desc: bool,
@@ -265,6 +290,170 @@ pub struct LibraryCounts {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_log_max_files() -> u32 {
+    5
+}
+
+fn default_watched_threshold() -> u8 {
+    90
+}
+
+fn default_lan_networks() -> String {
+    "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12".to_string()
+}
+
+fn default_short_lang() -> String {
+    "zh".to_string()
+}
+
+fn default_subtitle_mode() -> u8 {
+    1
+}
+
+fn default_butler_start() -> u8 {
+    2
+}
+
+fn default_butler_end() -> u8 {
+    5
+}
+
+fn default_butler_backup_keep() -> u32 {
+    4
+}
+
+fn default_min_collection_size() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookRecord {
+    pub id: String,
+    pub user_id: String,
+    pub name: String,
+    pub url: String,
+    pub events: Vec<String>,
+    pub enabled: bool,
+    pub last_status: Option<i32>,
+    pub last_error: Option<String>,
+    pub last_triggered_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertRecord {
+    pub id: i64,
+    pub level: String,
+    pub category: String,
+    pub title: String,
+    pub detail: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserPreferencesRecord {
+    pub user_id: String,
+    #[serde(default = "default_short_lang")]
+    pub preferred_audio_language: String,
+    #[serde(default = "default_short_lang")]
+    pub preferred_subtitle_language: String,
+    #[serde(default = "default_subtitle_mode")]
+    pub subtitle_mode: u8,
+    #[serde(default = "default_true")]
+    pub auto_select_audio: bool,
+    #[serde(default)]
+    pub web_prefs: serde_json::Value,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl UserPreferencesRecord {
+    pub fn default_for(user_id: &str) -> Self {
+        Self {
+            user_id: user_id.to_string(),
+            preferred_audio_language: default_short_lang(),
+            preferred_subtitle_language: default_short_lang(),
+            subtitle_mode: default_subtitle_mode(),
+            auto_select_audio: true,
+            web_prefs: serde_json::json!({}),
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UserMediaStreamPref {
+    pub user_id: String,
+    pub file_id: String,
+    pub audio_stream_index: Option<i32>,
+    pub subtitle_stream_key: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MediaEditPatch {
+    pub title: Option<String>,
+    pub original_title: Option<String>,
+    pub sort_title: Option<String>,
+    pub year: Option<i32>,
+    pub premiere_date: Option<String>,
+    pub tagline: Option<String>,
+    pub content_rating: Option<String>,
+    pub rating: Option<f64>,
+    pub overview: Option<String>,
+    pub genres: Option<Vec<String>>,
+    pub studios: Option<Vec<String>>,
+    pub people: Option<Vec<PersonEntry>>,
+    pub labels: Option<Vec<String>>,
+    pub locked_fields: Option<Vec<String>>,
+    pub item_prefs: Option<serde_json::Value>,
+    pub collection_ids: Option<Vec<String>>,
+    pub metadata_locked: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyPlaybackPoint {
+    pub date: String,
+    pub plays: i64,
+    pub bytes_sent: i64,
+    pub duration_sec: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtocolBreakdown {
+    pub protocol: String,
+    pub plays: i64,
+    pub bytes_sent: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopUserStat {
+    pub user_id: String,
+    pub username: String,
+    pub plays: i64,
+    pub duration_sec: i64,
+    pub bytes_sent: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopItemStat {
+    pub item_id: String,
+    pub title: String,
+    pub item_type: String,
+    pub plays: i64,
+    pub duration_sec: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DashboardAnalytics {
+    pub days: u32,
+    pub summary: PlaybackStatsSummary,
+    pub daily: Vec<DailyPlaybackPoint>,
+    pub protocols: Vec<ProtocolBreakdown>,
+    pub top_users: Vec<TopUserStat>,
+    pub top_items: Vec<TopItemStat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +478,98 @@ pub struct AppSettings {
     pub gdm_enabled: bool,
     #[serde(default = "default_true")]
     pub enable_ffprobe: bool,
+
+    // 常规
+    #[serde(default)]
+    pub friendly_name: String,
+    #[serde(default)]
+    pub log_debug: bool,
+    #[serde(default)]
+    pub log_verbose: bool,
+    #[serde(default = "default_log_max_files")]
+    pub log_max_files: u32,
+
+    // 远程访问
+    #[serde(default)]
+    pub remote_access_enabled: bool,
+    #[serde(default)]
+    pub public_url: String,
+    #[serde(default)]
+    pub public_port: u16,
+
+    // 媒体库
+    #[serde(default)]
+    pub auto_scan_on_change: bool,
+    #[serde(default = "default_true")]
+    pub partial_scan_on_change: bool,
+    #[serde(default = "default_true")]
+    pub auto_empty_trash: bool,
+    #[serde(default)]
+    pub allow_media_deletion: bool,
+    #[serde(default = "default_watched_threshold")]
+    pub watched_threshold_percent: u8,
+    #[serde(default)]
+    pub custom_ignore_patterns: String,
+
+    // 网络
+    #[serde(default = "default_lan_networks")]
+    pub lan_networks: String,
+    #[serde(default)]
+    pub allowed_networks_no_auth: String,
+    #[serde(default)]
+    pub custom_connections: String,
+    #[serde(default = "default_true")]
+    pub webhooks_enabled: bool,
+
+    // 元数据代理
+    #[serde(default = "default_true")]
+    pub prefer_local_assets: bool,
+    #[serde(default = "default_true")]
+    pub enable_public_fallback: bool,
+
+    // 在线字幕搜索（留空时自动启用免 Key 的迅雷 / 射手 / SubtitleCat 源）
+    #[serde(default)]
+    pub opensubtitles_api_key: String,
+    #[serde(default)]
+    pub assrt_token: String,
+
+    // 语言
+    #[serde(default = "default_short_lang")]
+    pub default_audio_language: String,
+    #[serde(default = "default_short_lang")]
+    pub default_subtitle_language: String,
+    #[serde(default = "default_subtitle_mode")]
+    pub default_subtitle_mode: u8,
+    #[serde(default = "default_true")]
+    pub auto_select_audio: bool,
+
+    // Butler 计划任务
+    #[serde(default = "default_butler_start")]
+    pub butler_start_hour: u8,
+    #[serde(default = "default_butler_end")]
+    pub butler_end_hour: u8,
+    #[serde(default = "default_true")]
+    pub butler_backup_db: bool,
+    #[serde(default = "default_butler_backup_keep")]
+    pub butler_backup_keep: u32,
+    #[serde(default = "default_true")]
+    pub butler_optimize_db: bool,
+    #[serde(default = "default_true")]
+    pub butler_cleanup_thumbs: bool,
+    #[serde(default = "default_true")]
+    pub butler_cleanup_sessions: bool,
+    #[serde(default)]
+    pub butler_refresh_metadata: bool,
+    #[serde(default = "default_true")]
+    pub butler_empty_trash: bool,
+
+    // 花絮与合集
+    #[serde(default = "default_true")]
+    pub auto_collections_enabled: bool,
+    #[serde(default = "default_min_collection_size")]
+    pub min_collection_size: u32,
+    #[serde(default = "default_true")]
+    pub detect_local_extras: bool,
 }
 
 fn default_tmdb_api_base() -> String {
@@ -316,6 +597,43 @@ impl Default for AppSettings {
             scan_interval_minutes: 0,
             gdm_enabled: false,
             enable_ffprobe: true,
+            friendly_name: String::new(),
+            log_debug: false,
+            log_verbose: false,
+            log_max_files: default_log_max_files(),
+            remote_access_enabled: false,
+            public_url: String::new(),
+            public_port: 0,
+            auto_scan_on_change: false,
+            partial_scan_on_change: true,
+            auto_empty_trash: true,
+            allow_media_deletion: false,
+            watched_threshold_percent: default_watched_threshold(),
+            custom_ignore_patterns: String::new(),
+            lan_networks: default_lan_networks(),
+            allowed_networks_no_auth: String::new(),
+            custom_connections: String::new(),
+            webhooks_enabled: true,
+            prefer_local_assets: true,
+            enable_public_fallback: true,
+            opensubtitles_api_key: String::new(),
+            assrt_token: String::new(),
+            default_audio_language: default_short_lang(),
+            default_subtitle_language: default_short_lang(),
+            default_subtitle_mode: default_subtitle_mode(),
+            auto_select_audio: true,
+            butler_start_hour: default_butler_start(),
+            butler_end_hour: default_butler_end(),
+            butler_backup_db: true,
+            butler_backup_keep: default_butler_backup_keep(),
+            butler_optimize_db: true,
+            butler_cleanup_thumbs: true,
+            butler_cleanup_sessions: true,
+            butler_refresh_metadata: false,
+            butler_empty_trash: true,
+            auto_collections_enabled: true,
+            min_collection_size: default_min_collection_size(),
+            detect_local_extras: true,
         }
     }
 }

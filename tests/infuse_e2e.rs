@@ -477,4 +477,89 @@ async fn infuse_direct_mode_full_flow() {
     if let Some(pd) = m_dto["PremiereDate"].as_str() {
         assert!(pd.contains("T00:00:00"), "PremiereDate 须为完整 ISO-8601: {pd}");
     }
+
+    // 校验演职员头像路由与 Jellyfin People Id / PrimaryImageTag 输出
+    let people_dir = data_dir.join("cache").join("images").join("people");
+    fs::create_dir_all(&people_dir).unwrap();
+    let mock_avatar = b"\xff\xd8\xff\xe0ACTOR_AVATAR_BYTES";
+    fs::write(people_dir.join("p_0123456789abcdef.jpg"), mock_avatar).unwrap();
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::put(format!("/api/admin/media/{movie_id}"))
+            .header("x-emby-token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "people": [
+                        {
+                            "name": "莱昂纳多",
+                            "role": "Cobb",
+                            "person_type": "Actor",
+                            "thumb": "/Images/People/p_0123456789abcdef.jpg"
+                        }
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, detail_with_people) = send_json(
+        &app,
+        Request::get(format!("/Items/{movie_id}"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let leo = &detail_with_people["People"][0];
+    assert_eq!(leo["Name"], "莱昂纳多");
+    assert_eq!(leo["Id"], "person_p_0123456789abcdef");
+    assert_eq!(leo["PrimaryImageTag"], "p_0123456789abcdef");
+
+    let avatar_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/Items/person_p_0123456789abcdef/Images/Primary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(avatar_resp.status(), StatusCode::OK);
+    assert_eq!(collect_bytes(avatar_resp.into_body()).await, mock_avatar);
+
+    // 校验 /api/admin/media?person=... 精确演职员筛选
+    let (st, _, by_person) = send_json(
+        &app,
+        Request::get(format!(
+            "/api/admin/media?person={}",
+            urlencoding::encode("莱昂纳多")
+        ))
+        .header("x-emby-token", &token)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_person["total"], 1);
+    assert_eq!(by_person["items"][0]["id"], movie_id);
+
+    let (st, _, by_person_miss) = send_json(
+        &app,
+        Request::get(format!(
+            "/api/admin/media?person={}",
+            urlencoding::encode("不存在的演员")
+        ))
+        .header("x-emby-token", &token)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_person_miss["total"], 0);
 }

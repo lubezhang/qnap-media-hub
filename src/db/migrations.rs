@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::db::now_iso;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 3;
+pub const LATEST_SCHEMA_VERSION: i32 = 5;
 
 pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -41,6 +41,12 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     }
     if current_version < 3 {
         migrate_v3(conn)?;
+    }
+    if current_version < 4 {
+        migrate_v4(conn)?;
+    }
+    if current_version < 5 {
+        migrate_v5(conn)?;
     }
     Ok(())
 }
@@ -177,6 +183,138 @@ fn migrate_v3(conn: &Connection) -> Result<(), String> {
 
     tx.commit()
         .map_err(|e| format!("提交 v3 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+fn migrate_v4(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 v4 迁移事务失败: {e}"))?;
+
+    tx.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS webhooks (
+    id                TEXT PRIMARY KEY,
+    user_id           TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name              TEXT NOT NULL DEFAULT '',
+    url               TEXT NOT NULL,
+    events_json       TEXT NOT NULL DEFAULT '["media.play","media.pause","media.stop","media.scrobble","library.new"]',
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    last_status       INTEGER,
+    last_error        TEXT,
+    last_triggered_at TEXT,
+    created_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alerts_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    level      TEXT NOT NULL,
+    category   TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    detail     TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id                     TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    preferred_audio_language    TEXT NOT NULL DEFAULT 'zh',
+    preferred_subtitle_language TEXT NOT NULL DEFAULT 'zh',
+    subtitle_mode               INTEGER NOT NULL DEFAULT 1,
+    auto_select_audio           INTEGER NOT NULL DEFAULT 1,
+    web_prefs_json              TEXT NOT NULL DEFAULT '{}',
+    updated_at                  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_log_time ON alerts_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_webhooks_user ON webhooks(user_id);
+"#,
+    )
+    .map_err(|e| format!("执行 v4 迁移建表失败: {e}"))?;
+
+    // media_items 增量列
+    for (col, ddl) in [
+        ("trashed_at", "TEXT"),
+        ("tagline", "TEXT"),
+        ("content_rating", "TEXT"),
+    ] {
+        add_column_if_missing(&tx, "media_items", col, ddl)?;
+    }
+
+    // libraries 增量列
+    for (col, ddl) in [
+        ("language", "TEXT"),
+        ("auto_collections", "INTEGER NOT NULL DEFAULT 1"),
+        ("hidden_from_home", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        add_column_if_missing(&tx, "libraries", col, ddl)?;
+    }
+
+    // access_tokens 增量列 + 历史行回填
+    add_column_if_missing(&tx, "access_tokens", "token_id", "TEXT")?;
+    tx.execute(
+        "UPDATE access_tokens SET token_id = lower(hex(randomblob(8))) WHERE token_id IS NULL OR token_id = ''",
+        [],
+    )
+    .map_err(|e| format!("回填 access_tokens.token_id 失败: {e}"))?;
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_access_tokens_id ON access_tokens(token_id)",
+        [],
+    )
+    .map_err(|e| format!("创建 access_tokens.token_id 索引失败: {e}"))?;
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_media_items_trashed ON media_items(library_id, trashed_at)",
+        [],
+    )
+    .map_err(|e| format!("创建 media_items.trashed_at 索引失败: {e}"))?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v4 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v4 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+fn migrate_v5(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 v5 迁移事务失败: {e}"))?;
+
+    for (col, ddl) in [
+        ("locked_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("labels_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("item_prefs_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ] {
+        add_column_if_missing(&tx, "media_items", col, ddl)?;
+    }
+
+    tx.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS user_media_stream_prefs (
+    user_id             TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_id             TEXT NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+    audio_stream_index  INTEGER,
+    subtitle_stream_key TEXT,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (user_id, file_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_stream_prefs_file ON user_media_stream_prefs(file_id);
+"#,
+    )
+    .map_err(|e| format!("执行 v5 迁移建表失败: {e}"))?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v5 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v5 迁移事务失败: {e}"))?;
     Ok(())
 }
 

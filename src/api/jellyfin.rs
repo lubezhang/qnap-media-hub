@@ -296,7 +296,28 @@ fn item_dto(state: &AppState, user_id: &str, item: &MediaItemRecord, include_det
         let people: Vec<Value> = item
             .people
             .iter()
-            .map(|p| json!({ "Name": p.name, "Role": p.role, "Type": p.person_type }))
+            .map(|p| {
+                let mut po = json!({
+                    "Name": p.name,
+                    "Role": p.role,
+                    "Type": p.person_type,
+                });
+                if let Some(filename) = p
+                    .thumb
+                    .as_deref()
+                    .and_then(|t| t.strip_prefix("/Images/People/"))
+                {
+                    let stem = filename
+                        .rsplit_once('.')
+                        .map(|(s, _)| s)
+                        .unwrap_or(filename);
+                    if !stem.is_empty() {
+                        po["Id"] = json!(format!("person_{stem}"));
+                        po["PrimaryImageTag"] = json!(stem);
+                    }
+                }
+                po
+            })
             .collect();
         let studios: Vec<Value> = item
             .studios
@@ -373,7 +394,7 @@ pub async fn system_info_public(
 ) -> impl IntoResponse {
     Json(json!({
         "LocalAddress": detect_local_address(&headers, state.config.port),
-        "ServerName": state.config.server_name,
+        "ServerName": state.effective_server_name(),
         "Version": JELLYFIN_COMPAT_VERSION,
         "ProductName": "Jellyfin Server",
         "OperatingSystem": "Linux",
@@ -392,7 +413,7 @@ pub async fn system_info(
     }
     Json(json!({
         "LocalAddress": detect_local_address(&headers, state.config.port),
-        "ServerName": state.config.server_name,
+        "ServerName": state.effective_server_name(),
         "Version": JELLYFIN_COMPAT_VERSION,
         "ProductName": "Jellyfin Server",
         "OperatingSystem": "Linux",
@@ -439,7 +460,7 @@ pub async fn get_root_folder(
 }
 
 pub async fn system_ping(State(state): State<AppState>) -> impl IntoResponse {
-    (StatusCode::OK, state.config.server_name.clone())
+    (StatusCode::OK, state.effective_server_name())
 }
 
 // ---------- Auth & Users ----------
@@ -1104,11 +1125,30 @@ pub async fn sessions_stopped(
             }
             let pos = rep.position_ticks.unwrap_or(0);
             let mut mark_played = false;
+            let threshold = state
+                .db
+                .get_settings()
+                .map(|s| s.watched_threshold_percent.clamp(50, 99) as f64 / 100.0)
+                .unwrap_or(0.90);
             if let Ok(Some(item)) = state.db.get_media_item(&item_id) {
                 if let Some(rt) = item.runtime_ticks {
-                    if rt > 0 && (pos as f64 / rt as f64) >= 0.90 {
+                    if rt > 0 && (pos as f64 / rt as f64) >= threshold {
                         mark_played = true;
                     }
+                }
+                if mark_played {
+                    state.events.publish(crate::core::events::ServerEvent::PlaybackState {
+                        session_key: format!("{}:{}:jellyfin", user.id, item.id),
+                        user_id: user.id.clone(),
+                        username: user.username.clone(),
+                        item_id: item.id.clone(),
+                        item_title: item.title.clone(),
+                        state: "scrobble".to_string(),
+                        position_ms: pos / 10_000,
+                        duration_ms: item.runtime_ticks.unwrap_or(0) / 10_000,
+                        protocol: "jellyfin".to_string(),
+                        client_name: info.client.clone(),
+                    });
                 }
                 state.sessions.report_playback(
                     &state.db,
