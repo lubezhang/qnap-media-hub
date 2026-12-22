@@ -1,0 +1,48 @@
+[package]
+name = "qnap-infuse"
+version = "1.0.0"
+edition = "2021"
+description = "Lightweight ARM64 QNAP media server for pure Direct Play (Jellyfin/Emby + Plex)"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "sync", "time", "process", "net"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+quick-xml = "0.37"
+regex = "1"
+walkdir = "2"
+uuid = { version = "1", features = ["v4", "v5"] }
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+hex = "0.4"
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive", "env"] }
+rust-embed = "8"
+mime_guess = "2"
+bytes = "1"
+http = "1"
+futures-util = "0.3"
+urlencoding = "2"
+notify = "7"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

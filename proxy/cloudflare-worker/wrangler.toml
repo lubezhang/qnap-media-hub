@@ -1,0 +1,7 @@
+name = "qnap-infuse-metadata-proxy"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+TMDB_API_BASE = "https://api.themoviedb.org/3"
+TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"

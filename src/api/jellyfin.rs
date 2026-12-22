@@ -1,0 +1,1530 @@
+use std::collections::HashMap;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::{json_error, require_user, AppState, JELLYFIN_COMPAT_VERSION};
+use crate::auth::{self, acl};
+use crate::db::{CollectionRecord, ItemQuery, LibraryRecord, MediaItemRecord, PlaylistRecord, UserRecord};
+
+fn user_dto(user: &UserRecord, server_id: &str) -> Value {
+    json!({
+        "Name": user.username,
+        "ServerId": server_id,
+        "Id": user.id,
+        "HasPassword": true,
+        "HasConfiguredPassword": true,
+        "EnableAutoLogin": false,
+        "Policy": {
+            "IsAdministrator": user.is_admin,
+            "IsHidden": false,
+            "IsDisabled": false,
+            "EnableAllDevices": true,
+            "EnableAllFolders": user.is_admin,
+            "EnabledFolders": [],
+            "BlockedTags": [],
+            "EnableMediaPlayback": true,
+            "EnableAudioPlaybackTranscoding": false,
+            "EnableVideoPlaybackTranscoding": false,
+            "EnablePlaybackRemuxing": false,
+            "EnableContentDownloading": true,
+            "EnableRemoteAccess": true
+        }
+    })
+}
+
+fn image_tags_for(item: &MediaItemRecord) -> Value {
+    let mut map = serde_json::Map::new();
+    let tag = item.updated_at.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>();
+    if item.image_paths.primary.is_some() || item.image_paths.thumb.is_some() {
+        map.insert("Primary".to_string(), json!(tag));
+    }
+    if item.image_paths.backdrop.is_some() {
+        map.insert("Backdrop".to_string(), json!(tag));
+    }
+    if item.image_paths.logo.is_some() {
+        map.insert("Logo".to_string(), json!(tag));
+    }
+    if item.image_paths.thumb.is_some() {
+        map.insert("Thumb".to_string(), json!(tag));
+    }
+    Value::Object(map)
+}
+
+fn media_sources_for(state: &AppState, item: &MediaItemRecord) -> Vec<Value> {
+    let Ok(files) = state.db.list_media_files_for_item(&item.id) else {
+        return Vec::new();
+    };
+    let mut sources = Vec::new();
+    for f in files {
+        let mut media_streams = Vec::new();
+        if let Ok(streams) = state.db.list_streams_for_file(&f.id) {
+            for s in streams {
+                media_streams.push(json!({
+                    "Index": s.stream_index,
+                    "Type": s.stream_type,
+                    "Codec": s.codec,
+                    "CodecLongName": s.codec_long_name,
+                    "Profile": s.profile,
+                    "Language": s.language,
+                    "DisplayTitle": s.title.clone().or_else(|| {
+                        if s.stream_type == "Video" {
+                            match (s.height, s.codec.as_deref(), s.video_range.as_deref()) {
+                                (Some(h), Some(c), Some(r)) => Some(format!("{h}p {c} {r}")),
+                                (Some(h), Some(c), None) => Some(format!("{h}p {c}")),
+                                _ => s.codec.clone(),
+                            }
+                        } else {
+                            s.codec.clone()
+                        }
+                    }),
+                    "Title": s.title,
+                    "Width": s.width,
+                    "Height": s.height,
+                    "BitDepth": s.bit_depth,
+                    "VideoRange": s.video_range,
+                    "ColorTransfer": s.color_transfer,
+                    "ColorPrimaries": s.color_primaries,
+                    "Channels": s.channels,
+                    "ChannelLayout": s.channel_layout,
+                    "IsDefault": s.is_default,
+                    "IsForced": s.is_forced,
+                    "IsExternal": s.is_external
+                }));
+            }
+        }
+        if let Ok(subs) = state.db.list_subtitles_for_file(&f.id) {
+            for sub in subs {
+                let delivery_url = format!(
+                    "/Videos/{}/{}/Subtitles/{}/Stream.{}",
+                    item.id, f.id, sub.sub_index, sub.format
+                );
+                media_streams.push(json!({
+                    "Index": sub.sub_index,
+                    "Type": "Subtitle",
+                    "Codec": sub.format,
+                    "Language": sub.language,
+                    "Title": sub.title,
+                    "DisplayTitle": sub.title,
+                    "IsDefault": sub.is_default,
+                    "IsForced": sub.is_forced,
+                    "IsExternal": true,
+                    "IsTextSubtitleStream": !matches!(sub.format.as_str(), "sup" | "sub"),
+                    "SupportsExternalStream": true,
+                    "DeliveryMethod": "External",
+                    "DeliveryUrl": delivery_url,
+                    "Path": sub.path
+                }));
+            }
+        }
+
+        let name = f
+            .version_label
+            .clone()
+            .unwrap_or_else(|| item.title.clone());
+        let direct_url = format!(
+            "/Videos/{}/stream?static=true&MediaSourceId={}",
+            item.id, f.id
+        );
+        sources.push(json!({
+            "Protocol": "File",
+            "Id": f.id,
+            "Path": f.path,
+            "Type": "Default",
+            "Container": f.container,
+            "Size": f.size,
+            "Bitrate": f.bitrate,
+            "Name": name,
+            "IsRemote": false,
+            "RunTimeTicks": f.duration_ms.map(|d| d * 10_000).or(item.runtime_ticks),
+            "SupportsTranscoding": false,
+            "SupportsDirectStream": true,
+            "SupportsDirectPlay": true,
+            "IsInfiniteStream": false,
+            "RequiresOpening": false,
+            "RequiresClosing": false,
+            "DirectStreamUrl": direct_url,
+            "MediaStreams": media_streams,
+            "Formats": [],
+            "RequiredHttpHeaders": {}
+        }));
+    }
+    sources
+}
+
+fn format_jellyfin_iso_date(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains('T') {
+        Some(s.to_string())
+    } else if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+        Some(format!("{s}T00:00:00.0000000Z"))
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn detect_local_address(headers: &HeaderMap, port: u16) -> String {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| *s == "http" || *s == "https")
+        .unwrap_or("http");
+    if let Some(host) = headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("{proto}://{host}")
+    } else {
+        format!("http://127.0.0.1:{port}")
+    }
+}
+
+fn normalize_item_type(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "movie" | "video" => Some("Movie".to_string()),
+        "series" => Some("Series".to_string()),
+        "season" => Some("Season".to_string()),
+        "episode" => Some("Episode".to_string()),
+        "boxset" => Some("BoxSet".to_string()),
+        "playlist" => Some("Playlist".to_string()),
+        "" => None,
+        _ => Some(raw.trim().to_string()),
+    }
+}
+
+fn item_dto(state: &AppState, user_id: &str, item: &MediaItemRecord, include_detail: bool) -> Value {
+    let ud = state
+        .db
+        .get_user_item_data(user_id, &item.id)
+        .unwrap_or_default();
+    let pct = match (item.runtime_ticks, ud.position_ticks) {
+        (Some(rt), pos) if rt > 0 && pos > 0 => ((pos as f64 / rt as f64) * 100.0).min(100.0),
+        _ => 0.0,
+    };
+
+    let mut provider_ids = serde_json::Map::new();
+    if let Some(tid) = &item.tmdb_id {
+        provider_ids.insert("Tmdb".to_string(), json!(tid));
+    }
+    if let Some(iid) = &item.imdb_id {
+        provider_ids.insert("Imdb".to_string(), json!(iid));
+    }
+
+    let is_folder = matches!(item.item_type.as_str(), "Series" | "Season" | "CollectionFolder");
+    let media_type = match item.item_type.as_str() {
+        "Movie" | "Episode" => Some("Video"),
+        _ => None,
+    };
+
+    let mut obj = json!({
+        "Name": item.title,
+        "OriginalTitle": item.original_title,
+        "ServerId": state.config.server_id,
+        "Id": item.id,
+        "ParentId": item.parent_id,
+        "SeriesId": item.series_id,
+        "SeasonId": if item.item_type == "Episode" { item.parent_id.clone() } else { None },
+        "Type": item.item_type,
+        "MediaType": media_type,
+        "IsFolder": is_folder,
+        "LocationType": "FileSystem",
+        "IsPlaceHolder": false,
+        "PlayAccess": "Full",
+        "ProductionYear": item.year,
+        "PremiereDate": format_jellyfin_iso_date(item.premiere_date.as_deref()),
+        "DateCreated": format_jellyfin_iso_date(Some(&item.date_added)).unwrap_or_else(|| item.date_added.clone()),
+        "RunTimeTicks": item.runtime_ticks,
+        "CommunityRating": item.rating,
+        "IndexNumber": if item.item_type == "Season" { item.season_number } else { item.episode_number },
+        "ParentIndexNumber": if item.item_type == "Episode" { item.season_number } else { None },
+        "Overview": item.overview,
+        "Genres": item.genres,
+        "ProviderIds": provider_ids,
+        "ImageTags": image_tags_for(item),
+        "BackdropImageTags": if item.image_paths.backdrop.is_some() { json!(["backdrop"]) } else { json!([]) },
+        "UserData": {
+            "PlaybackPositionTicks": ud.position_ticks,
+            "PlayedPercentage": pct,
+            "PlayCount": ud.play_count,
+            "IsFavorite": ud.is_favorite,
+            "Played": ud.played,
+            "LastPlayedDate": ud.last_played_at,
+            "Key": item.id
+        }
+    });
+
+    if item.item_type == "Episode" {
+        if let Some(sid) = &item.series_id {
+            if let Ok(Some(series)) = state.db.get_media_item(sid) {
+                obj["SeriesName"] = json!(series.title);
+                if series.image_paths.primary.is_some() {
+                    obj["SeriesPrimaryImageTag"] = json!("primary");
+                }
+            }
+        }
+        if let Some(sn) = item.season_number {
+            obj["SeasonName"] = json!(if sn == 0 { "特别篇".to_string() } else { format!("第 {sn} 季") });
+        }
+    }
+
+    if matches!(item.item_type.as_str(), "Movie" | "Episode") {
+        obj["VideoType"] = json!("VideoFile");
+        // 无论客户端是否显式传 Fields=MediaSources，均附带直连媒体源，确保 Infuse 始终可识别视频文件
+        let sources = media_sources_for(state, item);
+        if let Some(first) = sources.first() {
+            if let Some(p) = first.get("Path") {
+                obj["Path"] = p.clone();
+            }
+            if let Some(c) = first.get("Container") {
+                obj["Container"] = c.clone();
+            }
+        }
+        obj["MediaSources"] = json!(sources);
+    }
+
+    if include_detail {
+        let people: Vec<Value> = item
+            .people
+            .iter()
+            .map(|p| json!({ "Name": p.name, "Role": p.role, "Type": p.person_type }))
+            .collect();
+        let studios: Vec<Value> = item
+            .studios
+            .iter()
+            .map(|s| json!({ "Name": s }))
+            .collect();
+        obj["People"] = json!(people);
+        obj["Studios"] = json!(studios);
+    }
+    obj
+}
+
+fn library_view_dto(state: &AppState, lib: &LibraryRecord) -> Value {
+    json!({
+        "Name": lib.name,
+        "ServerId": state.config.server_id,
+        "Id": lib.id,
+        "Etag": lib.id,
+        "DateCreated": lib.created_at,
+        "CanDelete": false,
+        "CanDownload": false,
+        "SortName": lib.name,
+        "IsFolder": true,
+        "Type": "CollectionFolder",
+        "CollectionType": lib.collection_type,
+        "LocationType": "FileSystem",
+        "PlayAccess": "Full",
+        "ImageTags": {},
+        "BackdropImageTags": []
+    })
+}
+
+fn collection_dto(state: &AppState, col: &CollectionRecord) -> Value {
+    let mut img_tags = serde_json::Map::new();
+    if col.poster_path.is_some() {
+        img_tags.insert("Primary".to_string(), json!("col"));
+    }
+    json!({
+        "Name": col.name,
+        "ServerId": state.config.server_id,
+        "Id": col.id,
+        "ParentId": col.library_id,
+        "Type": "BoxSet",
+        "IsFolder": true,
+        "Overview": col.overview,
+        "ChildCount": col.item_count,
+        "DateCreated": col.created_at,
+        "ImageTags": img_tags,
+        "BackdropImageTags": []
+    })
+}
+
+fn playlist_dto(state: &AppState, pl: &PlaylistRecord) -> Value {
+    json!({
+        "Name": pl.name,
+        "ServerId": state.config.server_id,
+        "Id": pl.id,
+        "Type": "Playlist",
+        "IsFolder": true,
+        "MediaType": "Video",
+        "Overview": pl.summary,
+        "ChildCount": pl.item_count,
+        "DateCreated": pl.created_at,
+        "ImageTags": {},
+        "BackdropImageTags": []
+    })
+}
+
+// ---------- System ----------
+
+pub async fn system_info_public(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    Json(json!({
+        "LocalAddress": detect_local_address(&headers, state.config.port),
+        "ServerName": state.config.server_name,
+        "Version": JELLYFIN_COMPAT_VERSION,
+        "ProductName": "Jellyfin Server",
+        "OperatingSystem": "Linux",
+        "Id": state.config.server_id,
+        "StartupWizardCompleted": true
+    }))
+}
+
+pub async fn system_info(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = require_user(&state, &headers, &query) {
+        return resp;
+    }
+    Json(json!({
+        "LocalAddress": detect_local_address(&headers, state.config.port),
+        "ServerName": state.config.server_name,
+        "Version": JELLYFIN_COMPAT_VERSION,
+        "ProductName": "Jellyfin Server",
+        "OperatingSystem": "Linux",
+        "Id": state.config.server_id,
+        "StartupWizardCompleted": true,
+        "SupportsLibraryMonitor": false,
+        "CanSelfRestart": false,
+        "HasUpdateAvailable": false
+    }))
+    .into_response()
+}
+
+pub async fn get_system_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = require_user(&state, &headers, &query) {
+        return resp;
+    }
+    Json(json!({ "IsLocal": true, "IsInNetwork": true })).into_response()
+}
+
+pub async fn get_root_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = require_user(&state, &headers, &query) {
+        return resp;
+    }
+    Json(json!({
+        "Id": "root",
+        "Name": "Media Folders",
+        "ServerId": state.config.server_id,
+        "Type": "AggregateFolder",
+        "IsFolder": true,
+        "LocationType": "Virtual",
+        "PlayAccess": "Full",
+        "ImageTags": {},
+        "BackdropImageTags": []
+    }))
+    .into_response()
+}
+
+pub async fn system_ping(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, state.config.server_name.clone())
+}
+
+// ---------- Auth & Users ----------
+
+#[derive(Deserialize)]
+pub struct AuthByNameReq {
+    #[serde(alias = "username")]
+    #[serde(rename = "Username")]
+    pub username: String,
+    #[serde(alias = "pw", alias = "password")]
+    #[serde(rename = "Pw")]
+    pub pw: String,
+}
+
+pub async fn authenticate_by_name(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<AuthByNameReq>,
+) -> Response {
+    let user = match state.db.get_user_by_username(req.username.trim()) {
+        Ok(Some(u)) => u,
+        _ => return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误"),
+    };
+    if !auth::verify_password(&req.pw, &user.password_hash) {
+        return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误");
+    }
+    let client_info = auth::extract_client_auth(&headers, &query);
+    let token = match state.db.create_token(
+        &user.id,
+        client_info.device_id.as_deref(),
+        client_info.device.as_deref(),
+        client_info.client.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+
+    Json(json!({
+        "User": user_dto(&user, &state.config.server_id),
+        "AccessToken": token,
+        "ServerId": state.config.server_id,
+        "SessionInfo": {
+            "UserId": user.id,
+            "UserName": user.username,
+            "Client": client_info.client.unwrap_or_else(|| "Infuse".to_string()),
+            "DeviceName": client_info.device.unwrap_or_else(|| "Apple Device".to_string()),
+            "DeviceId": client_info.device_id.unwrap_or_default(),
+            "SupportsRemoteControl": false
+        }
+    }))
+    .into_response()
+}
+
+pub async fn users_public(State(state): State<AppState>) -> Response {
+    let users = state.db.list_users().unwrap_or_default();
+    let list: Vec<Value> = users
+        .iter()
+        .map(|u| user_dto(u, &state.config.server_id))
+        .collect();
+    Json(list).into_response()
+}
+
+pub async fn get_user_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    Json(user_dto(&user, &state.config.server_id)).into_response()
+}
+
+pub async fn get_user_by_id(
+    State(state): State<AppState>,
+    AxumPath(user_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let authed = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let target = state
+        .db
+        .get_user_by_id(&user_id)
+        .ok()
+        .flatten()
+        .unwrap_or(authed);
+    Json(user_dto(&target, &state.config.server_id)).into_response()
+}
+
+// ---------- Views & Counts ----------
+
+pub async fn get_user_views(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let libs = acl::visible_libraries(&state.db, &user).unwrap_or_default();
+    let items: Vec<Value> = libs.iter().map(|l| library_view_dto(&state, l)).collect();
+    let total = items.len();
+    Json(json!({
+        "Items": items,
+        "TotalRecordCount": total,
+        "StartIndex": 0
+    }))
+    .into_response()
+}
+
+pub async fn get_item_counts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let allowed = acl::visible_library_ids(&state.db, &user).unwrap_or(None);
+    let c = state
+        .db
+        .get_counts_for_libs(allowed.as_deref())
+        .unwrap_or_default();
+    Json(json!({
+        "MovieCount": c.movies,
+        "SeriesCount": c.series,
+        "EpisodeCount": c.episodes
+    }))
+    .into_response()
+}
+
+pub async fn get_genres(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let allowed = acl::visible_library_ids(&state.db, &user).unwrap_or(None);
+    let genres = state
+        .db
+        .list_genres_for_libs(allowed.as_deref())
+        .unwrap_or_default();
+    let items: Vec<Value> = genres
+        .iter()
+        .map(|g| {
+            json!({
+                "Name": g,
+                "Id": crate::db::stable_id(&format!("genre:{g}")),
+                "Type": "Genre"
+            })
+        })
+        .collect();
+    let total = items.len();
+    Json(json!({
+        "Items": items,
+        "TotalRecordCount": total,
+        "StartIndex": 0
+    }))
+    .into_response()
+}
+
+// ---------- Items ----------
+
+fn build_item_query(query: &HashMap<String, String>) -> ItemQuery {
+    let get = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(v) = query.get(*k) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let mut item_types: Vec<String> = Vec::new();
+    if let Some(s) = get(&["IncludeItemTypes", "includeItemTypes"]) {
+        for raw in s.split(',') {
+            if let Some(norm) = normalize_item_type(raw) {
+                if !item_types.contains(&norm) {
+                    item_types.push(norm);
+                }
+            }
+        }
+    }
+
+    let ids: Vec<String> = get(&["Ids", "ids"])
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let filters = get(&["Filters", "filters"]).unwrap_or_default().to_ascii_lowercase();
+    let sort_order = get(&["SortOrder", "sortOrder"]).unwrap_or_default();
+    let sort_desc = sort_order.eq_ignore_ascii_case("descending");
+
+    ItemQuery {
+        parent_id: get(&["ParentId", "parentId"]),
+        series_id: get(&["SeriesId", "seriesId"]),
+        item_types,
+        ids,
+        search_term: get(&["SearchTerm", "searchTerm"]),
+        recursive: get(&["Recursive", "recursive"])
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        sort_by: get(&["SortBy", "sortBy"]),
+        sort_desc,
+        only_unplayed: filters.contains("isunplayed"),
+        only_played: filters.contains("isplayed") && !filters.contains("isunplayed"),
+        only_favorite: filters.contains("isfavorite"),
+        start_index: get(&["StartIndex", "startIndex"])
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0),
+        limit: get(&["Limit", "limit"])
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(100),
+        ..Default::default()
+    }
+}
+
+pub async fn get_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let allowed = acl::visible_library_ids(&state.db, &user).unwrap_or(None);
+    let mut q = build_item_query(&query);
+    q.allowed_library_ids = allowed.clone();
+
+    let is_root_request = q
+        .parent_id
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("root"))
+        || (q.parent_id.is_none()
+            && !q.recursive
+            && q.item_types.is_empty()
+            && q.ids.is_empty()
+            && q.search_term.is_none()
+            && !q.only_played
+            && !q.only_unplayed
+            && !q.only_favorite);
+    if is_root_request && !q.recursive {
+        let libs = acl::visible_libraries(&state.db, &user).unwrap_or_default();
+        let dtos: Vec<Value> = libs.iter().map(|l| library_view_dto(&state, l)).collect();
+        let total = dtos.len();
+        return Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": 0 }))
+            .into_response();
+    }
+    if q.parent_id
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("root"))
+    {
+        q.parent_id = None;
+    }
+
+    // BoxSet 合集查询
+    if q.item_types.len() == 1 && q.item_types[0].eq_ignore_ascii_case("BoxSet") {
+        let cols = state
+            .db
+            .list_collections(q.parent_id.as_deref(), allowed.as_deref())
+            .unwrap_or_default();
+        let total = cols.len();
+        let dtos: Vec<Value> = cols.iter().map(|c| collection_dto(&state, c)).collect();
+        return Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": 0 }))
+            .into_response();
+    }
+    // Playlist 播放列表查询
+    if q.item_types.len() == 1 && q.item_types[0].eq_ignore_ascii_case("Playlist") {
+        let pls = state
+            .db
+            .list_playlists_for_user(&user.id, user.is_admin)
+            .unwrap_or_default();
+        let total = pls.len();
+        let dtos: Vec<Value> = pls.iter().map(|p| playlist_dto(&state, p)).collect();
+        return Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": 0 }))
+            .into_response();
+    }
+
+    // 若 ParentId 指向合集 ID，返回该合集下可见条目
+    if let Some(pid) = q.parent_id.as_deref() {
+        if let Ok(Some(col)) = state.db.get_collection(pid) {
+            if let Some(lib_id) = col.library_id.as_deref() {
+                if !acl::can_access_library(&state.db, &user, lib_id).unwrap_or(false) {
+                    return json_error(StatusCode::FORBIDDEN, "无权访问该合集");
+                }
+            }
+            let items = state
+                .db
+                .list_collection_items(pid, allowed.as_deref())
+                .unwrap_or_default();
+            let total = items.len();
+            let dtos: Vec<Value> = items
+                .iter()
+                .map(|i| item_dto(&state, &user.id, i, true))
+                .collect();
+            return Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": 0 }))
+                .into_response();
+        }
+    }
+
+    let include_detail = query
+        .get("Fields")
+        .or_else(|| query.get("fields"))
+        .map(|f| {
+            let fl = f.to_ascii_lowercase();
+            fl.contains("mediasources") || fl.contains("overview") || fl.contains("people")
+        })
+        .unwrap_or(false);
+
+    match state.db.query_items(&user.id, &q) {
+        Ok((items, total)) => {
+            let dtos: Vec<Value> = items
+                .iter()
+                .map(|i| item_dto(&state, &user.id, i, include_detail))
+                .collect();
+            Json(json!({
+                "Items": dtos,
+                "TotalRecordCount": total,
+                "StartIndex": q.start_index
+            }))
+            .into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn get_user_items(
+    state: State<AppState>,
+    AxumPath(_user_id): AxumPath<String>,
+    headers: HeaderMap,
+    query: Query<HashMap<String, String>>,
+) -> Response {
+    get_items(state, headers, query).await
+}
+
+pub async fn get_item_detail_by_id(
+    state: State<AppState>,
+    AxumPath(item_id): AxumPath<String>,
+    headers: HeaderMap,
+    query: Query<HashMap<String, String>>,
+) -> Response {
+    get_item_detail(state, AxumPath((String::new(), item_id)), headers, query).await
+}
+
+pub async fn get_item_detail(
+    State(state): State<AppState>,
+    AxumPath((_user_id, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Ok(Some(lib)) = state.db.get_library(&item_id) {
+        if !acl::can_access_library(&state.db, &user, &lib.id).unwrap_or(false) {
+            return json_error(StatusCode::FORBIDDEN, "无权访问该媒体库");
+        }
+        return Json(library_view_dto(&state, &lib)).into_response();
+    }
+    if let Ok(Some(col)) = state.db.get_collection(&item_id) {
+        if let Some(lib_id) = col.library_id.as_deref() {
+            if !acl::can_access_library(&state.db, &user, lib_id).unwrap_or(false) {
+                return json_error(StatusCode::FORBIDDEN, "无权访问该合集");
+            }
+        }
+        return Json(collection_dto(&state, &col)).into_response();
+    }
+    if let Ok(Some(pl)) = state.db.get_playlist(&item_id) {
+        if !acl::can_access_playlist(&user, &pl) {
+            return json_error(StatusCode::FORBIDDEN, "无权访问该播放列表");
+        }
+        return Json(playlist_dto(&state, &pl)).into_response();
+    }
+    match state.db.get_media_item(&item_id) {
+        Ok(Some(item)) => {
+            if !acl::can_access_library(&state.db, &user, &item.library_id).unwrap_or(false) {
+                return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
+            }
+            Json(item_dto(&state, &user.id, &item, true)).into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "未找到该媒体条目"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn get_latest_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let parent_id = query.get("ParentId").or_else(|| query.get("parentId")).map(|s| s.as_str());
+    let limit = query
+        .get("Limit")
+        .or_else(|| query.get("limit"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20);
+    let allowed = acl::visible_library_ids(&state.db, &user).unwrap_or(None);
+    let items = state
+        .db
+        .get_latest_items_for_libs(parent_id, allowed.as_deref(), limit)
+        .unwrap_or_default();
+    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, true)).collect();
+    Json(dtos).into_response()
+}
+
+pub async fn get_resume_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let limit = query
+        .get("Limit")
+        .or_else(|| query.get("limit"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20);
+    let allowed = acl::visible_library_ids(&state.db, &user).unwrap_or(None);
+    let (items, total) = state
+        .db
+        .get_resume_items_for_libs(&user.id, allowed.as_deref(), limit)
+        .unwrap_or_default();
+    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, true)).collect();
+    Json(json!({
+        "Items": dtos,
+        "TotalRecordCount": total,
+        "StartIndex": 0
+    }))
+    .into_response()
+}
+
+// ---------- Shows ----------
+
+pub async fn get_seasons(
+    State(state): State<AppState>,
+    AxumPath(series_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !acl::can_access_item(&state.db, &user, &series_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问该剧集");
+    }
+    let q = ItemQuery {
+        series_id: Some(series_id),
+        allowed_library_ids: acl::visible_library_ids(&state.db, &user).unwrap_or(None),
+        item_types: vec!["Season".to_string()],
+        sort_by: Some("IndexNumber".to_string()),
+        limit: 100,
+        ..Default::default()
+    };
+    let (items, total) = state.db.query_items(&user.id, &q).unwrap_or_default();
+    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, false)).collect();
+    Json(json!({
+        "Items": dtos,
+        "TotalRecordCount": total,
+        "StartIndex": 0
+    }))
+    .into_response()
+}
+
+pub async fn get_episodes(
+    State(state): State<AppState>,
+    AxumPath(series_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !acl::can_access_item(&state.db, &user, &series_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问该剧集");
+    }
+    let season_id = query.get("SeasonId").or_else(|| query.get("seasonId")).cloned();
+    let season_num = query
+        .get("Season")
+        .or_else(|| query.get("season"))
+        .and_then(|s| s.parse::<i32>().ok());
+    let q = ItemQuery {
+        series_id: Some(series_id),
+        allowed_library_ids: acl::visible_library_ids(&state.db, &user).unwrap_or(None),
+        parent_id: season_id,
+        item_types: vec!["Episode".to_string()],
+        sort_by: Some("IndexNumber".to_string()),
+        limit: 500,
+        ..Default::default()
+    };
+    let (mut items, _) = state.db.query_items(&user.id, &q).unwrap_or_default();
+    if let Some(sn) = season_num {
+        items.retain(|i| i.season_number == Some(sn));
+    }
+    let total = items.len();
+    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, true)).collect();
+    Json(json!({
+        "Items": dtos,
+        "TotalRecordCount": total,
+        "StartIndex": 0
+    }))
+    .into_response()
+}
+
+pub async fn get_next_up(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let series_id = query.get("SeriesId").or_else(|| query.get("seriesId")).map(|s| s.as_str());
+    let limit = query
+        .get("Limit")
+        .or_else(|| query.get("limit"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20);
+    let allowed = acl::visible_library_ids(&state.db, &user).unwrap_or(None);
+    let items = state
+        .db
+        .get_next_up_items_for_libs(&user.id, series_id, allowed.as_deref(), limit)
+        .unwrap_or_default();
+    let total = items.len();
+    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, true)).collect();
+    Json(json!({
+        "Items": dtos,
+        "TotalRecordCount": total,
+        "StartIndex": 0
+    }))
+    .into_response()
+}
+
+// ---------- PlaybackInfo ----------
+
+pub async fn get_playback_info(
+    State(state): State<AppState>,
+    AxumPath(item_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(item) = state.db.get_media_item(&item_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "未找到媒体条目");
+    };
+    if !acl::can_access_library(&state.db, &user, &item.library_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
+    }
+    let sources = media_sources_for(&state, &item);
+    let play_session_id = uuid::Uuid::new_v4().simple().to_string();
+    Json(json!({
+        "MediaSources": sources,
+        "PlaySessionId": play_session_id
+    }))
+    .into_response()
+}
+
+// ---------- Sessions & UserData ----------
+
+#[derive(Deserialize, Default)]
+pub struct PlaybackReport {
+    #[serde(rename = "ItemId", alias = "itemId")]
+    pub item_id: Option<String>,
+    #[serde(rename = "PositionTicks", alias = "positionTicks")]
+    pub position_ticks: Option<i64>,
+}
+
+pub async fn sessions_playing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<PlaybackReport>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let info = auth::extract_client_auth(&headers, &query);
+    if let Some(Json(rep)) = body {
+        if let Some(item_id) = rep.item_id {
+            if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+                return json_error(StatusCode::FORBIDDEN, "无权操作该条目");
+            }
+            let pos = rep.position_ticks.unwrap_or(0);
+            let _ = state.db.set_playback_progress(&user.id, &item_id, pos, false);
+            if let Ok(Some(item)) = state.db.get_media_item(&item_id) {
+                state.sessions.report_playback(
+                    &state.db,
+                    &state.events,
+                    &user.id,
+                    &user.username,
+                    &item.id,
+                    &item.title,
+                    &item.item_type,
+                    info.client.as_deref(),
+                    info.device.as_deref(),
+                    "jellyfin",
+                    "playing",
+                    pos / 10_000,
+                    item.runtime_ticks.unwrap_or(0) / 10_000,
+                );
+            }
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub async fn sessions_progress(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<PlaybackReport>>,
+) -> Response {
+    sessions_playing(State(state), headers, Query(query), body).await
+}
+
+pub async fn sessions_stopped(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<PlaybackReport>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let info = auth::extract_client_auth(&headers, &query);
+    if let Some(Json(rep)) = body {
+        if let Some(item_id) = rep.item_id {
+            if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+                return json_error(StatusCode::FORBIDDEN, "无权操作该条目");
+            }
+            let pos = rep.position_ticks.unwrap_or(0);
+            let mut mark_played = false;
+            if let Ok(Some(item)) = state.db.get_media_item(&item_id) {
+                if let Some(rt) = item.runtime_ticks {
+                    if rt > 0 && (pos as f64 / rt as f64) >= 0.90 {
+                        mark_played = true;
+                    }
+                }
+                state.sessions.report_playback(
+                    &state.db,
+                    &state.events,
+                    &user.id,
+                    &user.username,
+                    &item.id,
+                    &item.title,
+                    &item.item_type,
+                    info.client.as_deref(),
+                    info.device.as_deref(),
+                    "jellyfin",
+                    "stopped",
+                    pos / 10_000,
+                    item.runtime_ticks.unwrap_or(0) / 10_000,
+                );
+            }
+            let _ = state.db.set_playback_progress(&user.id, &item_id, pos, mark_played);
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub async fn no_content_ok() -> impl IntoResponse {
+    StatusCode::NO_CONTENT
+}
+
+pub async fn mark_played(
+    State(state): State<AppState>,
+    AxumPath((_user_id, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权操作该条目");
+    }
+    match state.db.set_played(&user.id, &item_id, true) {
+        Ok(ud) => Json(json!({
+            "PlaybackPositionTicks": ud.position_ticks,
+            "PlayCount": ud.play_count,
+            "IsFavorite": ud.is_favorite,
+            "Played": ud.played,
+            "LastPlayedDate": ud.last_played_at,
+            "Key": ud.item_id
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn unmark_played(
+    State(state): State<AppState>,
+    AxumPath((_user_id, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权操作该条目");
+    }
+    match state.db.set_played(&user.id, &item_id, false) {
+        Ok(ud) => Json(json!({
+            "PlaybackPositionTicks": ud.position_ticks,
+            "PlayCount": ud.play_count,
+            "IsFavorite": ud.is_favorite,
+            "Played": ud.played,
+            "LastPlayedDate": ud.last_played_at,
+            "Key": ud.item_id
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn mark_favorite(
+    State(state): State<AppState>,
+    AxumPath((_user_id, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权操作该条目");
+    }
+    match state.db.set_favorite(&user.id, &item_id, true) {
+        Ok(ud) => Json(json!({
+            "PlaybackPositionTicks": ud.position_ticks,
+            "PlayCount": ud.play_count,
+            "IsFavorite": ud.is_favorite,
+            "Played": ud.played,
+            "Key": ud.item_id
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+pub async fn unmark_favorite(
+    State(state): State<AppState>,
+    AxumPath((_user_id, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权操作该条目");
+    }
+    match state.db.set_favorite(&user.id, &item_id, false) {
+        Ok(ud) => Json(json!({
+            "PlaybackPositionTicks": ud.position_ticks,
+            "PlayCount": ud.play_count,
+            "IsFavorite": ud.is_favorite,
+            "Played": ud.played,
+            "Key": ud.item_id
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+// ---------- Playlists ----------
+
+#[derive(Deserialize, Default)]
+pub struct CreatePlaylistReq {
+    #[serde(rename = "Name", alias = "name")]
+    pub name: String,
+    #[serde(rename = "Ids", alias = "ids", default)]
+    pub ids: Vec<String>,
+}
+
+pub async fn create_playlist(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<CreatePlaylistReq>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let name = body
+        .as_ref()
+        .map(|b| b.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| query.get("Name").or_else(|| query.get("name")).cloned())
+        .unwrap_or_default();
+    if name.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "播放列表名称不能为空");
+    }
+    let pl = match state.db.create_playlist(&user.id, &name, None, "video", false) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    let mut ids = body.map(|b| b.ids.clone()).unwrap_or_default();
+    if ids.is_empty() {
+        if let Some(q_ids) = query.get("Ids").or_else(|| query.get("ids")) {
+            ids = q_ids
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    if !ids.is_empty() {
+        let _ = state.db.add_playlist_items(&pl.id, &ids);
+    }
+    Json(json!({ "Id": pl.id })).into_response()
+}
+
+pub async fn get_playlist_items(
+    State(state): State<AppState>,
+    AxumPath(playlist_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(pl) = state.db.get_playlist(&playlist_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "播放列表不存在");
+    };
+    if !acl::can_access_playlist(&user, &pl) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问该播放列表");
+    }
+    let allowed = acl::visible_library_ids(&state.db, &user).unwrap_or(None);
+    let entries = state
+        .db
+        .list_playlist_items(&playlist_id, allowed.as_deref())
+        .unwrap_or_default();
+    let total = entries.len();
+    let dtos: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            let mut dto = item_dto(&state, &user.id, &e.item, true);
+            dto["PlaylistItemId"] = json!(e.item.id);
+            dto
+        })
+        .collect();
+    Json(json!({
+        "Items": dtos,
+        "TotalRecordCount": total,
+        "StartIndex": 0
+    }))
+    .into_response()
+}
+
+pub async fn add_playlist_items(
+    State(state): State<AppState>,
+    AxumPath(playlist_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(pl) = state.db.get_playlist(&playlist_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "播放列表不存在");
+    };
+    if !acl::can_modify_playlist(&user, &pl) {
+        return json_error(StatusCode::FORBIDDEN, "无权修改该播放列表");
+    }
+    let ids: Vec<String> = query
+        .get("Ids")
+        .or_else(|| query.get("ids"))
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !ids.is_empty() {
+        if let Err(e) = state.db.add_playlist_items(&playlist_id, &ids) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub async fn delete_playlist_items(
+    State(state): State<AppState>,
+    AxumPath(playlist_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(pl) = state.db.get_playlist(&playlist_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "播放列表不存在");
+    };
+    if !acl::can_modify_playlist(&user, &pl) {
+        return json_error(StatusCode::FORBIDDEN, "无权修改该播放列表");
+    }
+    let ids: Vec<String> = query
+        .get("EntryIds")
+        .or_else(|| query.get("entryIds"))
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    for id in ids {
+        let _ = state.db.remove_playlist_item(&playlist_id, &id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// ---------- Infuse 握手与浏览兼容接口 ----------
+
+pub async fn get_grouping_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let libs = acl::visible_libraries(&state.db, &user).unwrap_or_default();
+    let opts: Vec<Value> = libs
+        .iter()
+        .map(|l| json!({ "Name": l.name, "Id": l.id }))
+        .collect();
+    Json(opts).into_response()
+}
+
+pub async fn get_plugins(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_user(&state, &headers, &query) {
+        return r;
+    }
+    Json(json!([])).into_response()
+}
+
+pub async fn get_virtual_folders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let libs = acl::visible_libraries(&state.db, &user).unwrap_or_default();
+    let folders: Vec<Value> = libs
+        .iter()
+        .map(|l| {
+            json!({
+                "Name": l.name,
+                "ItemId": l.id,
+                "CollectionType": l.collection_type,
+                "Locations": l.paths
+            })
+        })
+        .collect();
+    Json(folders).into_response()
+}
+
+pub async fn get_display_preferences(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_user(&state, &headers, &query) {
+        return r;
+    }
+    Json(json!({
+        "Id": id,
+        "SortBy": "SortName",
+        "SortOrder": "Ascending",
+        "CustomPrefs": {}
+    }))
+    .into_response()
+}
+
+pub async fn get_items_filters(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_user(&state, &headers, &query) {
+        return r;
+    }
+    let genres = state.db.list_genres().unwrap_or_default();
+    Json(json!({
+        "Genres": genres,
+        "Tags": [],
+        "OfficialRatings": [],
+        "Years": []
+    }))
+    .into_response()
+}
+
+pub async fn empty_array(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_user(&state, &headers, &query) {
+        return r;
+    }
+    Json(json!([])).into_response()
+}
+
+pub async fn empty_query_result(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_user(&state, &headers, &query) {
+        return r;
+    }
+    Json(json!({
+        "Items": [],
+        "TotalRecordCount": 0,
+        "StartIndex": 0
+    }))
+    .into_response()
+}
+
+pub async fn get_theme_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_user(&state, &headers, &query) {
+        return r;
+    }
+    let empty = json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": 0 });
+    Json(json!({
+        "ThemeVideosResult": empty,
+        "ThemeSongsResult": empty,
+        "SoundtrackSongsResult": empty
+    }))
+    .into_response()
+}

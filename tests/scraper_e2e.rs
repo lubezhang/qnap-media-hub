@@ -1,0 +1,1070 @@
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use http::{header, Request, StatusCode};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+use qnap_infuse::api::AppState;
+use qnap_infuse::build_app;
+use qnap_infuse::config::{AppConfig, AppPaths};
+use qnap_infuse::core::probe::{MediaTools, ProbeManager};
+use qnap_infuse::db::Database;
+
+const IMG_POSTER_ZH: &[u8] = b"FAKE_JPEG_POSTER_ZH_WINNER";
+const IMG_POSTER_EN: &[u8] = b"FAKE_JPEG_POSTER_EN_LOSER";
+const IMG_BACKDROP_NONE: &[u8] = b"FAKE_JPEG_BACKDROP_NOLANG_WINNER";
+const IMG_BACKDROP_EN: &[u8] = b"FAKE_JPEG_BACKDROP_EN_LOSER";
+const IMG_SEASON_POSTER: &[u8] = b"FAKE_JPEG_SEASON_1_POSTER";
+const IMG_EP_STILL: &[u8] = b"FAKE_JPEG_EPISODE_STILL";
+const IMG_COL_POSTER: &[u8] = b"FAKE_JPEG_COLLECTION_POSTER";
+
+async fn collect_bytes(body: Body) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        out.extend_from_slice(&chunk);
+    }
+    out
+}
+
+async fn send_json(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let bytes = collect_bytes(resp.into_body()).await;
+    let val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            panic!("响应非 JSON (status={st}): {}", String::from_utf8_lossy(&bytes))
+        })
+    };
+    (st, val)
+}
+
+async fn spawn_mock_tmdb() -> String {
+    let mock = Router::new()
+        .route(
+            "/find/{ext_id}",
+            get(|AxumPath(ext_id): AxumPath<String>, Query(q): Query<HashMap<String, String>>| async move {
+                let src = q.get("external_source").map(String::as_str).unwrap_or("");
+                match (ext_id.as_str(), src) {
+                    ("tt0133093", "imdb_id") => Json(json!({
+                        "movie_results": [{ "id": 603 }],
+                        "tv_results": []
+                    })),
+                    ("81189", "tvdb_id") => Json(json!({
+                        "movie_results": [],
+                        "tv_results": [{ "id": 1396 }]
+                    })),
+                    _ => Json(json!({
+                        "movie_results": [],
+                        "tv_results": []
+                    })),
+                }
+            }),
+        )
+        .route(
+            "/search/movie",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let term = q.get("query").map(String::as_str).unwrap_or("").to_lowercase();
+                if term.contains("interstellar") {
+                    Json(json!({
+                        "results": [
+                            {
+                                "id": 99999,
+                                "title": "Interstellar Documentary",
+                                "original_title": "Interstellar Documentary",
+                                "release_date": "2020-01-01",
+                                "overview": "无关纪录片",
+                                "poster_path": "/poster_en.jpg",
+                                "popularity": 95.0
+                            },
+                            {
+                                "id": 157336,
+                                "title": "Interstellar",
+                                "original_title": "Interstellar",
+                                "release_date": "2014-11-05",
+                                "overview": "穿越虫洞寻找新家园",
+                                "poster_path": "/poster_zh.jpg",
+                                "popularity": 80.0
+                            }
+                        ]
+                    }))
+                } else {
+                    Json(json!({ "results": [] }))
+                }
+            }),
+        )
+        .route(
+            "/search/tv",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let term = q.get("query").map(String::as_str).unwrap_or("").to_lowercase();
+                if term.contains("breaking") {
+                    Json(json!({
+                        "results": [
+                            {
+                                "id": 1396,
+                                "name": "绝命毒师",
+                                "original_name": "Breaking Bad",
+                                "first_air_date": "2008-01-20",
+                                "overview": "化学教师沃尔特的蜕变",
+                                "poster_path": "/poster_zh.jpg",
+                                "popularity": 99.0
+                            }
+                        ]
+                    }))
+                } else {
+                    Json(json!({ "results": [] }))
+                }
+            }),
+        )
+        .route(
+            "/movie/{id}",
+            get(|AxumPath(id): AxumPath<String>| async move {
+                match id.as_str() {
+                    "603" => Json(json!({
+                        "id": 603,
+                        "title": "黑客帝国",
+                        "original_title": "The Matrix",
+                        "overview": "红药丸还是蓝药丸",
+                        "release_date": "1999-03-31",
+                        "vote_average": 8.7,
+                        "vote_count": 25000,
+                        "runtime": 136,
+                        "imdb_id": "tt0133093",
+                        "genres": [{ "name": "科幻" }, { "name": "动作" }],
+                        "production_companies": [
+                            { "id": 200, "name": "Village Roadshow" },
+                            { "id": 100, "name": "Warner Bros." }
+                        ],
+                        "belongs_to_collection": {
+                            "id": 2344,
+                            "name": "The Matrix Collection",
+                            "poster_path": "/col_poster.jpg"
+                        },
+                        "credits": {
+                            "cast": [{ "name": "Keanu Reeves", "character": "Neo" }],
+                            "crew": [
+                                { "name": "Lana Wachowski", "job": "Director" },
+                                { "name": "Lilly Wachowski", "job": "Writer" }
+                            ]
+                        },
+                        "poster_path": "/poster_en.jpg",
+                        "backdrop_path": "/backdrop_en.jpg"
+                    })),
+                    "157336" => Json(json!({
+                        "id": 157336,
+                        "title": "星际穿越",
+                        "original_title": "Interstellar",
+                        "overview": "穿越虫洞寻找新家园",
+                        "release_date": "2014-11-05",
+                        "vote_average": 8.6,
+                        "vote_count": 32000,
+                        "runtime": 169,
+                        "imdb_id": "tt0816692",
+                        "genres": [{ "name": "科幻" }],
+                        "production_companies": [{ "id": 10, "name": "Syncopy" }],
+                        "credits": {
+                            "cast": [{ "name": "Matthew McConaughey", "character": "Cooper" }],
+                            "crew": [{ "name": "Christopher Nolan", "job": "Director" }]
+                        },
+                        "poster_path": "/poster_en.jpg",
+                        "backdrop_path": "/backdrop_en.jpg"
+                    })),
+                    "99999" => Json(json!({
+                        "id": 99999,
+                        "title": "错误纪录片",
+                        "original_title": "Interstellar Documentary",
+                        "overview": "不该自动选中",
+                        "release_date": "2020-01-01",
+                        "vote_average": 5.0,
+                        "vote_count": 10,
+                        "runtime": 60
+                    })),
+                    _ => Json(json!({ "id": 0, "title": "Unknown" })),
+                }
+            }),
+        )
+        .route(
+            "/movie/{id}/images",
+            get(|AxumPath(_id): AxumPath<String>| async move {
+                Json(json!({
+                    "posters": [
+                        { "file_path": "/poster_en.jpg", "iso_639_1": "en", "vote_average": 8.0, "vote_count": 10 },
+                        { "file_path": "/poster_zh.jpg", "iso_639_1": "zh", "vote_average": 8.0, "vote_count": 10 }
+                    ],
+                    "backdrops": [
+                        { "file_path": "/backdrop_en.jpg", "iso_639_1": "en", "vote_average": 8.0, "vote_count": 10 },
+                        { "file_path": "/backdrop_none.jpg", "iso_639_1": null, "vote_average": 7.5, "vote_count": 10 }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/tv/{id}",
+            get(|AxumPath(id): AxumPath<String>| async move {
+                match id.as_str() {
+                    "1396" => Json(json!({
+                        "id": 1396,
+                        "name": "绝命毒师",
+                        "original_name": "Breaking Bad",
+                        "overview": "化学教师沃尔特的蜕变",
+                        "first_air_date": "2008-01-20",
+                        "vote_average": 9.5,
+                        "vote_count": 14000,
+                        "genres": [{ "name": "剧情" }, { "name": "犯罪" }],
+                        "networks": [{ "name": "AMC" }],
+                        "external_ids": { "imdb_id": "tt0903747" },
+                        "credits": {
+                            "cast": [{ "name": "Bryan Cranston", "character": "Walter White" }],
+                            "crew": [{ "name": "Vince Gilligan", "job": "Producer" }]
+                        },
+                        "poster_path": "/poster_zh.jpg",
+                        "backdrop_path": "/backdrop_none.jpg"
+                    })),
+                    _ => Json(json!({
+                        "id": 2222,
+                        "name": "日期剧测试",
+                        "original_name": "Daily Show Test",
+                        "overview": "用于测试按播出日期匹配",
+                        "first_air_date": "2024-01-01",
+                        "vote_average": 7.8,
+                        "vote_count": 100
+                    })),
+                }
+            }),
+        )
+        .route(
+            "/tv/{id}/images",
+            get(|AxumPath(_id): AxumPath<String>| async move {
+                Json(json!({
+                    "posters": [
+                        { "file_path": "/poster_zh.jpg", "iso_639_1": "zh", "vote_average": 9.0, "vote_count": 20 }
+                    ],
+                    "backdrops": [
+                        { "file_path": "/backdrop_none.jpg", "iso_639_1": null, "vote_average": 8.5, "vote_count": 15 }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/tv/{id}/season/{sn}",
+            get(|AxumPath((id, sn)): AxumPath<(String, i32)>, Query(q): Query<HashMap<String, String>>| async move {
+                let lang = q.get("language").map(String::as_str).unwrap_or("zh-CN");
+                if id == "1396" && sn == 1 {
+                    Json(json!({
+                        "season_number": 1,
+                        "name": "第一季",
+                        "overview": if lang == "en-US" { "EN Season 1 overview" } else { "" },
+                        "poster_path": "/season1.jpg",
+                        "episodes": [
+                            {
+                                "episode_number": 1,
+                                "name": "试播集",
+                                "overview": "一切开始的地方",
+                                "air_date": "2008-01-20",
+                                "vote_average": 8.8,
+                                "vote_count": 500,
+                                "runtime": 58,
+                                "still_path": "/ep_still.jpg"
+                            },
+                            {
+                                "episode_number": 2,
+                                "name": "猫在袋子里",
+                                "overview": "处理善后难题",
+                                "air_date": "2008-01-27",
+                                "vote_average": 8.5,
+                                "vote_count": 400,
+                                "runtime": 48,
+                                "still_path": "/ep_still.jpg"
+                            }
+                        ]
+                    }))
+                } else if id == "2222" && sn == 1 {
+                    Json(json!({
+                        "season_number": 1,
+                        "name": "2024 季",
+                        "overview": "每日节目",
+                        "poster_path": "/season1.jpg",
+                        "episodes": [
+                            {
+                                "episode_number": 10,
+                                "name": "新春特别期",
+                                "overview": "按日期匹配的节目",
+                                "air_date": "2024-02-10",
+                                "vote_average": 8.1,
+                                "vote_count": 120,
+                                "runtime": 42,
+                                "still_path": "/ep_still.jpg"
+                            }
+                        ]
+                    }))
+                } else {
+                    Json(json!({ "season_number": sn, "name": "特别篇", "episodes": [] }))
+                }
+            }),
+        )
+        .route(
+            "/t/p/{size}/{file}",
+            get(|AxumPath((_size, file)): AxumPath<(String, String)>| async move {
+                let bytes: &'static [u8] = match file.as_str() {
+                    "poster_zh.jpg" => IMG_POSTER_ZH,
+                    "poster_en.jpg" => IMG_POSTER_EN,
+                    "backdrop_none.jpg" => IMG_BACKDROP_NONE,
+                    "backdrop_en.jpg" => IMG_BACKDROP_EN,
+                    "season1.jpg" => IMG_SEASON_POSTER,
+                    "ep_still.jpg" => IMG_EP_STILL,
+                    "col_poster.jpg" => IMG_COL_POSTER,
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response()
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn plex_scraper_full_pipeline_with_mock_tmdb() {
+    let mock_base = spawn_mock_tmdb().await;
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let movies_dir = tmp.path().join("media").join("Movies");
+    let tv_dir = tmp.path().join("media").join("TV");
+
+    fs::create_dir_all(&movies_dir).unwrap();
+    fs::create_dir_all(&tv_dir).unwrap();
+
+    // 1. .plexignore：忽略根文件 glob 与相对目录
+    fs::write(
+        movies_dir.join(".plexignore"),
+        "# comment\nignored_*.mkv\nsecret_dir/\n",
+    )
+    .unwrap();
+    fs::write(movies_dir.join("ignored_trailer.mkv"), b"vid").unwrap();
+    fs::create_dir_all(movies_dir.join("secret_dir")).unwrap();
+    fs::write(movies_dir.join("secret_dir").join("hidden.mkv"), b"vid").unwrap();
+
+    // 2. Scene 纯文本 NFO 提取 IMDb tt0133093 -> /find -> Movie 603（验证集合、图片优选与公司排序）
+    let matrix_dir = movies_dir.join("The Matrix (1999) {edition-Extended}");
+    fs::create_dir_all(&matrix_dir).unwrap();
+    fs::write(matrix_dir.join("The.Matrix.1999.1080p.BluRay.x264.mkv"), b"matrix").unwrap();
+    fs::write(
+        matrix_dir.join("matrix.nfo"),
+        "Scene release info\nhttps://www.imdb.com/title/tt0133093/\n",
+    )
+    .unwrap();
+
+    // 3. 文件名清洗 + Levenshtein 打分自动命中 Interstellar (157336) 而非热度更高的纪录片 (99999)
+    fs::write(
+        movies_dir.join("Interstellar.2014.1080p.WEB.DL.H264.mkv"),
+        b"interstellar",
+    )
+    .unwrap();
+
+    // 4. 电影库误放剧集文件（必须被跳过）
+    fs::write(movies_dir.join("Wrong.Show.S01E01.1080p.mkv"), b"ep").unwrap();
+
+    // 5. 剧集目录：.plexmatch 指定 tvdbid: 81189 -> /find -> TV 1396，并把怪异文件名映射到 s01e02 与 sp01
+    let bb_dir = tv_dir.join("Breaking Bad (US)");
+    fs::create_dir_all(&bb_dir).unwrap();
+    fs::write(
+        bb_dir.join(".plexmatch"),
+        "title: Breaking Bad\nyear: 2008\ntvdbid: 81189\ns01e02: weird_ep2.mkv\nsp01: bonus_ova.mkv\n",
+    )
+    .unwrap();
+    fs::write(bb_dir.join("season01.nfo"), "<season><title>本地覆盖第一季</title></season>").unwrap();
+    fs::write(bb_dir.join("Breaking.Bad.S01E01.1080p.mkv"), b"bb1").unwrap();
+    fs::write(bb_dir.join("weird_ep2.mkv"), b"bb2").unwrap();
+    fs::write(bb_dir.join("bonus_ova.mkv"), b"bbsp").unwrap();
+
+    // 6. 日期剧目录：内联 {tmdb-2222} + 按 air_date 匹配第 10 集
+    let daily_dir = tv_dir.join("Daily Show {tmdb-2222}");
+    fs::create_dir_all(&daily_dir).unwrap();
+    fs::write(daily_dir.join("Daily.Show.2024-02-10.1080p.mkv"), b"daily").unwrap();
+
+    // 启动 QnapInfuse 服务
+    let paths = AppPaths::from_data_dir(&data_dir);
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let db_check = Database::open(&paths.db_path).unwrap();
+    let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
+    let state = AppState::with_probe(
+        Arc::new(AppConfig { port: 8620, ..cfg }),
+        Arc::new(paths),
+        db,
+        probe,
+    );
+    let app = build_app(state);
+
+    // 管理员登录
+    let (st, login) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    // 注入本地 Mock TMDB 地址
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri("/api/admin/settings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-emby-token", &token)
+            .body(Body::from(
+                json!({
+                    "tmdb_api_key": "mock-key",
+                    "tmdb_api_base": mock_base,
+                    "tmdb_image_base": format!("{mock_base}/t/p"),
+                    "http_proxy": "",
+                    "language": "zh-CN",
+                    "scan_interval_minutes": 0,
+                    "enable_ffprobe": false,
+                    "gdm_enabled": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 添加电影库和剧集库
+    let (st, movie_lib) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/libraries")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-emby-token", &token)
+            .body(Body::from(
+                json!({
+                    "name": "电影库",
+                    "collection_type": "movies",
+                    "paths": [movies_dir.to_string_lossy()],
+                    "prefer_nfo": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let movie_lib_id = movie_lib["id"].as_str().unwrap().to_string();
+
+    let (st, tv_lib) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/libraries")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-emby-token", &token)
+            .body(Body::from(
+                json!({
+                    "name": "剧集库",
+                    "collection_type": "tvshows",
+                    "paths": [tv_dir.to_string_lossy()],
+                    "prefer_nfo": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tv_lib_id = tv_lib["id"].as_str().unwrap().to_string();
+
+    // 触发全量扫描
+    let (st, job) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/scan")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(job["status"], "completed");
+
+    // 校验电影库：仅入库 2 部电影（忽略 .plexignore、secret_dir 与误放剧集）
+    let (movies, _) = db_check
+        .query_items(
+            "",
+            &qnap_infuse::db::ItemQuery {
+                library_id: Some(movie_lib_id.clone()),
+                item_types: vec!["Movie".to_string()],
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(movies.len(), 2, "电影数量应为 2: {:?}", movies.iter().map(|m| &m.title).collect::<Vec<_>>());
+
+    let matrix = movies.iter().find(|m| m.tmdb_id.as_deref() == Some("603")).unwrap();
+    assert_eq!(matrix.title, "黑客帝国");
+    assert_eq!(matrix.studios.first().map(String::as_str), Some("Warner Bros."));
+    assert!(matrix.people.iter().any(|p| p.role.as_deref() == Some("Writer") && p.name == "Lilly Wachowski"));
+    // 校验图片语言权重优选：选中 zh 海报 与 null 语言背景图
+    let matrix_poster = matrix.image_paths.primary.as_deref().unwrap();
+    let matrix_backdrop = matrix.image_paths.backdrop.as_deref().unwrap();
+    assert_eq!(fs::read(matrix_poster).unwrap(), IMG_POSTER_ZH);
+    assert_eq!(fs::read(matrix_backdrop).unwrap(), IMG_BACKDROP_NONE);
+
+    // 校验合集自动创建并剥离 " Collection" 后缀
+    let cols = db_check.list_collections(Some(&movie_lib_id), None).unwrap();
+    assert!(cols.iter().any(|c| c.name == "The Matrix"), "合集名应剥离 Collection 后缀: {cols:?}");
+
+    // 校验 Interstellar 经 Levenshtein 打分命中 157336
+    let inter = movies
+        .iter()
+        .find(|m| m.tmdb_id.as_deref() == Some("157336"))
+        .expect("应自动命中 Interstellar(157336) 而非纪录片(99999)");
+    assert_eq!(inter.title, "星际穿越");
+
+    // 校验剧集库：Breaking Bad 经 .plexmatch tvdbid:81189 -> /find -> 1396
+    let (series, _) = db_check
+        .query_items(
+            "",
+            &qnap_infuse::db::ItemQuery {
+                library_id: Some(tv_lib_id.clone()),
+                item_types: vec!["Series".to_string()],
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(series.len(), 2);
+
+    let bb = series.iter().find(|s| s.tmdb_id.as_deref() == Some("1396")).unwrap();
+    // .plexmatch 中显式指定 title 优先级高于 TMDB，overview 等空缺字段由 TMDB 补齐
+    assert_eq!(bb.title, "Breaking Bad");
+    assert_eq!(bb.overview.as_deref(), Some("化学教师沃尔特的蜕变"));
+
+    let (bb_seasons, _) = db_check
+        .query_items(
+            "",
+            &qnap_infuse::db::ItemQuery {
+                series_id: Some(bb.id.clone()),
+                item_types: vec!["Season".to_string()],
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let s1 = bb_seasons.iter().find(|s| s.season_number == Some(1)).unwrap();
+    assert_eq!(s1.title, "本地覆盖第一季");
+    // 校验中文缺失 overview 时回退 en-US
+    assert_eq!(s1.overview.as_deref(), Some("EN Season 1 overview"));
+    assert_eq!(fs::read(s1.image_paths.primary.as_deref().unwrap()).unwrap(), IMG_SEASON_POSTER);
+
+    let (bb_eps, _) = db_check
+        .query_items(
+            "",
+            &qnap_infuse::db::ItemQuery {
+                series_id: Some(bb.id.clone()),
+                item_types: vec!["Episode".to_string()],
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ep1 = bb_eps.iter().find(|e| e.episode_number == Some(1) && e.season_number == Some(1)).unwrap();
+    assert_eq!(ep1.title, "试播集");
+    assert_eq!(fs::read(ep1.image_paths.primary.as_deref().unwrap()).unwrap(), IMG_EP_STILL);
+    let ep2 = bb_eps.iter().find(|e| e.episode_number == Some(2) && e.season_number == Some(1)).unwrap();
+    assert_eq!(ep2.title, "猫在袋子里");
+    assert!(bb_eps.iter().any(|e| e.season_number == Some(0) && e.episode_number == Some(1)));
+
+    // 校验日期剧按 air_date 匹配第 10 集
+    let daily = series.iter().find(|s| s.tmdb_id.as_deref() == Some("2222")).unwrap();
+    let (daily_eps, _) = db_check
+        .query_items(
+            "",
+            &qnap_infuse::db::ItemQuery {
+                series_id: Some(daily.id.clone()),
+                item_types: vec!["Episode".to_string()],
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(daily_eps.len(), 1);
+    assert_eq!(daily_eps[0].title, "新春特别期");
+    assert_eq!(daily_eps[0].premiere_date.as_deref(), Some("2024-02-10"));
+
+    // 校验 GET /api/admin/tmdb/search 返回按打分排序的候选（Interstellar 排在纪录片之前）
+    let (st, candidates) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/admin/tmdb/search?q=Interstellar&type=movie&year=2014")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = candidates.as_array().unwrap();
+    assert!(!arr.is_empty());
+    assert_eq!(arr[0]["tmdb_id"], "157336");
+    assert!(arr[0]["poster_url"].as_str().unwrap().ends_with("/w185/poster_zh.jpg"));
+
+    // 校验剧集 rematch 会联动刷新已有季/集元数据
+    let (st, rematched) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/admin/media/{}/rematch", bb.id))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-emby-token", &token)
+            .body(Body::from(json!({ "tmdb_id": "1396" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rematched["metadata_locked"], true);
+}
+
+#[tokio::test]
+async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
+    use qnap_infuse::core::metadata_proxy::{build_proxy_router, MetadataProxyConfig};
+
+    const NEZHA_POSTER: &[u8] = b"FAKE_JPEG_NEZHA_PROXY_POSTER";
+
+    // 1. Mock 上游 TMDB Server（强制校验服务端注入的 server-secret-key）
+    let upstream = Router::new()
+        .route(
+            "/search/movie",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(
+                    q.get("api_key").map(String::as_str),
+                    Some("server-secret-key"),
+                    "上游必须收到代理注入的密钥"
+                );
+                let term = q.get("query").map(String::as_str).unwrap_or("");
+                if term == "哪吒" {
+                    Json(json!({
+                        "results": [
+                            {
+                                "id": 615453,
+                                "title": "哪吒之魔童降世",
+                                "original_title": "哪吒之魔童降世",
+                                "release_date": "2019-07-26",
+                                "overview": "我命由我不由天",
+                                "poster_path": "/nezha_poster.jpg",
+                                "popularity": 120.0
+                            }
+                        ]
+                    }))
+                } else {
+                    // 整串中英混排直接搜索返回空，验证自动拆分回退
+                    Json(json!({ "results": [] }))
+                }
+            }),
+        )
+        .route(
+            "/movie/{id}",
+            get(|AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q.get("api_key").map(String::as_str), Some("server-secret-key"));
+                if id == "615453" {
+                    Json(json!({
+                        "id": 615453,
+                        "title": "哪吒之魔童降世",
+                        "original_title": "Ne Zha",
+                        "overview": "我命由我不由天",
+                        "release_date": "2019-07-26",
+                        "vote_average": 8.4,
+                        "vote_count": 3000,
+                        "runtime": 110,
+                        "poster_path": "/nezha_poster.jpg",
+                        "backdrop_path": "/nezha_poster.jpg",
+                        "genres": [{ "name": "动画" }, { "name": "奇幻" }]
+                    }))
+                } else {
+                    Json(json!({ "id": 0, "title": "Unknown" }))
+                }
+            }),
+        )
+        .route(
+            "/movie/{id}/images",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q.get("api_key").map(String::as_str), Some("server-secret-key"));
+                Json(json!({
+                    "posters": [
+                        { "file_path": "/nezha_poster.jpg", "iso_639_1": "zh", "vote_average": 8.5, "vote_count": 50 }
+                    ],
+                    "backdrops": []
+                }))
+            }),
+        )
+        .route(
+            "/t/p/{size}/{file}",
+            get(|AxumPath((_size, file)): AxumPath<(String, String)>| async move {
+                if file == "nezha_poster.jpg" {
+                    ([(header::CONTENT_TYPE, "image/jpeg")], NEZHA_POSTER).into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }),
+        );
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, upstream).await;
+    });
+    let up_base = format!("http://{up_addr}");
+
+    // 2. 启动真实的 QnapInfuse 元数据代签代理
+    let proxy_app = build_proxy_router(MetadataProxyConfig {
+        tmdb_api_key: "server-secret-key".to_string(),
+        tmdb_api_base: up_base.clone(),
+        tmdb_image_base: format!("{up_base}/t/p"),
+        proxy_token: Some("tok-123".to_string()),
+        http_proxy: None,
+    })
+    .unwrap();
+    let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_addr = p_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(p_listener, proxy_app).await;
+    });
+    let proxy_base = format!("http://{p_addr}");
+
+    // 3. 验证代理自身的健康检查、鉴权与 SSRF 白名单拦截
+    let client = reqwest::Client::new();
+    let h = client.get(format!("{proxy_base}/health")).send().await.unwrap();
+    assert_eq!(h.status().as_u16(), 200);
+    let unauth = client
+        .get(format!("{proxy_base}/services/tmdb?uri=%2Fconfiguration"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+    let ssrf = client
+        .get(format!("{proxy_base}/services/tmdb?uri=%2Faccount"))
+        .header("X-Proxy-Token", "tok-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssrf.status().as_u16(), 400);
+
+    // 4. 启动免 Key 的 QnapInfuse 实例，放入中英混排电影文件
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let movies_dir = tmp.path().join("media").join("Movies");
+    fs::create_dir_all(&movies_dir).unwrap();
+    fs::write(
+        movies_dir.join("哪吒Nezha.Birth.of.the.Demon.Child.2019.1080p.mkv"),
+        b"nezha",
+    )
+    .unwrap();
+
+    let paths = AppPaths::from_data_dir(&data_dir);
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let db_check = Database::open(&paths.db_path).unwrap();
+    let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
+    let app = build_app(AppState::with_probe(
+        Arc::new(AppConfig { port: 8620, ..cfg }),
+        Arc::new(paths),
+        db,
+        probe,
+    ));
+
+    let (st, login) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    // 仅配置元数据代理地址与口令，留空 tmdb_api_key
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri("/api/admin/settings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-emby-token", &token)
+            .body(Body::from(
+                json!({
+                    "metadata_proxy_url": proxy_base,
+                    "metadata_proxy_token": "tok-123",
+                    "tmdb_api_key": "",
+                    "tmdb_api_base": "https://api.themoviedb.org/3",
+                    "tmdb_image_base": "https://image.tmdb.org/t/p",
+                    "http_proxy": "",
+                    "language": "zh-CN",
+                    "scan_interval_minutes": 0,
+                    "enable_ffprobe": false,
+                    "gdm_enabled": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, lib) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/libraries")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-emby-token", &token)
+            .body(Body::from(
+                json!({
+                    "name": "免Key电影库",
+                    "collection_type": "movies",
+                    "paths": [movies_dir.to_string_lossy()],
+                    "prefer_nfo": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let lib_id = lib["id"].as_str().unwrap().to_string();
+
+    // 扫描应自动拆分中英混排片名并经代理免 Key 刮削成功
+    let (st, job) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/scan")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(job["status"], "completed");
+
+    let (movies, _) = db_check
+        .query_items(
+            "",
+            &qnap_infuse::db::ItemQuery {
+                library_id: Some(lib_id),
+                item_types: vec!["Movie".to_string()],
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(movies.len(), 1);
+    let m = &movies[0];
+    assert_eq!(m.tmdb_id.as_deref(), Some("615453"));
+    assert_eq!(m.title, "哪吒之魔童降世");
+    assert_eq!(
+        fs::read(m.image_paths.primary.as_deref().unwrap()).unwrap(),
+        NEZHA_POSTER
+    );
+
+    // 验证 Fix Match 搜索接口在免 Key + 中英混排片名下同样正常并返回代理海报 URL
+    let encoded_q = urlencoding::encode("哪吒Nezha Birth of the Demon Child");
+    let (st, candidates) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/admin/tmdb/search?q={encoded_q}&type=movie&year=2019"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = candidates.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["tmdb_id"], "615453");
+    assert_eq!(
+        arr[0]["poster_url"].as_str().unwrap(),
+        format!("{proxy_base}/services/tmdb/image/w185/nezha_poster.jpg?token=tok-123")
+    );
+}
+
+#[tokio::test]
+async fn public_keyless_scraper_e2e_with_mock_apis() {
+    use qnap_infuse::core::public_meta::PublicMetadataClient;
+
+    let mock_pub = Router::new()
+        .route(
+            "/suggestion/x/{term}",
+            get(|AxumPath(term): AxumPath<String>| async move {
+                let decoded = urlencoding::decode(term.trim_end_matches(".json"))
+                    .unwrap_or_default()
+                    .into_owned();
+                if decoded == "哪吒" || decoded == "tt10627720" {
+                    Json(json!({
+                        "d": [{
+                            "id": "tt10627720",
+                            "l": "Ne Zha",
+                            "q": "feature",
+                            "qid": "movie",
+                            "y": 2019,
+                            "s": "Yanting Lü, Joseph",
+                            "i": { "imageUrl": "https://m.media-amazon.com/images/M/nezha._V1_.jpg" }
+                        }]
+                    }))
+                } else {
+                    Json(json!({ "d": [] }))
+                }
+            }),
+        )
+        .route(
+            "/w/api.php",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                match q.get("action").map(String::as_str) {
+                    Some("query") => Json(json!({
+                        "query": { "search": [{ "title": "Q65972529" }] }
+                    })),
+                    Some("wbgetentities") => Json(json!({
+                        "entities": {
+                            "Q65972529": {
+                                "labels": {
+                                    "zh-cn": { "value": "哪吒之魔童降世" },
+                                    "en": { "value": "Ne Zha" }
+                                },
+                                "descriptions": {
+                                    "zh-cn": { "value": "2019年中国动画电影" }
+                                },
+                                "sitelinks": {
+                                    "zhwiki": { "title": "哪吒之魔童降世" }
+                                }
+                            }
+                        }
+                    })),
+                    _ => Json(json!({})),
+                }
+            }),
+        )
+        .route(
+            "/api/rest_v1/page/summary/{page}",
+            get(|| async move {
+                Json(json!({ "extract": "生而为魔，逆天而行。" }))
+            }),
+        )
+        .route(
+            "/search/shows",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q.get("q").map(String::as_str) == Some("Breaking Bad") {
+                    Json(json!([{
+                        "show": {
+                            "id": 169,
+                            "name": "Breaking Bad",
+                            "genres": ["Drama", "Crime"],
+                            "premiered": "2008-01-20",
+                            "averageRuntime": 60,
+                            "rating": { "average": 9.2 },
+                            "network": { "name": "AMC" },
+                            "externals": { "imdb": "tt0903747" },
+                            "summary": "<p>A chemistry teacher turned kingpin.</p>"
+                        }
+                    }]))
+                } else {
+                    Json(json!([]))
+                }
+            }),
+        )
+        .route(
+            "/shows/{id}",
+            get(|| async move {
+                Json(json!({
+                    "id": 169,
+                    "name": "Breaking Bad",
+                    "genres": ["Drama", "Crime"],
+                    "premiered": "2008-01-20",
+                    "averageRuntime": 60,
+                    "rating": { "average": 9.2 },
+                    "network": { "name": "AMC" },
+                    "externals": { "imdb": "tt0903747" },
+                    "summary": "<p>A chemistry teacher turned kingpin.</p>"
+                }))
+            }),
+        )
+        .route("/shows/{id}/cast", get(|| async move { Json(json!([])) }))
+        .route(
+            "/shows/{id}/seasons",
+            get(|| async move {
+                Json(json!([{ "number": 1, "name": "Season 1", "summary": "<p>First season</p>" }]))
+            }),
+        )
+        .route(
+            "/shows/{id}/episodes",
+            get(|| async move {
+                Json(json!([{
+                    "season": 1,
+                    "number": 1,
+                    "name": "Pilot",
+                    "airdate": "2008-01-20",
+                    "runtime": 58,
+                    "rating": { "average": 9.0 },
+                    "summary": "<p>Where it begins.</p>"
+                }]))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_pub).await;
+    });
+
+    let client = PublicMetadataClient::with_bases("zh-CN", &base, &base, &base, &base, &base);
+    let cands = client
+        .search_movies_scored("哪吒Nezha Birth of the Demon Child", Some(2019))
+        .await
+        .unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].tmdb_id, "imdb:tt10627720");
+    assert_eq!(cands[0].title, "哪吒之魔童降世");
+    assert_eq!(cands[0].original_title.as_deref(), Some("Ne Zha"));
+
+    let movie = client.fetch_movie_by_imdb("imdb:tt10627720").await.unwrap();
+    assert_eq!(movie.title, "哪吒之魔童降世");
+    assert_eq!(movie.overview.as_deref(), Some("生而为魔，逆天而行。"));
+    assert_eq!(movie.imdb_id.as_deref(), Some("tt10627720"));
+    assert!(movie.poster_path.unwrap().contains("_V1_UX500_.jpg"));
+
+    let tv_cands = client.search_tv_scored("Breaking Bad", Some(2008)).await.unwrap();
+    assert_eq!(tv_cands[0].tmdb_id, "tvmaze:169");
+    let season = client.fetch_tv_season("tvmaze:169", 1).await.unwrap();
+    assert_eq!(season.episodes.len(), 1);
+    assert_eq!(season.episodes[0].name.as_deref(), Some("Pilot"));
+    assert_eq!(season.episodes[0].overview.as_deref(), Some("Where it begins."));
+}

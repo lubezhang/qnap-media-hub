@@ -1,0 +1,166 @@
+#!/bin/sh
+#########################################################################
+# QnapInfuse init-script (aligned with Plex QPKG best practices)
+#########################################################################
+
+CONF=/etc/config/qpkg.conf
+QPKG_NAME="QnapInfuse"
+QPKG_DIR=$(/sbin/getcfg -f "$CONF" "$QPKG_NAME" Install_Path)
+BIN_NAME="qnap-infuse"
+DATA_DIR="${QPKG_DIR}/data"
+LOG_DIR="${DATA_DIR}/logs"
+TMP_DIR="${DATA_DIR}/tmp"
+PID_FILE="${DATA_DIR}/qnap-infuse.pid"
+BOOT_LOG="${LOG_DIR}/bootstrap.log"
+
+log_info() {
+  echo "[QnapInfuse] $1"
+  /sbin/log_tool -t 0 -a "[QnapInfuse] $1" 2>/dev/null || true
+}
+
+log_err() {
+  echo "[QnapInfuse] ERROR: $1"
+  /sbin/log_tool -t 2 -a "[QnapInfuse] $1" 2>/dev/null || true
+}
+
+is_running() {
+  if [ -f "$PID_FILE" ]; then
+    PID=$(/bin/cat "$PID_FILE" 2>/dev/null)
+    if [ -n "$PID" ] && [ -d "/proc/$PID" ]; then
+      if /bin/grep -q "$BIN_NAME" "/proc/$PID/comm" 2>/dev/null; then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+rotate_log_if_large() {
+  if [ -f "$BOOT_LOG" ]; then
+    SIZE=$(/usr/bin/wc -c < "$BOOT_LOG" 2>/dev/null || echo 0)
+    # 超过 10MB 轮转一次
+    if [ "$SIZE" -gt 10485760 ]; then
+      /bin/mv -f "$BOOT_LOG" "${BOOT_LOG}.1" 2>/dev/null || true
+    fi
+  fi
+}
+
+mount_optional_data_share() {
+  # 参考 PlexData 设计：若用户自行创建了 QnapInfuseData 共享目录，自动 bind mount 方便备份与看日志
+  if [ -e "/share/QnapInfuseData" ] && [ ! -e "${DATA_DIR}/.disableDataBind" ]; then
+    REAL_SHARE="/share/$(/usr/bin/readlink /share/QnapInfuseData 2>/dev/null)"
+    if [ -d "$REAL_SHARE" ]; then
+      if /bin/mount | /bin/grep -q "/share/QnapInfuseData/data"; then
+        /bin/umount -f "/share/QnapInfuseData/data" 2>/dev/null || true
+      fi
+      /bin/mkdir -p "/share/QnapInfuseData/data"
+      /bin/mount --bind "$DATA_DIR" "/share/QnapInfuseData/data" 2>/dev/null || \
+        log_err "Failed to bind-mount QnapInfuseData"
+    fi
+  fi
+}
+
+unmount_optional_data_share() {
+  if /bin/mount | /bin/grep -q "/share/QnapInfuseData/data"; then
+    /bin/umount -f "/share/QnapInfuseData/data" 2>/dev/null || true
+  fi
+}
+
+case "$1" in
+  start)
+    ENABLED=$(/sbin/getcfg "$QPKG_NAME" Enable -u -d FALSE -f "$CONF")
+    if [ "$ENABLED" != "TRUE" ]; then
+      echo "$QPKG_NAME is disabled."
+      exit 1
+    fi
+
+    if [ -z "$QPKG_DIR" ] || [ ! -d "$QPKG_DIR" ]; then
+      log_err "Install_Path not found for $QPKG_NAME"
+      exit 1
+    fi
+
+    if is_running; then
+      log_info "Already running (PID $(/bin/cat "$PID_FILE"))."
+      exit 0
+    fi
+
+    # 清理脏 PID 文件
+    [ -f "$PID_FILE" ] && /bin/rm -f "$PID_FILE"
+
+    /bin/mkdir -p "$DATA_DIR/db" "$DATA_DIR/cache/images" "$LOG_DIR" "$TMP_DIR"
+    rotate_log_if_large
+    mount_optional_data_share
+
+    export LC_ALL="en_US.UTF-8"
+    export LANG="en_US.UTF-8"
+    export LANGUAGE="en_US.UTF-8"
+    export TMPDIR="$TMP_DIR"
+    export PATH="${QPKG_DIR}/bin:${PATH}"
+    export RUST_LOG="${RUST_LOG:-info}"
+
+    # 提升并发文件句柄上限，适配 4K Remux 高频 HTTP Range seek
+    ulimit -n 8192 2>/dev/null || true
+
+    cd "$QPKG_DIR" || exit 1
+    log_info "Starting QnapInfuse..."
+    nohup "${QPKG_DIR}/${BIN_NAME}" --data-dir "$DATA_DIR" >> "$BOOT_LOG" 2>&1 < /dev/null &
+    echo $! > "$PID_FILE"
+    /bin/sleep 1
+    if is_running; then
+      log_info "Started successfully (PID $(/bin/cat "$PID_FILE"))."
+    else
+      log_err "Failed to start. Check $BOOT_LOG"
+      exit 1
+    fi
+    ;;
+
+  stop)
+    if is_running; then
+      PID=$(/bin/cat "$PID_FILE")
+      log_info "Stopping QnapInfuse (PID $PID)..."
+      kill -15 "$PID" 2>/dev/null || true
+      COUNT=15
+      while [ "$COUNT" -gt 0 ] && [ -d "/proc/$PID" ]; do
+        /bin/sleep 1
+        COUNT=$((COUNT - 1))
+      done
+      if [ -d "/proc/$PID" ]; then
+        log_info "Graceful stop timed out; sending SIGKILL to $PID"
+        kill -9 "$PID" 2>/dev/null || true
+        /bin/sleep 1
+      fi
+    fi
+
+    # 兜底清理同名残留进程
+    STRAY_PIDS=$(/bin/ps -ef | /bin/grep "${QPKG_DIR}/${BIN_NAME}" | /bin/grep -v grep | /bin/awk '{print $1}')
+    if [ -n "$STRAY_PIDS" ]; then
+      kill -9 $STRAY_PIDS 2>/dev/null || true
+    fi
+
+    unmount_optional_data_share
+    /bin/rm -f "$PID_FILE"
+    log_info "Stopped."
+    ;;
+
+  restart)
+    "$0" stop
+    /bin/sleep 2
+    "$0" start
+    ;;
+
+  status)
+    if is_running; then
+      echo "$QPKG_NAME is running (PID $(/bin/cat "$PID_FILE"))."
+      exit 0
+    fi
+    echo "$QPKG_NAME is stopped."
+    exit 3
+    ;;
+
+  *)
+    echo "Usage: $0 {start|stop|restart|status}"
+    exit 1
+    ;;
+esac
+
+exit 0

@@ -1,0 +1,393 @@
+pub mod api;
+pub mod auth;
+pub mod config;
+pub mod core;
+pub mod db;
+pub mod web;
+
+use std::collections::HashMap;
+
+use axum::extract::{Query, Request, State};
+use axum::http::{header, HeaderMap};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{delete, get, head, post, put};
+use axum::Router;
+use std::time::Instant;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::api::{admin, healthz, jellyfin, plex, stream, AppState};
+
+fn sanitize_query(raw_query: Option<&str>) -> String {
+    let Some(q) = raw_query.filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "api_key" | "apikey" | "token" | "x-plex-token" | "x-emby-token" | "pw" | "password"
+            ) {
+                parts.push(format!("{k}=***"));
+            } else {
+                parts.push(format!("{k}={v}"));
+            }
+        } else {
+            parts.push(pair.to_string());
+        }
+    }
+    format!("?{}", parts.join("&"))
+}
+
+async fn access_log_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if path.starts_with("/assets/") || path == "/api/admin/status" || path == "/healthz" {
+        return next.run(req).await;
+    }
+    let method = req.method().clone();
+    let query_safe = sanitize_query(req.uri().query());
+    let started = Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let ms = started.elapsed().as_millis();
+    tracing::info!(
+        method = %method,
+        uri = %format!("{path}{query_safe}"),
+        status,
+        ms,
+        "HTTP 请求"
+    );
+    resp
+}
+
+async fn root_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_plex_req = headers.contains_key("x-plex-token")
+        || headers.contains_key("x-plex-client-identifier")
+        || query.contains_key("X-Plex-Token")
+        || query.contains_key("X-Plex-Format")
+        || (accept.contains("xml") && !accept.contains("text/html"));
+    if is_plex_req {
+        plex::routes::server_root(State(state), headers, Query(query)).await
+    } else {
+        web::index_html().await
+    }
+}
+
+fn jellyfin_router() -> Router<AppState> {
+    Router::new()
+        // 系统发现与插件
+        .route("/System/Info/Public", get(jellyfin::system_info_public))
+        .route("/System/Info", get(jellyfin::system_info))
+        .route("/System/Endpoint", get(jellyfin::get_system_endpoint))
+        .route("/System/Ping", get(jellyfin::system_ping).post(jellyfin::system_ping))
+        .route("/Plugins", get(jellyfin::get_plugins))
+        // 用户与认证
+        .route("/Users/AuthenticateByName", post(jellyfin::authenticate_by_name))
+        .route("/Users/Public", get(jellyfin::users_public))
+        .route("/Users/Me", get(jellyfin::get_user_me))
+        .route("/Users/{user_id}", get(jellyfin::get_user_by_id))
+        .route("/Users/{user_id}/Views", get(jellyfin::get_user_views))
+        .route("/Users/{user_id}/GroupingOptions", get(jellyfin::get_grouping_options))
+        .route("/UserViews", get(jellyfin::get_user_views))
+        .route("/UserViews/GroupingOptions", get(jellyfin::get_grouping_options))
+        // 媒体库与筛选
+        .route("/Library/MediaFolders", get(jellyfin::get_user_views))
+        .route("/Library/VirtualFolders", get(jellyfin::get_virtual_folders))
+        .route("/DisplayPreferences/{id}", get(jellyfin::get_display_preferences))
+        .route("/Items/Counts", get(jellyfin::get_item_counts))
+        .route("/Users/{user_id}/Items/Counts", get(jellyfin::get_item_counts))
+        .route("/Items/Filters", get(jellyfin::get_items_filters))
+        .route("/Items/Filters2", get(jellyfin::get_items_filters))
+        .route("/Users/{user_id}/Items/Filters", get(jellyfin::get_items_filters))
+        .route("/Items/Root", get(jellyfin::get_root_folder))
+        .route("/Users/{user_id}/Items/Root", get(jellyfin::get_root_folder))
+        .route("/Genres", get(jellyfin::get_genres))
+        .route("/Persons", get(jellyfin::empty_query_result))
+        .route("/Studios", get(jellyfin::empty_query_result))
+        // 条目查询
+        .route("/Items", get(jellyfin::get_items))
+        .route("/Items/Latest", get(jellyfin::get_latest_items))
+        .route("/UserItems/Resume", get(jellyfin::get_resume_items))
+        .route("/Items/{item_id}", get(jellyfin::get_item_detail_by_id))
+        .route("/Items/{item_id}/Similar", get(jellyfin::empty_query_result))
+        .route("/Items/{item_id}/ThemeMedia", get(jellyfin::get_theme_media))
+        .route("/Users/{user_id}/Items", get(jellyfin::get_user_items))
+        .route("/Users/{user_id}/Items/Latest", get(jellyfin::get_latest_items))
+        .route("/Users/{user_id}/Items/Resume", get(jellyfin::get_resume_items))
+        .route("/Users/{user_id}/Items/{item_id}", get(jellyfin::get_item_detail))
+        .route("/Users/{user_id}/Items/{item_id}/SpecialFeatures", get(jellyfin::empty_array))
+        .route("/Users/{user_id}/Items/{item_id}/LocalTrailers", get(jellyfin::empty_array))
+        .route("/Users/{user_id}/Items/{item_id}/Ancestors", get(jellyfin::empty_array))
+        .route("/Users/{user_id}/Items/{item_id}/Similar", get(jellyfin::empty_query_result))
+        .route("/Users/{user_id}/Items/{item_id}/Intros", get(jellyfin::empty_query_result))
+        // 播放列表
+        .route("/Playlists", post(jellyfin::create_playlist))
+        .route(
+            "/Playlists/{playlist_id}/Items",
+            get(jellyfin::get_playlist_items)
+                .post(jellyfin::add_playlist_items)
+                .delete(jellyfin::delete_playlist_items),
+        )
+        // 剧集
+        .route("/Shows/{series_id}/Seasons", get(jellyfin::get_seasons))
+        .route("/Shows/{series_id}/Episodes", get(jellyfin::get_episodes))
+        .route("/Shows/NextUp", get(jellyfin::get_next_up))
+        // 播放信息
+        .route(
+            "/Items/{item_id}/PlaybackInfo",
+            get(jellyfin::get_playback_info).post(jellyfin::get_playback_info),
+        )
+        // 图片资源
+        .route(
+            "/Items/{item_id}/Images/{image_type}",
+            get(stream::get_item_image).head(stream::get_item_image),
+        )
+        .route(
+            "/Items/{item_id}/Images/{image_type}/{index}",
+            get(stream::get_item_image_indexed).head(stream::get_item_image_indexed),
+        )
+        // 视频与外挂字幕直连流
+        .route(
+            "/Videos/{item_id}/stream",
+            get(stream::stream_video).head(stream::stream_video),
+        )
+        .route(
+            "/Videos/{item_id}/stream.{ext}",
+            get(stream::stream_video).head(stream::stream_video),
+        )
+        .route(
+            "/Items/{item_id}/Download",
+            get(stream::stream_video).head(stream::stream_video),
+        )
+        .route(
+            "/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
+            get(stream::stream_subtitle),
+        )
+        // 播放进度、会话、已看、收藏
+        .route("/Sessions/Playing", post(jellyfin::sessions_playing))
+        .route("/Sessions/Playing/Progress", post(jellyfin::sessions_progress))
+        .route("/Sessions/Playing/Stopped", post(jellyfin::sessions_stopped))
+        .route("/Sessions/Capabilities", post(jellyfin::no_content_ok))
+        .route("/Sessions/Capabilities/Full", post(jellyfin::no_content_ok))
+        .route("/Sessions/Logout", post(jellyfin::no_content_ok))
+        .route(
+            "/Users/{user_id}/PlayedItems/{item_id}",
+            post(jellyfin::mark_played).delete(jellyfin::unmark_played),
+        )
+        .route(
+            "/Users/{user_id}/FavoriteItems/{item_id}",
+            post(jellyfin::mark_favorite).delete(jellyfin::unmark_favorite),
+        )
+}
+
+fn plex_router() -> Router<AppState> {
+    // Plex 协议使用字面量 `:` 路径段（如 `/:/timeline`、`/photo/:/transcode`），
+    // 所有参数仍严格使用 axum 0.8 `{param}` 语法；此处仅允许字面量 `:` 段。
+    Router::new()
+        .without_v07_checks()
+        .route("/api/plex/login", post(plex::plex_login))
+        .route("/identity", get(plex::routes::identity))
+        .route("/library/sections", get(plex::routes::library_sections))
+        .route("/library/sections/{id}/all", get(plex::routes::section_all))
+        .route(
+            "/library/sections/{id}/refresh",
+            get(plex::routes::section_refresh).post(plex::routes::section_refresh),
+        )
+        .route(
+            "/library/sections/{id}/collections",
+            get(plex::routes::section_collections),
+        )
+        .route(
+            "/library/collections/{id}/children",
+            get(plex::routes::collection_children),
+        )
+        .route("/library/metadata/{id}", get(plex::routes::metadata_detail))
+        .route(
+            "/library/metadata/{id}/children",
+            get(plex::routes::metadata_children),
+        )
+        .route(
+            "/library/metadata/{id}/thumb",
+            get(plex::routes::metadata_thumb).head(plex::routes::metadata_thumb),
+        )
+        .route(
+            "/library/metadata/{id}/art",
+            get(plex::routes::metadata_art).head(plex::routes::metadata_art),
+        )
+        .route("/library/recentlyAdded", get(plex::routes::recently_added))
+        .route("/library/onDeck", get(plex::routes::on_deck))
+        .route(
+            "/hubs/home/continueWatching",
+            get(plex::routes::continue_watching),
+        )
+        .route("/hubs/home/recentlyAdded", get(plex::routes::recently_added))
+        .route("/hubs/home/onDeck", get(plex::routes::on_deck))
+        .route("/hubs/search", get(plex::routes::hubs_search))
+        .route(
+            "/playlists",
+            get(plex::routes::playlists_list).post(plex::routes::playlists_create),
+        )
+        .route(
+            "/playlists/{id}",
+            get(plex::routes::playlist_detail).delete(plex::routes::playlist_delete),
+        )
+        .route(
+            "/playlists/{id}/items",
+            get(plex::routes::playlist_items).put(plex::routes::playlist_add_item),
+        )
+        .route(
+            "/playlists/{id}/items/{item_id}",
+            delete(plex::routes::playlist_remove_item),
+        )
+        .route(
+            "/library/parts/{part_id}/{any}/{filename}",
+            get(plex::routes::library_part_file).head(plex::routes::library_part_file),
+        )
+        .route("/photo/:/transcode", get(plex::routes::photo_transcode))
+        .route(
+            "/video/:/transcode/universal/start.m3u8",
+            get(plex::routes::video_transcode_disabled),
+        )
+        .route(
+            "/:/timeline",
+            get(plex::routes::timeline).post(plex::routes::timeline),
+        )
+        .route(
+            "/:/scrobble",
+            get(plex::routes::scrobble).post(plex::routes::scrobble),
+        )
+        .route(
+            "/:/unscrobble",
+            get(plex::routes::unscrobble).post(plex::routes::unscrobble),
+        )
+        .route("/status/sessions", get(plex::routes::status_sessions))
+        .route(
+            "/status/sessions/history/all",
+            get(plex::routes::status_history),
+        )
+        .route(
+            "/:/websockets/notifications",
+            get(plex::routes::ws_notifications),
+        )
+}
+
+pub fn build_app(state: AppState) -> Router {
+    Router::new()
+        .without_v07_checks()
+        // 健康检查与内嵌 Web（根路径按 Plex/浏览器内容协商）
+        .route("/healthz", get(healthz))
+        .route("/", get(root_handler))
+        .route("/admin", get(web::index_html))
+        .route("/assets/{*path}", get(web::static_asset))
+        // 纯 Rust 外挂字幕转 WebVTT
+        .route(
+            "/api/stream/subtitles/{item_id}/{file_id}/{index}",
+            get(stream::stream_subtitle_vtt),
+        )
+        // Admin / Web API
+        .route("/api/admin/login", post(admin::login))
+        .route("/api/admin/status", get(admin::status))
+        .route("/api/admin/home", get(admin::home))
+        .route(
+            "/api/admin/libraries",
+            get(admin::list_libraries).post(admin::create_library),
+        )
+        .route(
+            "/api/admin/libraries/{id}",
+            put(admin::update_library).delete(admin::delete_library),
+        )
+        .route("/api/admin/libraries/{id}/scan", post(admin::scan_one))
+        .route("/api/admin/scan", post(admin::scan_all))
+        .route("/api/admin/media", get(admin::list_media))
+        .route("/api/admin/media/{id}", get(admin::get_media_detail))
+        .route("/api/admin/media/{id}/probe", post(admin::probe_media))
+        .route("/api/admin/media/{id}/rematch", post(admin::rematch_media))
+        .route("/api/admin/tmdb/search", get(admin::search_tmdb))
+        .route(
+            "/api/admin/users",
+            get(admin::list_users).post(admin::create_user),
+        )
+        .route(
+            "/api/admin/users/{id}",
+            put(admin::update_user).delete(admin::delete_user),
+        )
+        .route(
+            "/api/admin/users/{id}/permissions",
+            get(admin::get_user_permissions).put(admin::set_user_permissions),
+        )
+        .route(
+            "/api/admin/users/{id}/plex-token",
+            post(admin::create_user_plex_token),
+        )
+        .route(
+            "/api/admin/collections",
+            get(admin::list_collections).post(admin::create_collection),
+        )
+        .route(
+            "/api/admin/collections/{id}",
+            get(admin::get_collection_detail)
+                .put(admin::update_collection)
+                .delete(admin::delete_collection),
+        )
+        .route(
+            "/api/admin/collections/{id}/items",
+            post(admin::add_collection_item),
+        )
+        .route(
+            "/api/admin/collections/{id}/items/{item_id}",
+            delete(admin::remove_collection_item),
+        )
+        .route(
+            "/api/admin/playlists",
+            get(admin::list_playlists).post(admin::create_playlist),
+        )
+        .route(
+            "/api/admin/playlists/{id}",
+            get(admin::get_playlist_detail)
+                .put(admin::update_playlist)
+                .delete(admin::delete_playlist),
+        )
+        .route(
+            "/api/admin/playlists/{id}/items",
+            post(admin::add_playlist_item),
+        )
+        .route(
+            "/api/admin/playlists/{id}/items/{item_id}",
+            delete(admin::remove_playlist_item),
+        )
+        .route("/api/admin/stats", get(admin::get_stats))
+        .route("/api/admin/tasks", get(admin::list_tasks))
+        .route("/api/admin/tasks/{name}/run", post(admin::run_task))
+        .route(
+            "/api/admin/settings",
+            get(admin::get_settings).put(admin::save_settings),
+        )
+        .route("/api/admin/password", put(admin::change_password))
+        .route("/api/admin/fs", get(admin::browse_fs))
+        // 原生 Plex API（XML/JSON + WS）
+        .merge(plex_router())
+        // Jellyfin / Emby Direct Mode API（根路径 + /emby + /jellyfin 前缀）
+        .merge(jellyfin_router())
+        .nest("/emby", jellyfin_router())
+        .nest("/jellyfin", jellyfin_router())
+        .route(
+            "/favicon.ico",
+            head(jellyfin::no_content_ok).get(jellyfin::no_content_ok),
+        )
+        .layer(middleware::from_fn(access_log_middleware))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}

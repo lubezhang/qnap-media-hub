@@ -1,0 +1,25 @@
+# 多阶段容器构建：ARM64 musl 全静态编译 + QNAP QDK2 打包
+FROM rust:1.86-alpine AS builder
+RUN apk add --no-cache musl-dev build-base pkgconfig file
+WORKDIR /src
+COPY Cargo.toml Cargo.lock* ./
+COPY web ./web
+COPY src ./src
+RUN cargo build --release --target aarch64-unknown-linux-musl && \
+    file target/aarch64-unknown-linux-musl/release/qnap-infuse
+
+FROM alpine:3.20 AS packager
+RUN apk add --no-cache bash git tar gzip coreutils findutils rsync sed gawk
+# 安装官方 QNAP QDK2
+RUN git clone --depth 1 https://github.com/qnap-dev/QDK.git /opt/QDK && \
+    ln -sf /opt/QDK/src/qbuild /usr/local/bin/qbuild
+WORKDIR /work
+COPY qpkg ./qpkg
+COPY --from=builder /src/target/aarch64-unknown-linux-musl/release/qnap-infuse ./qpkg/arm_64/qnap-infuse
+RUN chmod 755 ./qpkg/arm_64/qnap-infuse ./qpkg/shared/QnapInfuse.sh ./qpkg/package_routines && \
+    mkdir -p /out && \
+    qbuild --root /work/qpkg --build-arch arm_64 --build-dir /out && \
+    ls -lh /out/*.qpkg
+
+FROM scratch AS artifact
+COPY --from=packager /out/*.qpkg /

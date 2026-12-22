@@ -1,0 +1,480 @@
+use std::fs;
+use std::sync::Arc;
+
+use axum::body::Body;
+use http::{header, Request, StatusCode};
+use http_body_util_stub::collect_bytes;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use qnap_infuse::api::AppState;
+use qnap_infuse::build_app;
+use qnap_infuse::config::{AppConfig, AppPaths};
+use qnap_infuse::db::Database;
+
+mod http_body_util_stub {
+    use axum::body::Body;
+    use futures_util::StreamExt;
+    pub async fn collect_bytes(body: Body) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut stream = body.into_data_stream();
+        while let Some(Ok(chunk)) = stream.next().await {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+}
+
+async fn send_json(
+    app: &axum::Router,
+    req: Request<Body>,
+) -> (StatusCode, http::HeaderMap, Value) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = collect_bytes(resp.into_body()).await;
+    let val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            panic!(
+                "响应非 JSON (status={status}): {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        })
+    };
+    (status, headers, val)
+}
+
+#[tokio::test]
+async fn infuse_direct_mode_full_flow() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let movies_dir = tmp.path().join("media").join("Movies");
+    let tv_dir = tmp.path().join("media").join("TV");
+    let movie_sub = movies_dir.join("Inception (2010)");
+    let show_dir = tv_dir.join("Severance (2022)");
+    let season_dir = show_dir.join("Season 01");
+    let qnap_thumb = movies_dir.join(".@__thumb");
+
+    fs::create_dir_all(&movie_sub).unwrap();
+    fs::create_dir_all(&season_dir).unwrap();
+    fs::create_dir_all(&qnap_thumb).unwrap();
+
+    // 构造模拟视频、NFO、海报、外挂中文字幕和 QNAP 缩略图噪音
+    let movie_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_4K_REMUX_MOCK";
+    fs::write(
+        movie_sub.join("Inception.2010.2160p.REMUX.DV.TrueHD.7.1.mkv"),
+        movie_bytes,
+    )
+    .unwrap();
+    fs::write(
+        movie_sub.join("movie.nfo"),
+        r#"<movie>
+          <title>盗梦空间</title>
+          <originaltitle>Inception</originaltitle>
+          <year>2010</year>
+          <plot>造梦师潜入梦境窃取机密。</plot>
+          <runtime>148</runtime>
+          <uniqueid type="tmdb" default="true">27205</uniqueid>
+          <genre>科幻</genre>
+        </movie>"#,
+    )
+    .unwrap();
+    fs::write(movie_sub.join("poster.jpg"), b"\xff\xd8\xff\xe0MOCKJPEG").unwrap();
+    let srt_content = "1\n00:00:01,000 --> 00:00:04,000\n你好，Infuse！\n";
+    fs::write(
+        movie_sub.join("Inception.2010.2160p.REMUX.DV.TrueHD.7.1.zh.srt"),
+        srt_content,
+    )
+    .unwrap();
+    fs::write(qnap_thumb.join("junk.mkv"), b"junk").unwrap();
+
+    // 构造两集剧集
+    fs::write(
+        show_dir.join("tvshow.nfo"),
+        r#"<tvshow><title>人生切割术</title><year>2022</year><uniqueid type="tmdb">95396</uniqueid></tvshow>"#,
+    )
+    .unwrap();
+    fs::write(season_dir.join("Severance.S01E01.1080p.mkv"), b"EPISODE_ONE_BYTES").unwrap();
+    fs::write(season_dir.join("Severance.S01E02.1080p.mkv"), b"EPISODE_TWO_BYTES").unwrap();
+
+    let paths = AppPaths::from_data_dir(&data_dir);
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let app = build_app(AppState::new(
+        Arc::new(AppConfig { port: 8620, ..cfg }),
+        Arc::new(paths),
+        db,
+    ));
+
+    // 1. /healthz 与 /System/Info/Public
+    let (st, _, pub_info) = send_json(
+        &app,
+        Request::get("/System/Info/Public").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pub_info["ServerName"], "QnapInfuse");
+    assert_eq!(pub_info["StartupWizardCompleted"], true);
+
+    // 2. Infuse 登录获取 Token
+    let auth_body = json!({ "Username": "admin", "Pw": "admin123" }).to_string();
+    let (st, _, auth_res) = send_json(
+        &app,
+        Request::post("/Users/AuthenticateByName")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                "x-emby-authorization",
+                r#"MediaBrowser Client="Infuse-Direct", Version="8.0", Device="AppleTV", DeviceId="test-tv""#,
+            )
+            .body(Body::from(auth_body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = auth_res["AccessToken"].as_str().unwrap().to_string();
+    let user_id = auth_res["User"]["Id"].as_str().unwrap().to_string();
+
+    // 3. 添加电影库 & 剧集库并执行扫描
+    for (name, ctype, path) in [
+        ("电影", "movies", movies_dir.to_string_lossy().to_string()),
+        ("剧集", "tvshows", tv_dir.to_string_lossy().to_string()),
+    ] {
+        let (st, _, _) = send_json(
+            &app,
+            Request::post("/api/admin/libraries")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-emby-token", &token)
+                .body(Body::from(
+                    json!({ "name": name, "collection_type": ctype, "paths": [path], "prefer_nfo": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let (st, _, job) = send_json(
+        &app,
+        Request::post("/api/admin/scan")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // 1 个电影 + 2 集剧集，.@__thumb 中的噪音被忽略
+    assert_eq!(job["processed_files"], 3);
+
+    // 4. Views / GroupingOptions / Plugins / Emby 前缀认证
+    let (st, _, views) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Views"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(views["TotalRecordCount"], 2);
+
+    let (st, _, grp_opts) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/GroupingOptions"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(grp_opts.as_array().unwrap().len(), 2);
+
+    let (st, _, plugins) = send_json(
+        &app,
+        Request::get("/Plugins")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(plugins, json!([]));
+
+    let (st, _, emby_auth) = send_json(
+        &app,
+        Request::post("/emby/Users/AuthenticateByName")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "Username": "admin", "Pw": "admin123" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(emby_auth["AccessToken"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // 5. 查询电影条目并核对 NFO 元数据
+    let (st, _, movies) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Items?IncludeItemTypes=Movie&Recursive=true&Fields=MediaSources,Overview"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(movies["TotalRecordCount"], 1);
+    let movie = &movies["Items"][0];
+    let movie_id = movie["Id"].as_str().unwrap().to_string();
+    assert_eq!(movie["Name"], "盗梦空间");
+    assert_eq!(movie["ProductionYear"], 2010);
+    assert_eq!(movie["ProviderIds"]["Tmdb"], "27205");
+
+    // 6. 本地海报读取
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Items/{movie_id}/Images/Primary"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().contains_key(header::ETAG));
+    assert_eq!(collect_bytes(resp.into_body()).await, b"\xff\xd8\xff\xe0MOCKJPEG");
+
+    // 7. PlaybackInfo 强制 Direct Play + 外挂字幕
+    let (st, _, pb) = send_json(
+        &app,
+        Request::post(format!("/Items/{movie_id}/PlaybackInfo"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ms = &pb["MediaSources"][0];
+    assert_eq!(ms["SupportsDirectPlay"], true);
+    assert_eq!(ms["SupportsTranscoding"], false);
+    let sub_stream = ms["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["Type"] == "Subtitle")
+        .expect("应发现外挂中文字幕");
+    assert_eq!(sub_stream["Language"], "zho");
+    let sub_url = sub_stream["DeliveryUrl"].as_str().unwrap().to_string();
+
+    // 8. HTTP Range 206 流式读取与 416 越界检查
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Videos/{movie_id}/stream?static=true"))
+                .header("x-emby-token", &token)
+                .header(header::RANGE, "bytes=0-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
+        format!("bytes 0-15/{}", movie_bytes.len())
+    );
+    assert_eq!(collect_bytes(resp.into_body()).await, &movie_bytes[..16]);
+
+    let resp_416 = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Videos/{movie_id}/stream"))
+                .header("x-emby-token", &token)
+                .header(header::RANGE, "bytes=9999-10050")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // 9. 外挂字幕直连读取
+    let sub_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("{sub_url}?api_key={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), StatusCode::OK);
+    assert_eq!(
+        String::from_utf8(collect_bytes(sub_resp.into_body()).await).unwrap(),
+        srt_content
+    );
+
+    // 10. 播放进度上报与 Resume
+    let resp_prog = app
+        .clone()
+        .oneshot(
+            Request::post("/Sessions/Playing/Progress")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-emby-token", &token)
+                .body(Body::from(
+                    json!({ "ItemId": movie_id, "PositionTicks": 120_000_0000i64 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_prog.status(), StatusCode::NO_CONTENT);
+
+    let (st, _, resume) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Items/Resume"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resume["TotalRecordCount"], 1);
+    assert_eq!(resume["Items"][0]["Id"], movie_id);
+
+    // 11. 剧集季/集 + 标记第 1 集已看后检查 NextUp 为第 2 集
+    let (st, _, series_list) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Items?IncludeItemTypes=Series&Recursive=true"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let series_id = series_list["Items"][0]["Id"].as_str().unwrap().to_string();
+
+    let (st, _, seasons) = send_json(
+        &app,
+        Request::get(format!("/Shows/{series_id}/Seasons"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(seasons["TotalRecordCount"], 1);
+
+    let (st, _, eps) = send_json(
+        &app,
+        Request::get(format!("/Shows/{series_id}/Episodes"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(eps["TotalRecordCount"], 2);
+    let ep1_id = eps["Items"][0]["Id"].as_str().unwrap().to_string();
+    let ep2_id = eps["Items"][1]["Id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/Users/{user_id}/PlayedItems/{ep1_id}"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, next_up) = send_json(
+        &app,
+        Request::get("/Shows/NextUp")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(next_up["Items"][0]["Id"], ep2_id);
+
+    // 13. Infuse 10.9+ 兼容性回归断言：动态 LocalAddress、新路由、大小写不敏感类型、Ids 与必需字段
+    let (st, _, pub_info) = send_json(
+        &app,
+        Request::get("/System/Info/Public")
+            .header(header::HOST, "192.168.1.100:8620")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pub_info["LocalAddress"], "http://192.168.1.100:8620");
+
+    let (st, _, uv) = send_json(
+        &app,
+        Request::get("/UserViews")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(uv["TotalRecordCount"].as_i64().unwrap() >= 2);
+
+    let (st, _, latest) = send_json(
+        &app,
+        Request::get("/Items/Latest")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!latest.as_array().unwrap().is_empty());
+
+    let (st, _, root_folder) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Items/Root"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(root_folder["Id"], "root");
+
+    let (st, _, item_by_id) = send_json(
+        &app,
+        Request::get(format!("/Items/{movie_id}"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(item_by_id["LocationType"], "FileSystem");
+    assert_eq!(item_by_id["VideoType"], "VideoFile");
+    assert!(!item_by_id["MediaSources"].as_array().unwrap().is_empty());
+
+    // 小写 includeItemTypes + Ids 批量查询（不传 Fields=MediaSources 也须含 MediaSources）
+    let (st, _, by_ids) = send_json(
+        &app,
+        Request::get(format!("/Items?includeItemTypes=movie&Ids={movie_id}&Recursive=true"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_ids["TotalRecordCount"], 1);
+    let m_dto = &by_ids["Items"][0];
+    assert_eq!(m_dto["Id"], movie_id);
+    assert_eq!(m_dto["LocationType"], "FileSystem");
+    assert_eq!(m_dto["VideoType"], "VideoFile");
+    assert!(!m_dto["MediaSources"].as_array().unwrap().is_empty());
+    if let Some(pd) = m_dto["PremiereDate"].as_str() {
+        assert!(pd.contains("T00:00:00"), "PremiereDate 须为完整 ISO-8601: {pd}");
+    }
+}

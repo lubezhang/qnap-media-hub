@@ -1,0 +1,9 @@
+/target
+/dist
+*.qpkg
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+/qpkg/arm_64/qnap-infuse
+/data

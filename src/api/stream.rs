@@ -1,0 +1,409 @@
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::Path;
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+use crate::api::{json_error, require_user, AppState};
+use crate::auth::acl;
+use crate::core::probe;
+
+const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ByteRange {
+    start: u64,
+    end: u64, // inclusive
+}
+
+fn parse_single_range(range_header: &str, total_size: u64) -> Option<Result<ByteRange, ()>> {
+    let s = range_header.trim();
+    let spec = s.strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+
+    if total_size == 0 {
+        return Some(Err(()));
+    }
+
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Some(Ok(ByteRange {
+            start,
+            end: total_size - 1,
+        }));
+    }
+
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_size {
+        return Some(Err(()));
+    }
+    let end = if end_s.is_empty() {
+        total_size - 1
+    } else {
+        let parsed: u64 = end_s.parse().ok()?;
+        if parsed < start {
+            return Some(Err(()));
+        }
+        parsed.min(total_size - 1)
+    };
+    Some(Ok(ByteRange { start, end }))
+}
+
+fn video_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mkv") => "video/x-matroska",
+        Some("mp4") | Some("m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("ts") | Some("m2ts") | Some("mts") => "video/mp2t",
+        Some("avi") => "video/x-msvideo",
+        Some("webm") => "video/webm",
+        Some("wmv") => "video/x-ms-wmv",
+        Some("flv") => "video/x-flv",
+        Some("mpg") | Some("mpeg") => "video/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn subtitle_content_type(format: &str) -> &'static str {
+    match format.to_ascii_lowercase().as_str() {
+        "srt" => "application/x-subrip; charset=utf-8",
+        "ass" | "ssa" => "text/x-ssa; charset=utf-8",
+        "vtt" => "text/vtt; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+pub async fn serve_file_with_range(
+    path: &Path,
+    method: &Method,
+    headers: &HeaderMap,
+    content_type: &str,
+    etag: String,
+    cache_control: Option<&str>,
+) -> (Response, u64) {
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(m) if m.is_file() => m,
+        _ => return (json_error(StatusCode::NOT_FOUND, "文件不存在"), 0),
+    };
+    let total_size = meta.len();
+
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.trim() == etag {
+            let r = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+            return (r, 0);
+        }
+    }
+
+    let range_req = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| parse_single_range(r, total_size));
+
+    let (status, range_opt, body_len) = match range_req {
+        Some(Err(())) => {
+            let r = Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+            return (r, 0);
+        }
+        Some(Ok(r)) => (StatusCode::PARTIAL_CONTENT, Some(r), r.end - r.start + 1),
+        None => (StatusCode::OK, None, total_size),
+    };
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        )
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, body_len.to_string())
+        .header(header::ETAG, etag);
+
+    if let Some(r) = range_opt {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", r.start, r.end, total_size),
+        );
+    }
+    if let Some(cc) = cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cc);
+    }
+
+    if method == Method::HEAD {
+        let r = builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return (r, 0);
+    }
+
+    let mut file = match File::open(path).await {
+        Ok(f) => f,
+        Err(_) => return (json_error(StatusCode::NOT_FOUND, "打开媒体文件失败"), 0),
+    };
+
+    if let Some(r) = range_opt {
+        if file.seek(SeekFrom::Start(r.start)).await.is_err() {
+            return (json_error(StatusCode::INTERNAL_SERVER_ERROR, "定位文件偏移失败"), 0);
+        }
+        let limited = file.take(body_len);
+        let stream = ReaderStream::with_capacity(limited, STREAM_CHUNK_SIZE);
+        let resp = builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        (resp, body_len)
+    } else {
+        let stream = ReaderStream::with_capacity(file, STREAM_CHUNK_SIZE);
+        let resp = builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        (resp, body_len)
+    }
+}
+
+pub async fn stream_video(
+    State(state): State<AppState>,
+    AxumPath(item_id): AxumPath<String>,
+    method: Method,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
+    }
+    // 支持按 mediaSourceId 精确选文件，或取该条目默认最大版本
+    let file_rec = if let Some(ms_id) = query
+        .get("MediaSourceId")
+        .or_else(|| query.get("mediaSourceId"))
+    {
+        state
+            .db
+            .get_media_file_by_id(ms_id)
+            .ok()
+            .flatten()
+            .filter(|f| f.item_id == item_id)
+    } else {
+        None
+    }
+    .or_else(|| {
+        state
+            .db
+            .list_media_files_for_item(&item_id)
+            .ok()
+            .and_then(|mut v| v.drain(..).next())
+    });
+
+    let Some(file) = file_rec else {
+        return json_error(StatusCode::NOT_FOUND, "未找到对应的媒体文件");
+    };
+    let path = Path::new(&file.path);
+    let ct = video_content_type(path);
+    let etag = format!("\"{}-{}\"", file.size, file.mtime_ms);
+    let (resp, bytes_sent) = serve_file_with_range(path, &method, &headers, ct, etag, None).await;
+    if bytes_sent > 0 {
+        state
+            .sessions
+            .add_bytes_sent(&state.db, &user.id, &item_id, bytes_sent as i64);
+    }
+    resp
+}
+
+pub async fn stream_subtitle(
+    State(state): State<AppState>,
+    AxumPath((item_id, media_source_id, index_str, format)): AxumPath<(String, String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问该字幕");
+    }
+    let Ok(sub_index) = index_str.parse::<i32>() else {
+        return json_error(StatusCode::BAD_REQUEST, "无效字幕索引");
+    };
+    let Some(sub) = state.db.get_subtitle(&media_source_id, sub_index).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "未找到外挂字幕");
+    };
+    let path = Path::new(&sub.path);
+    let ct = subtitle_content_type(&format);
+    let etag = format!("\"{}-{}\"", sub.size, sub.mtime_ms);
+    serve_file_with_range(path, &method, &headers, ct, etag, Some("public, max-age=3600"))
+        .await
+        .0
+}
+
+/// 统一 WebVTT 外挂字幕接口：`.vtt` 直出，`.srt` 纯 Rust 实时转换为 WebVTT（零转码、零外部进程）。
+pub async fn stream_subtitle_vtt(
+    State(state): State<AppState>,
+    AxumPath((item_id, file_id, index_str)): AxumPath<(String, String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问该字幕");
+    }
+    let idx_clean = index_str.strip_suffix(".vtt").unwrap_or(&index_str);
+    let Ok(sub_index) = idx_clean.parse::<i32>() else {
+        return json_error(StatusCode::BAD_REQUEST, "无效字幕索引");
+    };
+    let Some(sub) = state.db.get_subtitle(&file_id, sub_index).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "未找到外挂字幕");
+    };
+    let bytes = match tokio::fs::read(&sub.path).await {
+        Ok(b) => b,
+        Err(_) => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
+    };
+    let fmt = sub.format.to_ascii_lowercase();
+    let vtt_body = if fmt == "vtt" {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else if fmt == "srt" {
+        let text = String::from_utf8_lossy(&bytes);
+        probe::srt_to_webvtt(&text)
+    } else {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "纯直连模式仅支持浏览器加载 VTT/SRT 字幕，ASS/SUP 请使用 Infuse 播放",
+        );
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(vtt_body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub async fn get_item_image(
+    State(state): State<AppState>,
+    AxumPath((item_id, image_type)): AxumPath<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    // 也支持合集封面读取
+    if let Ok(Some(col)) = state.db.get_collection(&item_id) {
+        if let Some(p_str) = col.poster_path {
+            let path = Path::new(&p_str);
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            let etag = format!("\"{}-col\"", col.id);
+            return serve_file_with_range(
+                path,
+                &method,
+                &headers,
+                mime.as_ref(),
+                etag,
+                Some("public, max-age=86400"),
+            )
+            .await
+            .0;
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(item) = state.db.get_media_item(&item_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "条目不存在");
+    };
+    let path_str = match image_type.to_ascii_lowercase().as_str() {
+        "primary" => item.image_paths.primary.or(item.image_paths.thumb),
+        "backdrop" => item.image_paths.backdrop,
+        "logo" | "clearlogo" => item.image_paths.logo,
+        "thumb" => item.image_paths.thumb.or(item.image_paths.backdrop),
+        _ => None,
+    };
+    // 季/集无图时回退到所属剧集海报
+    let path_str = path_str.or_else(|| {
+        if let Some(sid) = &item.series_id {
+            if let Ok(Some(series)) = state.db.get_media_item(sid) {
+                return match image_type.to_ascii_lowercase().as_str() {
+                    "backdrop" => series.image_paths.backdrop,
+                    "logo" | "clearlogo" => series.image_paths.logo,
+                    _ => series.image_paths.primary,
+                };
+            }
+        }
+        None
+    });
+
+    let Some(p_str) = path_str else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let path = Path::new(&p_str);
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let etag = format!("\"{}-{}\"", item.id, image_type.to_ascii_lowercase());
+    serve_file_with_range(
+        path,
+        &method,
+        &headers,
+        mime.as_ref(),
+        etag,
+        Some("public, max-age=86400"),
+    )
+    .await
+    .0
+}
+
+pub async fn get_item_image_indexed(
+    state: State<AppState>,
+    AxumPath((item_id, image_type, _index)): AxumPath<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    get_item_image(state, AxumPath((item_id, image_type)), method, headers).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ranges_correctly() {
+        assert_eq!(
+            parse_single_range("bytes=0-15", 100),
+            Some(Ok(ByteRange { start: 0, end: 15 }))
+        );
+        assert_eq!(
+            parse_single_range("bytes=50-", 100),
+            Some(Ok(ByteRange { start: 50, end: 99 }))
+        );
+        assert_eq!(
+            parse_single_range("bytes=-10", 100),
+            Some(Ok(ByteRange { start: 90, end: 99 }))
+        );
+        assert_eq!(parse_single_range("bytes=100-120", 100), Some(Err(())));
+    }
+}

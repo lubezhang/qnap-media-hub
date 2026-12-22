@@ -1,0 +1,91 @@
+pub mod admin;
+pub mod jellyfin;
+pub mod plex;
+pub mod stream;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+
+use crate::auth;
+use crate::config::{AppConfig, AppPaths};
+use crate::core::events::{EventBus, SessionTracker};
+use crate::core::probe::ProbeManager;
+use crate::core::scheduler::SchedulerHandle;
+use crate::core::watcher::LibraryWatcher;
+use crate::db::{Database, UserRecord};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<AppConfig>,
+    pub paths: Arc<AppPaths>,
+    pub db: Database,
+    pub probe: ProbeManager,
+    pub events: EventBus,
+    pub sessions: SessionTracker,
+    pub watcher: LibraryWatcher,
+    pub scheduler: SchedulerHandle,
+}
+
+impl AppState {
+    pub fn new(config: Arc<AppConfig>, paths: Arc<AppPaths>, db: Database) -> Self {
+        Self::with_probe(config, paths, db, ProbeManager::discover())
+    }
+
+    pub fn with_probe(
+        config: Arc<AppConfig>,
+        paths: Arc<AppPaths>,
+        db: Database,
+        probe: ProbeManager,
+    ) -> Self {
+        Self {
+            config,
+            paths,
+            db,
+            probe,
+            events: EventBus::new(128),
+            sessions: SessionTracker::new(),
+            watcher: LibraryWatcher::default_watcher(),
+            scheduler: SchedulerHandle::new(),
+        }
+    }
+}
+
+pub const JELLYFIN_COMPAT_VERSION: &str = "10.9.11";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn json_error(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+pub fn require_user(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<UserRecord, Response> {
+    let info = auth::extract_client_auth(headers, query);
+    let Some(token) = info.token else {
+        return Err(json_error(StatusCode::UNAUTHORIZED, "缺少有效访问令牌"));
+    };
+    match state.db.get_user_by_token(&token) {
+        Ok(Some(user)) => Ok(user),
+        Ok(None) => Err(json_error(StatusCode::UNAUTHORIZED, "访问令牌无效或已过期")),
+        Err(e) => Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+    }
+}
+
+pub async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "name": state.config.server_name,
+        "version": SERVER_VERSION,
+        "jellyfin_compat": JELLYFIN_COMPAT_VERSION,
+        "direct_play_only": true,
+        "ffprobe_available": state.probe.has_ffprobe()
+    }))
+}

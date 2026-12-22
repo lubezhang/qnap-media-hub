@@ -1,0 +1,1263 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::db::{AppSettings, ImagePaths, PersonEntry};
+
+const POSTER_SCORE_RATIO: f64 = 0.3;
+const BACKDROP_SCORE_RATIO: f64 = 0.3;
+
+#[derive(Debug, Clone)]
+pub struct TmdbMetadata {
+    pub tmdb_id: String,
+    pub imdb_id: Option<String>,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub overview: Option<String>,
+    pub premiere_date: Option<String>,
+    pub year: Option<i32>,
+    pub rating: Option<f64>,
+    pub runtime_minutes: Option<i64>,
+    pub genres: Vec<String>,
+    pub studios: Vec<String>,
+    pub people: Vec<PersonEntry>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub collection_id: Option<String>,
+    pub collection_name: Option<String>,
+    pub collection_poster_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TmdbSearchCandidate {
+    pub tmdb_id: String,
+    pub media_type: String,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub score: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TmdbEpisodeMetadata {
+    pub episode_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub rating: Option<f64>,
+    pub runtime_minutes: Option<i64>,
+    pub still_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TmdbSeasonMetadata {
+    pub season_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub episodes: Vec<TmdbEpisodeMetadata>,
+}
+
+enum TmdbTransport {
+    Proxy {
+        base_url: String,
+        token: Option<String>,
+    },
+    Direct {
+        api_base: String,
+        api_key: String,
+    },
+}
+
+pub struct TmdbClient {
+    http: Client,
+    transport: TmdbTransport,
+    image_base: String,
+    use_proxy_images: bool,
+    language: String,
+}
+
+/// 纯 Rust Unicode Levenshtein 编辑距离（对齐 Plex `TheMovieDB.bundle` 匹配评分）
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.is_empty() {
+        return bc.len();
+    }
+    if bc.is_empty() {
+        return ac.len();
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+fn lang_short_code(lang: &str) -> String {
+    lang.split('-').next().unwrap_or(lang).to_ascii_lowercase()
+}
+
+fn scrub_region_suffix(title: &str) -> String {
+    let trimmed = title.trim();
+    for suffix in [" (US)", " (UK)", " (us)", " (uk)"] {
+        if let Some(rest) = trimmed.strip_suffix(suffix) {
+            return rest.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{30ff}' // Hiragana / Katakana
+            | '\u{3400}'..='\u{4dbf}' // CJK Extension A
+            | '\u{4e00}'..='\u{9fff}' // CJK Unified Ideographs
+            | '\u{ac00}'..='\u{d7af}' // Hangul
+            | '\u{f900}'..='\u{faff}' // CJK Compatibility
+    )
+}
+
+fn push_unique_ci(out: &mut Vec<String>, candidate: String) {
+    let clean = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return;
+    }
+    let lower = clean.to_lowercase();
+    if !out.iter().any(|x| x.to_lowercase() == lower) {
+        out.push(clean);
+    }
+}
+
+/// 针对中英混排片名（如 `哪吒Nezha Birth of the Demon Child`）生成检索变体。
+pub fn build_bilingual_query_variants(query: &str) -> Vec<String> {
+    let original = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if original.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![original.clone()];
+
+    let has_cjk = original.chars().any(is_cjk_char);
+    let has_latin = original.chars().any(|c| c.is_ascii_alphabetic());
+    if !(has_cjk && has_latin) {
+        return out;
+    }
+
+    // 提取 CJK 段（保留紧贴 CJK 字符的数字，如「流浪地球2」）
+    let chars: Vec<char> = original.chars().collect();
+    let mut cjk_buf = String::new();
+    let mut prev_was_cjk = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if is_cjk_char(c) {
+            cjk_buf.push(c);
+            prev_was_cjk = true;
+        } else if c.is_ascii_digit()
+            && (prev_was_cjk || chars.get(i + 1).is_some_and(|n| is_cjk_char(*n)))
+        {
+            cjk_buf.push(c);
+        } else if c.is_whitespace() && prev_was_cjk {
+            cjk_buf.push(' ');
+            prev_was_cjk = false;
+        } else {
+            if !cjk_buf.ends_with(' ') && !cjk_buf.is_empty() {
+                cjk_buf.push(' ');
+            }
+            prev_was_cjk = false;
+        }
+    }
+    let cjk_clean = cjk_buf
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '-' | ':' | '·' | ',' | '.' | '：')
+        })
+        .to_string();
+    if cjk_clean.chars().filter(|c| is_cjk_char(*c)).count() >= 2 {
+        push_unique_ci(&mut out, cjk_clean);
+    }
+
+    // 提取 Latin 段（排除已经紧贴 CJK 的尾随/前导数字）
+    let mut latin_buf = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let touches_cjk = (i > 0 && is_cjk_char(chars[i - 1]))
+            || chars.get(i + 1).is_some_and(|n| is_cjk_char(*n));
+        if c.is_ascii_alphabetic() || matches!(c, '\'' | '-' | '&' | ' ') {
+            latin_buf.push(c);
+        } else if c.is_ascii_digit() && !touches_cjk {
+            latin_buf.push(c);
+        } else if is_cjk_char(c) && !latin_buf.ends_with(' ') && !latin_buf.is_empty() {
+            latin_buf.push(' ');
+        }
+    }
+    let latin_clean = latin_buf
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | ',' | '.'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if latin_clean.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2
+        && latin_clean.len() >= 3
+    {
+        push_unique_ci(&mut out, latin_clean);
+    }
+
+    out
+}
+
+impl TmdbClient {
+    pub fn from_settings(s: &AppSettings) -> Option<Self> {
+        let proxy_url = s.metadata_proxy_url.trim().trim_end_matches('/');
+        let key = s.tmdb_api_key.trim();
+
+        let (transport, use_proxy_images, image_base) = if !proxy_url.is_empty() {
+            let token = Some(s.metadata_proxy_token.trim().to_string())
+                .filter(|t| !t.is_empty());
+            let raw_img = s.tmdb_image_base.trim().trim_end_matches('/');
+            let custom_mirror = !raw_img.is_empty() && raw_img != "https://image.tmdb.org/t/p";
+            if custom_mirror {
+                (
+                    TmdbTransport::Proxy {
+                        base_url: proxy_url.to_string(),
+                        token,
+                    },
+                    false,
+                    raw_img.to_string(),
+                )
+            } else {
+                (
+                    TmdbTransport::Proxy {
+                        base_url: proxy_url.to_string(),
+                        token,
+                    },
+                    true,
+                    format!("{proxy_url}/services/tmdb/image"),
+                )
+            }
+        } else if !key.is_empty() {
+            let raw_img = s.tmdb_image_base.trim().trim_end_matches('/');
+            (
+                TmdbTransport::Direct {
+                    api_base: s.tmdb_api_base.trim().trim_end_matches('/').to_string(),
+                    api_key: key.to_string(),
+                },
+                false,
+                raw_img.to_string(),
+            )
+        } else {
+            return None;
+        };
+
+        let mut builder = Client::builder().timeout(Duration::from_secs(15));
+        let proxy = s.http_proxy.trim();
+        if !proxy.is_empty() {
+            if let Ok(p) = reqwest::Proxy::all(proxy) {
+                builder = builder.proxy(p);
+            }
+        }
+        let http = builder.build().ok()?;
+        Some(Self {
+            http,
+            transport,
+            image_base,
+            use_proxy_images,
+            language: if s.language.trim().is_empty() {
+                "zh-CN".to_string()
+            } else {
+                s.language.trim().to_string()
+            },
+        })
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+        err_prefix: &str,
+    ) -> Result<T, String> {
+        let req = match &self.transport {
+            TmdbTransport::Direct { api_base, api_key } => {
+                let url = format!("{api_base}{path}");
+                let mut q: Vec<(&str, &str)> = Vec::with_capacity(params.len() + 1);
+                q.push(("api_key", api_key.as_str()));
+                q.extend_from_slice(params);
+                self.http.get(&url).query(&q)
+            }
+            TmdbTransport::Proxy { base_url, token } => {
+                let rel_uri = if params.is_empty() {
+                    path.to_string()
+                } else {
+                    let qs = params
+                        .iter()
+                        .map(|(k, v)| {
+                            format!("{}={}", urlencoding::encode(k), urlencoding::encode(v))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("&");
+                    format!("{path}?{qs}")
+                };
+                let url = format!("{base_url}/services/tmdb");
+                let mut r = self.http.get(&url).query(&[("uri", rel_uri.as_str())]);
+                if let Some(t) = token.as_deref() {
+                    r = r.header("X-Proxy-Token", t);
+                }
+                r
+            }
+        };
+
+        req.send()
+            .await
+            .map_err(|e| format!("{err_prefix}: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("TMDB HTTP 错误: {e}"))?
+            .json::<T>()
+            .await
+            .map_err(|e| format!("TMDB JSON 解析失败: {e}"))
+    }
+
+    fn image_url(&self, size: &str, remote_path: &str, include_query_token: bool) -> String {
+        let path_part = if remote_path.starts_with('/') {
+            remote_path.to_string()
+        } else {
+            format!("/{remote_path}")
+        };
+        let mut url = format!("{}/{size}{path_part}", self.image_base);
+        if include_query_token && self.use_proxy_images {
+            if let TmdbTransport::Proxy {
+                token: Some(t), ..
+            } = &self.transport
+            {
+                url.push_str("?token=");
+                url.push_str(&urlencoding::encode(t));
+            }
+        }
+        url
+    }
+
+    // ---------- 外部 ID 反查 (/find) ----------
+
+    pub async fn find_movie_by_imdb(&self, imdb_id: &str) -> Result<Option<String>, String> {
+        let path = format!("/find/{}", imdb_id.trim());
+        let resp: FindResponse = self
+            .get_json(
+                &path,
+                &[
+                    ("external_source", "imdb_id"),
+                    ("language", self.language.as_str()),
+                ],
+                "TMDB find 电影失败",
+            )
+            .await?;
+        Ok(resp.movie_results.first().map(|h| h.id.to_string()))
+    }
+
+    pub async fn find_tv_by_external_id(
+        &self,
+        external_id: &str,
+        source: &str,
+    ) -> Result<Option<String>, String> {
+        let path = format!("/find/{}", external_id.trim());
+        let resp: FindResponse = self
+            .get_json(
+                &path,
+                &[
+                    ("external_source", source),
+                    ("language", self.language.as_str()),
+                ],
+                "TMDB find 剧集失败",
+            )
+            .await?;
+        Ok(resp.tv_results.first().map(|h| h.id.to_string()))
+    }
+
+    // ---------- Plex 打分公式候选搜索（含中英混排自动拆分回退） ----------
+
+    pub async fn search_movies_scored(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<TmdbSearchCandidate>, String> {
+        let variants = build_bilingual_query_variants(query);
+        if variants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let orig_lower = variants[0].to_lowercase();
+        let year_str = year.map(|y| y.to_string());
+        let mut best_by_id: HashMap<String, TmdbSearchCandidate> = HashMap::new();
+        let mut last_err: Option<String> = None;
+
+        for (vi, qv) in variants.iter().enumerate() {
+            if vi > 0 {
+                let top_score = best_by_id.values().map(|c| c.score).max().unwrap_or(0);
+                if top_score >= 75 {
+                    break;
+                }
+            }
+            let mut params = vec![
+                ("query", qv.as_str()),
+                ("language", self.language.as_str()),
+            ];
+            if let Some(ref ys) = year_str {
+                params.push(("year", ys.as_str()));
+            }
+            let resp: SearchResponse = match self
+                .get_json("/search/movie", &params, "TMDB 搜索失败")
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            let mut results = resp.results;
+            results.sort_by(|a, b| {
+                b.popularity
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.popularity.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let q_lower = qv.to_lowercase();
+            for (rank, m) in results.into_iter().enumerate() {
+                let title = m.title.or(m.name.clone()).unwrap_or_default();
+                let orig = m.original_title.or(m.original_name);
+                let title_l = title.to_lowercase();
+                let mut dist = levenshtein_distance(&title_l, &q_lower)
+                    .min(levenshtein_distance(&title_l, &orig_lower));
+                if let Some(ref ot) = orig {
+                    let ot_l = ot.to_lowercase();
+                    dist = dist
+                        .min(levenshtein_distance(&ot_l, &q_lower))
+                        .min(levenshtein_distance(&ot_l, &orig_lower));
+                }
+                let mut score = 90i32 - dist as i32 - (5 * rank as i32);
+
+                let rel_year = m
+                    .release_date
+                    .as_deref()
+                    .and_then(|s| s.get(..4))
+                    .and_then(|s| s.parse::<i32>().ok());
+                if let (Some(qy), Some(ry)) = (year, rel_year) {
+                    let diff = (qy - ry).abs();
+                    if diff <= 1 {
+                        score += 10;
+                    } else {
+                        score -= 5 * diff;
+                    }
+                }
+                if score <= 0 {
+                    continue;
+                }
+                let tid = m.id.to_string();
+                let poster_url = m
+                    .poster_path
+                    .as_deref()
+                    .map(|p| self.image_url("w185", p, true));
+                let cand = TmdbSearchCandidate {
+                    tmdb_id: tid.clone(),
+                    media_type: "movie".to_string(),
+                    title,
+                    original_title: orig,
+                    year: rel_year,
+                    overview: m.overview.filter(|s| !s.trim().is_empty()),
+                    poster_url,
+                    score,
+                };
+                match best_by_id.get(&tid) {
+                    Some(prev) if prev.score >= cand.score => {}
+                    _ => {
+                        best_by_id.insert(tid, cand);
+                    }
+                }
+            }
+        }
+
+        if best_by_id.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        let mut candidates: Vec<TmdbSearchCandidate> = best_by_id.into_values().collect();
+        candidates.sort_by(|a, b| b.score.cmp(&a.score));
+        Ok(candidates)
+    }
+
+    pub async fn search_tv_scored(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<TmdbSearchCandidate>, String> {
+        let scrubbed = scrub_region_suffix(query);
+        let variants: Vec<String> = build_bilingual_query_variants(&scrubbed)
+            .into_iter()
+            .map(|v| scrub_region_suffix(&v))
+            .collect();
+        if variants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let orig_lower = variants[0].to_lowercase();
+        let year_str = year.map(|y| y.to_string());
+        let mut best_by_id: HashMap<String, TmdbSearchCandidate> = HashMap::new();
+        let mut last_err: Option<String> = None;
+
+        for (vi, qv) in variants.iter().enumerate() {
+            if vi > 0 {
+                let top_score = best_by_id.values().map(|c| c.score).max().unwrap_or(0);
+                if top_score >= 75 {
+                    break;
+                }
+            }
+            let mut params = vec![
+                ("query", qv.as_str()),
+                ("language", self.language.as_str()),
+            ];
+            if let Some(ref ys) = year_str {
+                params.push(("first_air_date_year", ys.as_str()));
+            }
+            let resp: SearchResponse = match self
+                .get_json("/search/tv", &params, "TMDB 剧集搜索失败")
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            let q_lower = qv.to_lowercase();
+            for m in resp.results {
+                let title = m.name.or(m.title).unwrap_or_default();
+                let orig = m.original_name.or(m.original_title);
+                let title_l = title.to_lowercase();
+                let mut dist = levenshtein_distance(&title_l, &q_lower)
+                    .min(levenshtein_distance(&title_l, &orig_lower));
+                if let Some(ref ot) = orig {
+                    let ot_l = ot.to_lowercase();
+                    dist = dist
+                        .min(levenshtein_distance(&ot_l, &q_lower))
+                        .min(levenshtein_distance(&ot_l, &orig_lower));
+                }
+                let mut score = 90i32 - dist as i32;
+                let rel_year = m
+                    .first_air_date
+                    .as_deref()
+                    .and_then(|s| s.get(..4))
+                    .and_then(|s| s.parse::<i32>().ok());
+                if rel_year.is_some() {
+                    score += 5;
+                } else {
+                    score -= 5;
+                }
+                if let (Some(qy), Some(ry)) = (year, rel_year) {
+                    let diff = (qy - ry).abs();
+                    if diff == 0 {
+                        score += 10;
+                    } else {
+                        score -= 5 * diff;
+                    }
+                }
+                if score <= 0 {
+                    continue;
+                }
+                let tid = m.id.to_string();
+                let poster_url = m
+                    .poster_path
+                    .as_deref()
+                    .map(|p| self.image_url("w185", p, true));
+                let cand = TmdbSearchCandidate {
+                    tmdb_id: tid.clone(),
+                    media_type: "tv".to_string(),
+                    title,
+                    original_title: orig,
+                    year: rel_year,
+                    overview: m.overview.filter(|s| !s.trim().is_empty()),
+                    poster_url,
+                    score,
+                };
+                match best_by_id.get(&tid) {
+                    Some(prev) if prev.score >= cand.score => {}
+                    _ => {
+                        best_by_id.insert(tid, cand);
+                    }
+                }
+            }
+        }
+
+        if best_by_id.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        let mut candidates: Vec<TmdbSearchCandidate> = best_by_id.into_values().collect();
+        candidates.sort_by(|a, b| b.score.cmp(&a.score));
+        Ok(candidates)
+    }
+
+    pub async fn search_and_fetch_movie(
+        &self,
+        title: &str,
+        year: Option<i32>,
+    ) -> Result<Option<TmdbMetadata>, String> {
+        let candidates = self.search_movies_scored(title, year).await?;
+        let Some(best) = candidates.first() else {
+            return Ok(None);
+        };
+        self.fetch_movie_by_id(&best.tmdb_id).await.map(Some)
+    }
+
+    pub async fn search_and_fetch_tv(
+        &self,
+        title: &str,
+        year: Option<i32>,
+    ) -> Result<Option<TmdbMetadata>, String> {
+        let candidates = self.search_tv_scored(title, year).await?;
+        let Some(best) = candidates.first() else {
+            return Ok(None);
+        };
+        self.fetch_tv_by_id(&best.tmdb_id).await.map(Some)
+    }
+
+    // ---------- 详情拉取 ----------
+
+    pub async fn fetch_movie_by_id(&self, tmdb_id: &str) -> Result<TmdbMetadata, String> {
+        let path = format!("/movie/{tmdb_id}");
+        let d: MovieDetail = self
+            .get_json(
+                &path,
+                &[
+                    ("language", self.language.as_str()),
+                    ("append_to_response", "credits,external_ids"),
+                ],
+                "TMDB 获取电影详情失败",
+            )
+            .await?;
+
+        let mut overview = d.overview.filter(|s| !s.trim().is_empty());
+        if overview.is_none() && self.language != "en-US" {
+            if let Ok(en_d) = self
+                .get_json::<MovieDetail>(&path, &[("language", "en-US")], "TMDB 获取英文简介失败")
+                .await
+            {
+                overview = en_d.overview.filter(|s| !s.trim().is_empty());
+            }
+        }
+
+        let year = d
+            .release_date
+            .as_deref()
+            .and_then(|s| s.get(..4))
+            .and_then(|s| s.parse::<i32>().ok());
+        let people = extract_people(d.credits);
+
+        // 对齐 Plex：按 production_companies.id 升序排列使主出品方居首
+        let mut companies = d.production_companies;
+        companies.sort_by_key(|c| c.id.unwrap_or(i64::MAX));
+        let studios = companies.into_iter().map(|c| c.name).collect();
+
+        // 对齐 Plex：vote_count > 3 时才采纳评分（未提供 vote_count 字段时兼容保留）
+        let rating = match d.vote_count {
+            Some(vc) if vc <= 3 => None,
+            _ => d.vote_average,
+        };
+
+        let (collection_id, collection_name, collection_poster_path) =
+            if let Some(c) = d.belongs_to_collection {
+                let clean_name = c
+                    .name
+                    .strip_suffix(" Collection")
+                    .unwrap_or(&c.name)
+                    .trim()
+                    .to_string();
+                (Some(c.id.to_string()), Some(clean_name), c.poster_path)
+            } else {
+                (None, None, None)
+            };
+
+        let (best_poster, best_backdrop) = self.fetch_best_images("movie", &d.id.to_string()).await;
+
+        Ok(TmdbMetadata {
+            tmdb_id: d.id.to_string(),
+            imdb_id: d.imdb_id.or_else(|| d.external_ids.and_then(|x| x.imdb_id)),
+            title: d.title,
+            original_title: d.original_title,
+            overview,
+            premiere_date: d.release_date,
+            year,
+            rating,
+            runtime_minutes: d.runtime,
+            genres: d.genres.into_iter().map(|g| g.name).collect(),
+            studios,
+            people,
+            poster_path: best_poster.or(d.poster_path),
+            backdrop_path: best_backdrop.or(d.backdrop_path),
+            collection_id,
+            collection_name,
+            collection_poster_path,
+        })
+    }
+
+    pub async fn fetch_tv_by_id(&self, tmdb_id: &str) -> Result<TmdbMetadata, String> {
+        let path = format!("/tv/{tmdb_id}");
+        let d: TvDetail = self
+            .get_json(
+                &path,
+                &[
+                    ("language", self.language.as_str()),
+                    ("append_to_response", "credits,external_ids"),
+                ],
+                "TMDB 获取剧集详情失败",
+            )
+            .await?;
+
+        let mut overview = d.overview.filter(|s| !s.trim().is_empty());
+        if overview.is_none() && self.language != "en-US" {
+            if let Ok(en_d) = self
+                .get_json::<TvDetail>(&path, &[("language", "en-US")], "TMDB 获取英文简介失败")
+                .await
+            {
+                overview = en_d.overview.filter(|s| !s.trim().is_empty());
+            }
+        }
+
+        let year = d
+            .first_air_date
+            .as_deref()
+            .and_then(|s| s.get(..4))
+            .and_then(|s| s.parse::<i32>().ok());
+        let people = extract_people(d.credits);
+        let rating = match d.vote_count {
+            Some(vc) if vc <= 3 => None,
+            _ => d.vote_average,
+        };
+        let (best_poster, best_backdrop) = self.fetch_best_images("tv", &d.id.to_string()).await;
+
+        Ok(TmdbMetadata {
+            tmdb_id: d.id.to_string(),
+            imdb_id: d.external_ids.and_then(|x| x.imdb_id),
+            title: d.name,
+            original_title: d.original_name,
+            overview,
+            premiere_date: d.first_air_date,
+            year,
+            rating,
+            runtime_minutes: d.episode_run_time.first().copied(),
+            genres: d.genres.into_iter().map(|g| g.name).collect(),
+            studios: d.networks.into_iter().map(|n| n.name).collect(),
+            people,
+            poster_path: best_poster.or(d.poster_path),
+            backdrop_path: best_backdrop.or(d.backdrop_path),
+            collection_id: None,
+            collection_name: None,
+            collection_poster_path: None,
+        })
+    }
+
+    /// 整季 + 整季分集批量拉取（对齐 Plex `TheMovieDB.bundle`）
+    pub async fn fetch_tv_season(
+        &self,
+        tmdb_id: &str,
+        season_number: i32,
+    ) -> Result<TmdbSeasonMetadata, String> {
+        let path = format!("/tv/{tmdb_id}/season/{season_number}");
+        let s: TvSeasonDetail = self
+            .get_json(
+                &path,
+                &[("language", self.language.as_str())],
+                "TMDB 获取季详情失败",
+            )
+            .await?;
+
+        let mut overview = s.overview.filter(|x| !x.trim().is_empty());
+        let mut episodes: Vec<TmdbEpisodeMetadata> = s
+            .episodes
+            .into_iter()
+            .map(|ep| TmdbEpisodeMetadata {
+                episode_number: ep.episode_number,
+                name: ep.name.filter(|x| !x.trim().is_empty()),
+                overview: ep.overview.filter(|x| !x.trim().is_empty()),
+                air_date: ep.air_date.filter(|x| !x.trim().is_empty()),
+                rating: match ep.vote_count {
+                    Some(vc) if vc <= 3 => None,
+                    _ => ep.vote_average,
+                },
+                runtime_minutes: ep.runtime,
+                still_path: ep.still_path,
+            })
+            .collect();
+
+        // 若中文缺失简介，补拉一次 en-US 回填缺失字段
+        let missing_overview = overview.is_none() || episodes.iter().any(|e| e.overview.is_none());
+        if missing_overview && self.language != "en-US" {
+            if let Ok(en_s) = self
+                .get_json::<TvSeasonDetail>(
+                    &path,
+                    &[("language", "en-US")],
+                    "TMDB 获取英文季详情失败",
+                )
+                .await
+            {
+                if overview.is_none() {
+                    overview = en_s.overview.filter(|x| !x.trim().is_empty());
+                }
+                for en_ep in en_s.episodes {
+                    if let Some(target) = episodes
+                        .iter_mut()
+                        .find(|e| e.episode_number == en_ep.episode_number)
+                    {
+                        if target.name.is_none() {
+                            target.name = en_ep.name.filter(|x| !x.trim().is_empty());
+                        }
+                        if target.overview.is_none() {
+                            target.overview = en_ep.overview.filter(|x| !x.trim().is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(TmdbSeasonMetadata {
+            season_number,
+            name: s.name.filter(|x| !x.trim().is_empty()),
+            overview,
+            poster_path: s.poster_path,
+            episodes,
+        })
+    }
+
+    // ---------- 图片质量优选算法（复刻 Plex TheMovieDB.bundle） ----------
+
+    async fn fetch_best_images(
+        &self,
+        media_type: &str,
+        tmdb_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        let path = format!("/{media_type}/{tmdb_id}/images");
+        let Ok(imgs) = self
+            .get_json::<ImagesResponse>(&path, &[], "TMDB 获取图片列表失败")
+            .await
+        else {
+            return (None, None);
+        };
+        let target_lang = lang_short_code(&self.language);
+        let best_poster = pick_best_image(&imgs.posters, &target_lang, POSTER_SCORE_RATIO, false);
+        let best_backdrop =
+            pick_best_image(&imgs.backdrops, &target_lang, BACKDROP_SCORE_RATIO, true);
+        (best_poster, best_backdrop)
+    }
+
+    // ---------- 图片缓存 ----------
+
+    pub async fn cache_images(
+        &self,
+        images_dir: &Path,
+        item_id: &str,
+        poster_path: Option<&str>,
+        backdrop_path: Option<&str>,
+        existing: &mut ImagePaths,
+    ) {
+        if existing.primary.is_none() {
+            if let Some(pp) = poster_path {
+                let dst = images_dir.join(format!("{item_id}_primary.jpg"));
+                if self.download_image(pp, "w500", &dst).await {
+                    existing.primary = Some(dst.to_string_lossy().to_string());
+                }
+            }
+        }
+        if existing.backdrop.is_none() {
+            if let Some(bp) = backdrop_path {
+                let dst = images_dir.join(format!("{item_id}_backdrop.jpg"));
+                if self.download_image(bp, "w1280", &dst).await {
+                    existing.backdrop = Some(dst.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
+    pub async fn cache_season_poster(
+        &self,
+        images_dir: &Path,
+        season_id: &str,
+        poster_path: &str,
+        existing: &mut ImagePaths,
+    ) {
+        if existing.primary.is_none() {
+            let dst = images_dir.join(format!("{season_id}_primary.jpg"));
+            if self.download_image(poster_path, "w500", &dst).await {
+                existing.primary = Some(dst.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    pub async fn cache_still_image(
+        &self,
+        images_dir: &Path,
+        ep_id: &str,
+        still_path: &str,
+        existing: &mut ImagePaths,
+    ) {
+        if existing.thumb.is_none() {
+            let dst = images_dir.join(format!("{ep_id}_thumb.jpg"));
+            if self.download_image(still_path, "w780", &dst).await {
+                let s = dst.to_string_lossy().to_string();
+                existing.thumb = Some(s.clone());
+                if existing.primary.is_none() {
+                    existing.primary = Some(s);
+                }
+            }
+        }
+    }
+
+    pub async fn cache_collection_poster(
+        &self,
+        images_dir: &Path,
+        collection_id: &str,
+        poster_path: &str,
+    ) -> Option<String> {
+        let dst = images_dir.join(format!("col_{collection_id}_primary.jpg"));
+        if self.download_image(poster_path, "w500", &dst).await {
+            Some(dst.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    }
+
+    async fn download_image(&self, remote_path: &str, size: &str, dst: &Path) -> bool {
+        if dst.exists() {
+            return true;
+        }
+        let url = self.image_url(size, remote_path, false);
+        let mut req = self.http.get(&url);
+        if self.use_proxy_images {
+            if let TmdbTransport::Proxy {
+                token: Some(t), ..
+            } = &self.transport
+            {
+                req = req.header("X-Proxy-Token", t);
+            }
+        }
+        let Ok(resp) = req.send().await else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            return false;
+        };
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(dst, &bytes).is_ok()
+    }
+}
+
+fn pick_best_image(
+    list: &[ImageItem],
+    target_lang: &str,
+    rating_ratio: f64,
+    prefer_no_lang: bool,
+) -> Option<String> {
+    if list.is_empty() {
+        return None;
+    }
+    let max_avg = list
+        .iter()
+        .map(|p| {
+            let a = p.vote_average.unwrap_or(5.0);
+            if a <= 0.0 { 5.0 } else { a }
+        })
+        .fold(1.0_f64, f64::max);
+    let max_count = list
+        .iter()
+        .map(|p| p.vote_count.unwrap_or(0))
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
+
+    list.iter()
+        .max_by(|a, b| {
+            let sa = score_image(a, max_avg, max_count, target_lang, rating_ratio, prefer_no_lang);
+            let sb = score_image(b, max_avg, max_count, target_lang, rating_ratio, prefer_no_lang);
+            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|x| x.file_path.clone())
+}
+
+fn score_image(
+    img: &ImageItem,
+    max_avg: f64,
+    max_count: f64,
+    target_lang: &str,
+    rating_ratio: f64,
+    prefer_no_lang: bool,
+) -> f64 {
+    let avg = img.vote_average.unwrap_or(0.0);
+    let cnt = img.vote_count.unwrap_or(0) as f64;
+    let mut score = (avg / max_avg) * rating_ratio + (cnt / max_count) * (1.0 - rating_ratio);
+    let iso = img
+        .iso_639_1
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_no_lang = iso.is_empty() || iso == "xx" || iso == "none";
+    if prefer_no_lang && is_no_lang {
+        score += 2.0;
+    }
+    if !is_no_lang && iso == target_lang {
+        score += 1.0;
+    } else if !is_no_lang && iso != "en" {
+        score -= 1.0;
+    }
+    score
+}
+
+fn extract_people(credits: Option<Credits>) -> Vec<PersonEntry> {
+    let Some(c) = credits else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for cast in c.cast.into_iter().take(15) {
+        out.push(PersonEntry {
+            name: cast.name,
+            role: cast.character,
+            person_type: "Actor".to_string(),
+        });
+    }
+    for crew in c.crew.into_iter() {
+        match crew.job.as_deref() {
+            Some("Director") => out.push(PersonEntry {
+                name: crew.name,
+                role: Some("Director".to_string()),
+                person_type: "Director".to_string(),
+            }),
+            Some("Writer") | Some("Screenplay") | Some("Author") => out.push(PersonEntry {
+                name: crew.name,
+                role: crew.job,
+                person_type: "Writer".to_string(),
+            }),
+            Some("Producer") => out.push(PersonEntry {
+                name: crew.name,
+                role: Some("Producer".to_string()),
+                person_type: "Producer".to_string(),
+            }),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct FindResponse {
+    #[serde(default)]
+    movie_results: Vec<SearchHit>,
+    #[serde(default)]
+    tv_results: Vec<SearchHit>,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    #[serde(default)]
+    results: Vec<SearchHit>,
+}
+
+#[derive(Deserialize)]
+struct SearchHit {
+    id: i64,
+    title: Option<String>,
+    name: Option<String>,
+    original_title: Option<String>,
+    original_name: Option<String>,
+    overview: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
+    poster_path: Option<String>,
+    popularity: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ImagesResponse {
+    #[serde(default)]
+    posters: Vec<ImageItem>,
+    #[serde(default)]
+    backdrops: Vec<ImageItem>,
+}
+
+#[derive(Deserialize)]
+struct ImageItem {
+    file_path: String,
+    iso_639_1: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct NamedObj {
+    id: Option<i64>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ExternalIds {
+    imdb_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Credits {
+    #[serde(default)]
+    cast: Vec<CastEntry>,
+    #[serde(default)]
+    crew: Vec<CrewEntry>,
+}
+
+#[derive(Deserialize)]
+struct CastEntry {
+    name: String,
+    character: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CrewEntry {
+    name: String,
+    job: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BelongsToCollection {
+    id: i64,
+    name: String,
+    poster_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MovieDetail {
+    id: i64,
+    title: String,
+    original_title: Option<String>,
+    overview: Option<String>,
+    release_date: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
+    runtime: Option<i64>,
+    imdb_id: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    #[serde(default)]
+    genres: Vec<NamedObj>,
+    #[serde(default)]
+    production_companies: Vec<NamedObj>,
+    credits: Option<Credits>,
+    external_ids: Option<ExternalIds>,
+    belongs_to_collection: Option<BelongsToCollection>,
+}
+
+#[derive(Deserialize)]
+struct TvDetail {
+    id: i64,
+    name: String,
+    original_name: Option<String>,
+    overview: Option<String>,
+    first_air_date: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
+    #[serde(default)]
+    episode_run_time: Vec<i64>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    #[serde(default)]
+    genres: Vec<NamedObj>,
+    #[serde(default)]
+    networks: Vec<NamedObj>,
+    credits: Option<Credits>,
+    external_ids: Option<ExternalIds>,
+}
+
+#[derive(Deserialize)]
+struct TvSeasonDetail {
+    name: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    #[serde(default)]
+    episodes: Vec<TvEpisodeItem>,
+}
+
+#[derive(Deserialize)]
+struct TvEpisodeItem {
+    episode_number: i32,
+    name: Option<String>,
+    overview: Option<String>,
+    air_date: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
+    runtime: Option<i64>,
+    still_path: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levenshtein_handles_cjk_and_ascii() {
+        assert_eq!(levenshtein_distance("inception", "inception"), 0);
+        assert_eq!(levenshtein_distance("inception", "inceptions"), 1);
+        assert_eq!(levenshtein_distance("盗梦空间", "盗梦空间2"), 1);
+    }
+
+    #[test]
+    fn image_picker_prefers_no_lang_backdrop_and_localized_poster() {
+        let backdrops = vec![
+            ImageItem { file_path: "/en.jpg".into(), iso_639_1: Some("en".into()), vote_average: Some(9.0), vote_count: Some(100) },
+            ImageItem { file_path: "/clean.jpg".into(), iso_639_1: None, vote_average: Some(6.0), vote_count: Some(20) },
+        ];
+        assert_eq!(pick_best_image(&backdrops, "zh", 0.3, true).as_deref(), Some("/clean.jpg"));
+
+        let posters = vec![
+            ImageItem { file_path: "/en.jpg".into(), iso_639_1: Some("en".into()), vote_average: Some(8.0), vote_count: Some(100) },
+            ImageItem { file_path: "/zh.jpg".into(), iso_639_1: Some("zh".into()), vote_average: Some(7.0), vote_count: Some(50) },
+        ];
+        assert_eq!(pick_best_image(&posters, "zh", 0.3, false).as_deref(), Some("/zh.jpg"));
+    }
+
+    #[test]
+    fn bilingual_query_variants_split_mixed_titles() {
+        assert_eq!(
+            build_bilingual_query_variants("哪吒Nezha Birth of the Demon Child"),
+            vec![
+                "哪吒Nezha Birth of the Demon Child",
+                "哪吒",
+                "Nezha Birth of the Demon Child",
+            ]
+        );
+        assert_eq!(
+            build_bilingual_query_variants("流浪地球2 The Wandering Earth II"),
+            vec![
+                "流浪地球2 The Wandering Earth II",
+                "流浪地球2",
+                "The Wandering Earth II",
+            ]
+        );
+        assert_eq!(
+            build_bilingual_query_variants("Interstellar"),
+            vec!["Interstellar"]
+        );
+        assert_eq!(
+            build_bilingual_query_variants("肖申克的救赎"),
+            vec!["肖申克的救赎"]
+        );
+    }
+}

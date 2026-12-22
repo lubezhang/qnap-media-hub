@@ -1,0 +1,221 @@
+use rusqlite::{params, Connection};
+
+use crate::db::now_iso;
+
+pub const LATEST_SCHEMA_VERSION: i32 = 3;
+
+pub fn run_migrations(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version    INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );",
+    )
+    .map_err(|e| format!("创建 schema_migrations 表失败: {e}"))?;
+
+    let has_v1: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_v1 == 0 {
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![now_iso()],
+        )
+        .map_err(|e| format!("记录 schema v1 失败: {e}"))?;
+    }
+
+    let current_version: i32 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 1) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+
+    if current_version < 2 {
+        migrate_v2(conn)?;
+    }
+    if current_version < 3 {
+        migrate_v3(conn)?;
+    }
+    Ok(())
+}
+
+fn migrate_v2(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 v2 迁移事务失败: {e}"))?;
+
+    tx.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS user_library_permissions (
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, library_id)
+);
+
+CREATE TABLE IF NOT EXISTS collections (
+    id                 TEXT PRIMARY KEY,
+    library_id         TEXT REFERENCES libraries(id) ON DELETE CASCADE,
+    name               TEXT NOT NULL,
+    sort_name          TEXT NOT NULL,
+    overview           TEXT,
+    tmdb_collection_id TEXT,
+    poster_path        TEXT,
+    is_manual          INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collection_items (
+    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    item_id       TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    sort_order    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (collection_id, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id            TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name          TEXT NOT NULL,
+    summary       TEXT,
+    playlist_type TEXT NOT NULL DEFAULT 'video',
+    is_public     INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    item_id     TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    position    INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS playback_history (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id              TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    item_id              TEXT NOT NULL,
+    client_name          TEXT,
+    device_name          TEXT,
+    protocol             TEXT NOT NULL DEFAULT 'jellyfin',
+    play_method          TEXT NOT NULL DEFAULT 'DirectPlay',
+    bytes_sent           INTEGER NOT NULL DEFAULT 0,
+    duration_watched_sec INTEGER NOT NULL DEFAULT 0,
+    started_at           TEXT NOT NULL,
+    stopped_at           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_lib_perm_user ON user_library_permissions(user_id);
+CREATE INDEX IF NOT EXISTS idx_collections_library ON collections(library_id);
+CREATE INDEX IF NOT EXISTS idx_collection_items_item ON collection_items(item_id);
+CREATE INDEX IF NOT EXISTS idx_playlists_owner ON playlists(owner_user_id);
+CREATE INDEX IF NOT EXISTS idx_playback_history_user_time ON playback_history(user_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_playback_history_item ON playback_history(item_id);
+"#,
+    )
+    .map_err(|e| format!("执行 v2 迁移建表失败: {e}"))?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v2 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v2 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+fn migrate_v3(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 v3 迁移事务失败: {e}"))?;
+
+    // media_files 增量列
+    for (col, ddl) in [
+        ("duration_ms", "INTEGER"),
+        ("bitrate", "INTEGER"),
+        ("video_codec", "TEXT"),
+        ("audio_codec", "TEXT"),
+        ("width", "INTEGER"),
+        ("height", "INTEGER"),
+        ("chapters_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("probed_at", "TEXT"),
+    ] {
+        add_column_if_missing(&tx, "media_files", col, ddl)?;
+    }
+
+    // media_streams 增量列
+    for (col, ddl) in [
+        ("profile", "TEXT"),
+        ("color_transfer", "TEXT"),
+        ("color_primaries", "TEXT"),
+        ("channel_layout", "TEXT"),
+        ("codec_long_name", "TEXT"),
+    ] {
+        add_column_if_missing(&tx, "media_streams", col, ddl)?;
+    }
+
+    // access_tokens 增量列
+    add_column_if_missing(
+        &tx,
+        "access_tokens",
+        "protocol",
+        "TEXT NOT NULL DEFAULT 'jellyfin'",
+    )?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v3 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v3 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&pragma)
+        .map_err(|e| format!("查询表结构失败 {table}: {e}"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("读取表结构失败 {table}: {e}"))?;
+    for c in cols.flatten() {
+        if c.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ddl: &str,
+) -> Result<(), String> {
+    if column_exists(conn, table, column)? {
+        return Ok(());
+    }
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}");
+    conn.execute(&sql, [])
+        .map_err(|e| format!("执行 ALTER TABLE 失败 ({table}.{column}): {e}"))?;
+    Ok(())
+}
+
+pub fn current_version(conn: &Connection) -> i32 {
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}

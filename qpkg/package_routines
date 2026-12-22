@@ -1,0 +1,41 @@
+#!/bin/sh
+# QNAP QDK package lifecycle hooks for QnapInfuse
+# 原则：升级与重装绝不删除 ${SYS_QPKG_DIR}/data 用户数据目录
+
+pkg_pre_install() {
+  /sbin/log_tool -t 0 -a "[QnapInfuse] Preparing installation / upgrade..." 2>/dev/null || true
+  # 仅清理旧版本二进制临时残余，保留 data/
+  return 0
+}
+
+pkg_post_install() {
+  QPKG_INSTALL_DIR=$(/sbin/getcfg -f /etc/config/qpkg.conf QnapInfuse Install_Path)
+  if [ -z "$QPKG_INSTALL_DIR" ]; then
+    QPKG_INSTALL_DIR="$SYS_QPKG_DIR"
+  fi
+
+  # 初始化持久化数据目录（升级时 mkdir -p 保留原有数据）
+  /bin/mkdir -p \
+    "$QPKG_INSTALL_DIR/data/db" \
+    "$QPKG_INSTALL_DIR/data/cache/images" \
+    "$QPKG_INSTALL_DIR/data/logs" \
+    "$QPKG_INSTALL_DIR/data/tmp"
+
+  /bin/chown -R 0:0 "$QPKG_INSTALL_DIR/data/tmp" 2>/dev/null || true
+  /bin/chmod 755 "$QPKG_INSTALL_DIR/qnap-infuse" "$QPKG_INSTALL_DIR/QnapInfuse.sh" 2>/dev/null || true
+
+  # 安装后自动启用并启动服务
+  SYS_QPKG_SERVICE_ENABLED="TRUE"
+  /sbin/log_tool -t 0 -a "[QnapInfuse] Installation completed at $QPKG_INSTALL_DIR" 2>/dev/null || true
+  return 0
+}
+
+PKG_PRE_REMOVE="{
+  QPKG_INSTALL_DIR=\$(/sbin/getcfg -f /etc/config/qpkg.conf QnapInfuse Install_Path)
+  if [ -n \"\$QPKG_INSTALL_DIR\" ] && [ -x \"\$QPKG_INSTALL_DIR/QnapInfuse.sh\" ]; then
+    \"\$QPKG_INSTALL_DIR/QnapInfuse.sh\" stop >/dev/null 2>&1 || true
+  fi
+  if /bin/mount | /bin/grep -q '/share/QnapInfuseData/data'; then
+    /bin/umount -f '/share/QnapInfuseData/data' >/dev/null 2>&1 || true
+  fi
+}"
