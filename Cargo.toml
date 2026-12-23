@@ -19,7 +19,6 @@ regex = "1"
 walkdir = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
 sha2 = "0.10"
-hmac = "0.12"
 pbkdf2 = { version = "0.12", features = ["simple"] }
 hex = "0.4"
 rand = "0.8"

@@ -1290,7 +1290,6 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
- "hmac",
  "http",
  "image",
  "mime_guess",

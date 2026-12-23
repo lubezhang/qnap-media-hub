@@ -72,10 +72,6 @@ pub fn spawn_gdm_responder(config: Arc<AppConfig>, db: Database) {
     });
 }
 
-pub fn build_gdm_response(config: &AppConfig) -> String {
-    build_gdm_response_with_name(config, &config.server_name)
-}
-
 pub fn build_gdm_response_with_name(config: &AppConfig, server_name: &str) -> String {
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)

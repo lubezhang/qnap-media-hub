@@ -16,7 +16,7 @@ use crate::core::plex_agent::PlexAgentClient;
 use crate::core::public_meta::PublicMetadataClient;
 use crate::core::scanner;
 use crate::core::tmdb::TmdbClient;
-use crate::db::{AppSettings, ChapterEntry, ItemQuery, MediaItemRecord, UserRecord};
+use crate::db::{AppSettings, ItemQuery, MediaItemRecord, UserRecord};
 
 fn user_summary(u: &UserRecord, lib_ids: Vec<String>) -> Value {
     json!({
@@ -26,10 +26,6 @@ fn user_summary(u: &UserRecord, lib_ids: Vec<String>) -> Value {
         "created_at": u.created_at,
         "library_ids": lib_ids
     })
-}
-
-fn enrich_item(state: &AppState, user_id: &str, item: &MediaItemRecord) -> Value {
-    crate::api::admin_media::enrich_item_full(state, user_id, item)
 }
 
 fn enrich_items_batch(state: &AppState, user_id: &str, items: &[MediaItemRecord]) -> Vec<Value> {
@@ -500,96 +496,6 @@ pub async fn list_media(
         }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
-}
-
-pub async fn get_media_detail(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let user = match require_user(&state, &headers, &query) {
-        Ok(u) => u,
-        Err(r) => return r,
-    };
-    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
-        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
-    };
-    if !acl::can_access_library(&state.db, &user, &item.library_id).unwrap_or(false) {
-        return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
-    }
-    let ud = state
-        .db
-        .get_user_item_data(&user.id, &item.id)
-        .unwrap_or_default();
-    let files_raw = state
-        .db
-        .list_media_files_for_item(&item.id)
-        .unwrap_or_default();
-    let mut files_out = Vec::new();
-    for f in files_raw {
-        let streams = state.db.list_streams_for_file(&f.id).unwrap_or_default();
-        let subs = state.db.list_subtitles_for_file(&f.id).unwrap_or_default();
-        let chapters: Vec<ChapterEntry> =
-            serde_json::from_str(&f.chapters_json).unwrap_or_default();
-        files_out.push(json!({
-            "id": f.id,
-            "path": f.path,
-            "size": f.size,
-            "container": f.container,
-            "version_label": f.version_label,
-            "probe_status": f.probe_status,
-            "duration_ms": f.duration_ms,
-            "bitrate": f.bitrate,
-            "video_codec": f.video_codec,
-            "audio_codec": f.audio_codec,
-            "width": f.width,
-            "height": f.height,
-            "probed_at": f.probed_at,
-            "streams": streams,
-            "subtitles": subs,
-            "chapters": chapters
-        }));
-    }
-    let collections = state
-        .db
-        .list_collections_for_item(&item.id)
-        .unwrap_or_default();
-    let mut seasons_out = Vec::new();
-    if item.item_type == "Series" {
-        let sq = ItemQuery {
-            series_id: Some(item.id.clone()),
-            item_types: vec!["Season".to_string()],
-            sort_by: Some("IndexNumber".to_string()),
-            limit: 100,
-            ..Default::default()
-        };
-        let (seasons, _) = state.db.query_items(&user.id, &sq).unwrap_or_default();
-        for s in seasons {
-            let eq = ItemQuery {
-                series_id: Some(item.id.clone()),
-                parent_id: Some(s.id.clone()),
-                item_types: vec!["Episode".to_string()],
-                sort_by: Some("IndexNumber".to_string()),
-                limit: 500,
-                ..Default::default()
-            };
-            let (eps, _) = state.db.query_items(&user.id, &eq).unwrap_or_default();
-            seasons_out.push(json!({
-                "season": s,
-                "episodes": enrich_items_batch(&state, &user.id, &eps)
-            }));
-        }
-    }
-
-    Json(json!({
-        "item": enrich_item(&state, &user.id, &item),
-        "user_data": ud,
-        "files": files_out,
-        "collections": collections,
-        "seasons": seasons_out
-    }))
-    .into_response()
 }
 
 pub async fn probe_media(

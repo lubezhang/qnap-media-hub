@@ -11,21 +11,6 @@ impl Database {
         paths: &[String],
         prefer_nfo: bool,
     ) -> Result<LibraryRecord, String> {
-        self.create_library_ext(name, collection_type, paths, prefer_nfo, false, None, true, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_library_ext(
-        &self,
-        name: &str,
-        collection_type: &str,
-        paths: &[String],
-        prefer_nfo: bool,
-        enable_watch: bool,
-        language: Option<&str>,
-        auto_collections: bool,
-        hidden_from_home: bool,
-    ) -> Result<LibraryRecord, String> {
         let default_agent = if collection_type.eq_ignore_ascii_case("other")
             || collection_type.eq_ignore_ascii_case("homevideos")
         {
@@ -38,10 +23,10 @@ impl Database {
             collection_type,
             paths,
             prefer_nfo,
-            enable_watch,
-            language,
-            auto_collections,
-            hidden_from_home,
+            false,
+            None,
+            true,
+            false,
             default_agent,
             &LibraryAgentPrefs::default(),
         )
@@ -155,60 +140,6 @@ impl Database {
         )
         .optional()
         .map_err(|e| e.to_string())
-    }
-
-    pub fn update_library(
-        &self,
-        id: &str,
-        name: &str,
-        paths: &[String],
-        prefer_nfo: bool,
-        enable_watch: bool,
-    ) -> Result<Option<LibraryRecord>, String> {
-        let existing = self.get_library(id)?;
-        let Some(lib) = existing else {
-            return Ok(None);
-        };
-        self.update_library_ext(
-            id,
-            name,
-            paths,
-            prefer_nfo,
-            enable_watch,
-            lib.language.as_deref(),
-            lib.auto_collections,
-            lib.hidden_from_home,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_library_ext(
-        &self,
-        id: &str,
-        name: &str,
-        paths: &[String],
-        prefer_nfo: bool,
-        enable_watch: bool,
-        language: Option<&str>,
-        auto_collections: bool,
-        hidden_from_home: bool,
-    ) -> Result<Option<LibraryRecord>, String> {
-        let existing = self.get_library(id)?;
-        let Some(lib) = existing else {
-            return Ok(None);
-        };
-        self.update_library_full(
-            id,
-            name,
-            paths,
-            prefer_nfo,
-            enable_watch,
-            language,
-            auto_collections,
-            hidden_from_home,
-            &lib.agent,
-            &lib.agent_prefs,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]

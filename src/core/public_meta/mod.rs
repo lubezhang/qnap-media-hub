@@ -104,11 +104,6 @@ impl PublicMetadataClient {
         }
     }
 
-    pub fn with_commons_base(mut self, commons_base: &str) -> Self {
-        self.commons_base = commons_base.trim_end_matches('/').to_string();
-        self
-    }
-
     pub fn with_bangumi_base(mut self, bangumi_base: &str) -> Self {
         self.bangumi_base = bangumi_base.trim_end_matches('/').to_string();
         self

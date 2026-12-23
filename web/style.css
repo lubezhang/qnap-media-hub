@@ -728,8 +728,6 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 .modal-head h3 { margin: 0; }
 .modal-card form { display: flex; flex-direction: column; gap: 12px; }
 
-.detail-modal { max-width: 900px; padding: 0; overflow: hidden; }
-.detail-scroll { max-height: 92vh; overflow-y: auto; }
 .detail-hero {
   position: relative;
   min-height: 280px;

@@ -362,10 +362,6 @@ pub fn discover_series_images(series_dir: &Path) -> ImagePaths {
     }
 }
 
-pub fn discover_season_images(series_dir: &Path, season_number: i32) -> ImagePaths {
-    discover_season_images_with_dir(series_dir, None, season_number)
-}
-
 pub fn discover_season_images_with_dir(
     series_dir: &Path,
     season_dir: Option<&Path>,

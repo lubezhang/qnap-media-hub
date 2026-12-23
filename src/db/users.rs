@@ -158,10 +158,6 @@ impl Database {
         Ok(token)
     }
 
-    pub fn list_user_tokens(&self, user_id: &str) -> Result<Vec<TokenRecord>, String> {
-        self.list_all_tokens(Some(user_id))
-    }
-
     pub fn list_all_tokens(&self, user_id_filter: Option<&str>) -> Result<Vec<TokenRecord>, String> {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         let map_row = |r: &Row| -> rusqlite::Result<TokenRecord> {
@@ -234,13 +230,6 @@ impl Database {
             .map_err(|e| e.to_string())?
         };
         Ok(changed > 0)
-    }
-
-    pub fn revoke_token(&self, token: &str) -> Result<(), String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute("DELETE FROM access_tokens WHERE token = ?1", params![token])
-            .map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     pub fn get_user_by_token(&self, token: &str) -> Result<Option<UserRecord>, String> {

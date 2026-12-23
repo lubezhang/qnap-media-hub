@@ -25,10 +25,6 @@ pub use maintenance::*;
 pub(super) const TICKS_PER_MINUTE: i64 = 60 * 10_000_000;
 pub(super) const TICKS_PER_MS: i64 = 10_000;
 
-pub async fn scan_all_libraries(db: &Database, paths: &AppPaths) -> Result<ScanJobRecord, String> {
-    scan_all_libraries_with_probe(db, paths, None, None).await
-}
-
 pub async fn scan_all_libraries_with_probe(
     db: &Database,
     paths: &AppPaths,
@@ -91,14 +87,6 @@ pub async fn scan_all_libraries_with_probe(
             finished_at: Some(now_iso()),
             error_message: None,
         }))
-}
-
-pub async fn scan_library(
-    db: &Database,
-    paths: &AppPaths,
-    library_id: &str,
-) -> Result<ScanJobRecord, String> {
-    scan_library_with_probe(db, paths, library_id, None, None).await
 }
 
 pub async fn scan_library_with_probe(

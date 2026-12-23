@@ -346,14 +346,6 @@ impl Database {
         Ok((items, total))
     }
 
-    pub fn get_latest_items(
-        &self,
-        parent_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<MediaItemRecord>, String> {
-        self.get_latest_items_for_libs(parent_id, None, limit)
-    }
-
     pub fn get_latest_items_for_libs(
         &self,
         parent_id: Option<&str>,
@@ -397,14 +389,6 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    pub fn get_resume_items(
-        &self,
-        user_id: &str,
-        limit: usize,
-    ) -> Result<(Vec<MediaItemRecord>, i64), String> {
-        self.get_resume_items_for_libs(user_id, None, limit)
-    }
-
     pub fn get_resume_items_for_libs(
         &self,
         user_id: &str,
@@ -445,15 +429,6 @@ impl Database {
         let items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         let total = items.len() as i64;
         Ok((items, total))
-    }
-
-    pub fn get_next_up_items(
-        &self,
-        user_id: &str,
-        series_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<MediaItemRecord>, String> {
-        self.get_next_up_items_for_libs(user_id, series_id, None, limit)
     }
 
     pub fn get_next_up_items_for_libs(
@@ -1286,31 +1261,6 @@ impl Database {
             out.push((ep, files));
         }
         Ok(out)
-    }
-
-    pub fn count_unwatched_episodes_in_tree(
-        &self,
-        user_id: &str,
-        item_id: &str,
-        item_type: &str,
-    ) -> Result<(i64, i64), String> {
-        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
-        let cond = if item_type == "Series" {
-            "m.series_id = ?1"
-        } else {
-            "m.parent_id = ?1"
-        };
-        let sql = format!(
-            "SELECT COUNT(*),
-                    SUM(CASE WHEN COALESCE(u.played, 0) = 0 THEN 1 ELSE 0 END)
-             FROM media_items m
-             LEFT JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?2
-             WHERE {cond} AND m.item_type = 'Episode' AND m.trashed_at IS NULL"
-        );
-        conn.query_row(&sql, params![item_id, user_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))
-        })
-        .map_err(|e| e.to_string())
     }
 
     // ---------- Batch Loaders (Eliminate N+1 Queries) ----------

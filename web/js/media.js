@@ -264,29 +264,7 @@
     await reload();
   }
 
-  function buildTechBadges(file) {
-    if (!file) return '';
-    const badges = [];
-    const streams = file.streams || [];
-    const vs = streams.find((s) => s.stream_type === 'Video');
-    const aus = streams.find((s) => s.stream_type === 'Audio');
-    const h = vs?.height || file.height;
-    if (h >= 2160) badges.push('<span class="badge accent">4K</span>');
-    else if (h >= 1080) badges.push('<span class="badge">1080p</span>');
-    else if (h >= 720) badges.push('<span class="badge">720p</span>');
-    if (vs?.video_range && vs.video_range !== 'SDR') badges.push(`<span class="badge accent">${escapeHtml(vs.video_range)}</span>`);
-    if (vs?.codec || file.video_codec) badges.push(`<span class="badge">${escapeHtml((vs?.codec || file.video_codec).toUpperCase())}</span>`);
-    if (aus?.codec || file.audio_codec) {
-      const ch = aus?.channels === 8 ? ' 7.1' : aus?.channels === 6 ? ' 5.1' : aus?.channels === 2 ? ' 2.0' : '';
-      badges.push(`<span class="badge">${escapeHtml((aus?.codec || file.audio_codec).toUpperCase() + ch)}</span>`);
-    }
-    if (file.container) badges.push(`<span class="badge">${escapeHtml(file.container.toUpperCase())}</span>`);
-    badges.push(`<span class="badge ${file.probe_status === 'probed' ? 'ok' : ''}">${file.probe_status === 'probed' ? 'ffprobe 精确探测' : '轻量解析'}</span>`);
-    return badges.join('');
-  }
-
   async function openDetail(itemId) {
-    $('#detail-modal')?.classList.add('hidden');
     window.QnapApp.navigate(`#!/item/${encodeURIComponent(itemId)}`);
   }
 
