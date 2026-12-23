@@ -1,7 +1,6 @@
 pub mod events;
 pub mod gdm;
 pub mod log_capture;
-pub mod metadata_proxy;
 pub mod nfo;
 pub mod parser;
 pub mod plex_agent;

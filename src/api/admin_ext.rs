@@ -1150,25 +1150,7 @@ pub async fn test_agent(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "无法初始化 HTTP 客户端");
     };
 
-    let (provider, test_url) = if target == "proxy"
-        || (target.is_empty() && !settings.metadata_proxy_url.trim().is_empty())
-    {
-        if settings.metadata_proxy_url.trim().is_empty() {
-            return Json(json!({
-                "ok": false,
-                "provider": "metadata_proxy",
-                "message": "未配置元数据代理地址"
-            }))
-            .into_response();
-        }
-        (
-            "metadata_proxy",
-            format!(
-                "{}/health",
-                settings.metadata_proxy_url.trim().trim_end_matches('/')
-            ),
-        )
-    } else if target == "tmdb"
+    let (provider, test_url) = if target == "tmdb"
         || (target.is_empty() && !settings.tmdb_api_key.trim().is_empty())
     {
         if settings.tmdb_api_key.trim().is_empty() {

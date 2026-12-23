@@ -8,8 +8,7 @@
 qnap-infuse/
 ├── src/                    # Rust 服务端核心（api/、auth/、core/、db/、config.rs、web.rs）
 ├── web/                    # 内嵌 Web 管理控制台（rust-embed 编译进单二进制）
-├── tests/                  # 端到端集成测试（infuse_e2e.rs、plex_e2e.rs、scraper_e2e.rs）
-├── proxy/                  # 自建元数据代签代理部署包（Cloudflare Worker + Dockerfile/Compose）
+├── tests/                  # 端到端集成测试（infuse_e2e.rs、plex_e2e.rs、scraper_e2e.rs、plex_scraper_e2e.rs）
 ├── qpkg/                   # QNAP ARM64 QDK v2 打包模板（qpkg.cfg、package_routines、shared/、icons/）
 ├── scripts/                # 容器化 ARM64 musl 编译与 QPKG 一键构建脚本
 ├── docs/                   # 架构设计、QPKG 发布、开发规范与需求专题文档
@@ -53,4 +52,4 @@ sh -n qpkg/shared/QnapInfuse.sh && sh -n qpkg/package_routines && bash -n script
 
 - **架构与发布**：[系统架构设计](docs/architecture/system-architecture.md) · [QNAP QPKG 打包与发布](docs/architecture/qpkg-release.md)
 - **开发规范**：[AGENTS.md](AGENTS.md) · [开发规范与作业指南](docs/dev/dev-guide.md) · [CHANGELOG.md](CHANGELOG.md)
-- **需求文档**：[Plex ARM64 QPKG 静态分析](docs/requirements/2026-12-20-plex-qpkg-study/qpkg-analysis.md) · [Plex 全量管理页面复刻](docs/requirements/2026-12-22-plex-admin-replica/replica-design.md) · [Plex 刮削逻辑提取与集成](docs/requirements/2026-12-21-plex-scraper-study/scraper-analysis.md) · [自建元数据代理部署指南](docs/requirements/2026-12-22-metadata-proxy/proxy-guide.md) · [v1.0 影音核心增强版设计](docs/requirements/2026-12-21-plex-core-replica/replica-design.md) · [v1.0 分阶段实施计划](docs/requirements/2026-12-21-plex-core-replica/replica-plan.md)
+- **需求文档**：[Plex ARM64 QPKG 静态分析](docs/requirements/2026-12-20-plex-qpkg-study/qpkg-analysis.md) · [Plex 全量管理页面复刻](docs/requirements/2026-12-22-plex-admin-replica/replica-design.md) · [Plex 刮削逻辑提取与集成](docs/requirements/2026-12-21-plex-scraper-study/scraper-analysis.md) · [Plex 默认刮削服务迁移](docs/requirements/2026-12-22-plex-default-scraper/scraper-design.md) · [v1.0 影音核心增强版设计](docs/requirements/2026-12-21-plex-core-replica/replica-design.md) · [v1.0 分阶段实施计划](docs/requirements/2026-12-21-plex-core-replica/replica-plan.md)

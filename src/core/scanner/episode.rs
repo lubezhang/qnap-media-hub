@@ -1,0 +1,709 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::config::AppPaths;
+use crate::core::plex_agent::{parse_plex_id, PlexAgentClient};
+use crate::core::plexmatch::PlexMatchHints;
+use crate::core::probe::ProbeManager;
+use crate::core::public_meta::PublicMetadataClient;
+use crate::core::tmdb::{TmdbClient, TmdbSeasonMetadata};
+use crate::core::{nfo, parser};
+use crate::db::{now_iso, stable_id, Database, LibraryRecord, MediaFileRecord, MediaItemRecord};
+
+use super::{build_streams_with_optional_probe, file_stat, TICKS_PER_MINUTE, TICKS_PER_MS};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn process_episode(
+    db: &Database,
+    paths: &AppPaths,
+    lib: &LibraryRecord,
+    library_root: &Path,
+    video_path: &Path,
+    allow_local_assets: bool,
+    plex_agent: Option<&PlexAgentClient>,
+    tmdb: Option<&TmdbClient>,
+    public_meta: Option<&PublicMetadataClient>,
+    probe: Option<&ProbeManager>,
+    seen_series: &mut HashMap<String, (Option<String>, Option<String>)>,
+    season_cache: &mut HashMap<(String, i32), Option<TmdbSeasonMetadata>>,
+) -> Result<bool, String> {
+    let path_str = video_path.to_string_lossy().to_string();
+    let (size, mtime_ms, fingerprint) = file_stat(video_path)?;
+    let seen_at = now_iso();
+
+    if let Some(existing) = db.get_media_file_by_path(&path_str)? {
+        if existing.fingerprint == fingerprint {
+            db.touch_media_file_seen(&path_str, &seen_at)?;
+            return Ok(true);
+        }
+    }
+
+    let parsed = parser::parse_episode_path(library_root, video_path);
+    let rel = video_path.strip_prefix(library_root).unwrap_or(video_path);
+    let series_dir = rel
+        .components()
+        .next()
+        .map(|c| library_root.join(c.as_os_str()))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| video_path.parent().unwrap_or(library_root).to_path_buf());
+    let season_dir_opt = video_path
+        .parent()
+        .filter(|p| *p != series_dir.as_path());
+
+    let pm_hints = if let Some(sd) = season_dir_opt {
+        PlexMatchHints::load_merged(&[&series_dir, sd])
+    } else {
+        PlexMatchHints::load_merged(&[&series_dir])
+    };
+
+    let series_id = stable_id(&format!("series:{}:{}", lib.id, series_dir.to_string_lossy()));
+    let now = now_iso();
+
+    // 确保 Series 主条目存在并记录其 TMDB ID / Plex GUID（供分季/分集在线刮削使用）
+    let (series_tmdb_id, series_plex_guid): (Option<String>, Option<String>) =
+        if let Some(cached) = seen_series.get(&series_id) {
+            cached.clone()
+        } else {
+        let show_nfo = if allow_local_assets {
+            nfo::find_tvshow_nfo(&series_dir).and_then(|p| nfo::parse_nfo_file(&p))
+        } else {
+            None
+        };
+        let mut s_images = nfo::discover_series_images(&series_dir);
+        let mut s_title = pm_hints
+            .title
+            .clone()
+            .or_else(|| show_nfo.as_ref().and_then(|n| n.title.clone()))
+            .unwrap_or_else(|| parsed.series_title.clone());
+        let mut s_orig = show_nfo.as_ref().and_then(|n| n.original_title.clone());
+        let mut s_year = pm_hints
+            .year
+            .or_else(|| show_nfo.as_ref().and_then(|n| n.year))
+            .or(parsed.series_year);
+        let mut s_overview = show_nfo.as_ref().and_then(|n| n.overview.clone());
+        let mut s_premiere = show_nfo.as_ref().and_then(|n| n.premiere_date.clone());
+        let mut s_rating = show_nfo.as_ref().and_then(|n| n.rating);
+        let mut s_tmdb = pm_hints
+            .tmdb_id
+            .clone()
+            .or_else(|| show_nfo.as_ref().and_then(|n| n.tmdb_id.clone()))
+            .or_else(|| parsed.tmdb_id.clone());
+        let mut s_imdb = pm_hints
+            .imdb_id
+            .clone()
+            .or_else(|| show_nfo.as_ref().and_then(|n| n.imdb_id.clone()))
+            .or_else(|| parsed.imdb_id.clone());
+        let s_tvdb = pm_hints
+            .tvdb_id
+            .clone()
+            .or_else(|| show_nfo.as_ref().and_then(|n| n.tvdb_id.clone()))
+            .or_else(|| parsed.tvdb_id.clone());
+        let mut s_genres = show_nfo
+            .as_ref()
+            .map(|n| n.genres.clone())
+            .unwrap_or_default();
+        let mut s_studios = show_nfo
+            .as_ref()
+            .map(|n| n.studios.clone())
+            .unwrap_or_default();
+        let mut s_people = show_nfo
+            .as_ref()
+            .map(|n| n.people.clone())
+            .unwrap_or_default();
+        let mut s_plex_guid: Option<String> = None;
+        let mut s_tagline: Option<String> = show_nfo.as_ref().and_then(|n| n.tagline.clone());
+        let mut s_content_rating: Option<String> = show_nfo.as_ref().and_then(|n| n.mpaa.clone());
+        let mut s_online_filled = false;
+
+        if let Some(pa) = plex_agent {
+            let need_online = s_overview.is_none()
+                || s_images.primary.is_none()
+                || s_plex_guid.is_none()
+                || s_people.is_empty();
+            if need_online {
+                let guid_hint = s_imdb
+                    .as_deref()
+                    .map(|i| format!("imdb://{i}"))
+                    .or_else(|| {
+                        s_tvdb
+                            .as_deref()
+                            .map(|t| format!("tvdb://{t}"))
+                    })
+                    .or_else(|| {
+                        s_tmdb
+                            .as_deref()
+                            .filter(|t| t.bytes().all(|b| b.is_ascii_digit()))
+                            .map(|t| format!("tmdb://{t}"))
+                    });
+                let fname = video_path.file_name().and_then(|s| s.to_str());
+                if let Ok(Some(tm)) = pa
+                    .search_and_fetch_tv(&s_title, s_year, guid_hint.as_deref(), fname)
+                    .await
+                {
+                    s_online_filled = true;
+                    s_plex_guid = tm.plex_guid;
+                    if s_tmdb.is_none() {
+                        s_tmdb = Some(tm.tmdb_id);
+                    }
+                    if s_imdb.is_none() {
+                        s_imdb = tm.imdb_id;
+                    }
+                    if pm_hints.title.is_none()
+                        && show_nfo.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                    {
+                        s_title = tm.title;
+                    }
+                    if s_orig.is_none() || pa.prefs.use_original_title {
+                        s_orig = tm.original_title;
+                    }
+                    if s_year.is_none() {
+                        s_year = tm.year;
+                    }
+                    if s_overview.is_none() {
+                        s_overview = tm.overview;
+                    }
+                    if s_premiere.is_none() {
+                        s_premiere = tm.premiere_date;
+                    }
+                    if s_rating.is_none() {
+                        s_rating = tm.rating;
+                    }
+                    if s_tagline.is_none() {
+                        s_tagline = tm.tagline;
+                    }
+                    if s_content_rating.is_none() {
+                        s_content_rating = tm.content_rating;
+                    }
+                    if s_genres.is_empty() {
+                        s_genres = tm.genres;
+                    }
+                    if s_studios.is_empty() {
+                        s_studios = tm.studios;
+                    }
+                    if s_people.is_empty() {
+                        s_people = tm.people;
+                    }
+                    pa.cache_people_avatars(&paths.images_dir, &mut s_people)
+                        .await;
+                    pa.cache_images(
+                        &paths.images_dir,
+                        &series_id,
+                        tm.poster_path.as_deref(),
+                        tm.backdrop_path.as_deref(),
+                        tm.logo_path.as_deref(),
+                        &mut s_images,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if !s_online_filled {
+        if let Some(client) = tmdb {
+            let need_online = s_overview.is_none()
+                || s_images.primary.is_none()
+                || s_tmdb.is_none()
+                || s_people.is_empty();
+            if need_online {
+                // 级联：1) tmdb_id 2) tvdb_id /find 3) imdb_id /find 4) Levenshtein 搜索
+                let resolved_tid = if s_tmdb.is_some() {
+                    s_tmdb.clone()
+                } else if let Some(tvdb) = s_tvdb.as_deref() {
+                    client.find_tv_by_external_id(tvdb, "tvdb_id").await.ok().flatten()
+                } else if let Some(imdb) = s_imdb.as_deref() {
+                    client.find_tv_by_external_id(imdb, "imdb_id").await.ok().flatten()
+                } else {
+                    None
+                };
+
+                let fetched = if let Some(tid) = resolved_tid.as_deref() {
+                    client.fetch_tv_by_id(tid).await.ok()
+                } else {
+                    client
+                        .search_and_fetch_tv(&s_title, s_year)
+                        .await
+                        .ok()
+                        .flatten()
+                };
+
+                if let Some(tm) = fetched {
+                    if s_tmdb.is_none() {
+                        s_tmdb = Some(tm.tmdb_id);
+                    }
+                    if s_imdb.is_none() {
+                        s_imdb = tm.imdb_id;
+                    }
+                    if pm_hints.title.is_none()
+                        && show_nfo.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                    {
+                        s_title = tm.title;
+                    }
+                    if s_orig.is_none() {
+                        s_orig = tm.original_title;
+                    }
+                    if s_year.is_none() {
+                        s_year = tm.year;
+                    }
+                    if s_overview.is_none() {
+                        s_overview = tm.overview;
+                    }
+                    if s_premiere.is_none() {
+                        s_premiere = tm.premiere_date;
+                    }
+                    if s_rating.is_none() {
+                        s_rating = tm.rating;
+                    }
+                    if s_genres.is_empty() {
+                        s_genres = tm.genres;
+                    }
+                    if s_studios.is_empty() {
+                        s_studios = tm.studios;
+                    }
+                    if s_people.is_empty() {
+                        s_people = tm.people;
+                    }
+                    client
+                        .cache_people_avatars(&paths.images_dir, &mut s_people)
+                        .await;
+                    client
+                        .cache_images(
+                            &paths.images_dir,
+                            &series_id,
+                            tm.poster_path.as_deref(),
+                            tm.backdrop_path.as_deref(),
+                            &mut s_images,
+                        )
+                        .await;
+                }
+            }
+        } else if let Some(pub_client) = public_meta {
+            let need_online = s_overview.is_none()
+                || s_images.primary.is_none()
+                || s_tmdb.is_none()
+                || s_people.is_empty();
+            if need_online {
+                let resolved_id = if let Some(ref existing_tid) = s_tmdb {
+                    if existing_tid.starts_with("tvmaze:") {
+                        Some(existing_tid.clone())
+                    } else {
+                        None
+                    }
+                } else if let Some(tvdb) = s_tvdb.as_deref() {
+                    pub_client
+                        .find_tv_by_external_id(tvdb, "tvdb_id")
+                        .await
+                        .ok()
+                        .flatten()
+                } else if let Some(imdb) = s_imdb.as_deref() {
+                    pub_client
+                        .find_tv_by_external_id(imdb, "imdb_id")
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+
+                let fetched = if let Some(pid) = resolved_id.as_deref() {
+                    pub_client.fetch_tv_by_id(pid).await.ok()
+                } else {
+                    pub_client
+                        .search_and_fetch_tv(&s_title, s_year)
+                        .await
+                        .ok()
+                        .flatten()
+                };
+
+                if let Some(tm) = fetched {
+                    if s_tmdb.is_none() && tm.tmdb_id.starts_with("tvmaze:") {
+                        s_tmdb = Some(tm.tmdb_id);
+                    }
+                    if s_imdb.is_none() {
+                        s_imdb = tm.imdb_id;
+                    }
+                    if pm_hints.title.is_none()
+                        && show_nfo.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                    {
+                        s_title = tm.title;
+                    }
+                    if s_orig.is_none() {
+                        s_orig = tm.original_title;
+                    }
+                    if s_year.is_none() {
+                        s_year = tm.year;
+                    }
+                    if s_overview.is_none() {
+                        s_overview = tm.overview;
+                    }
+                    if s_premiere.is_none() {
+                        s_premiere = tm.premiere_date;
+                    }
+                    if s_rating.is_none() {
+                        s_rating = tm.rating;
+                    }
+                    if s_genres.is_empty() {
+                        s_genres = tm.genres;
+                    }
+                    if s_studios.is_empty() {
+                        s_studios = tm.studios;
+                    }
+                    if s_people.is_empty() {
+                        s_people = tm.people;
+                    }
+                    pub_client
+                        .cache_people_avatars(&paths.images_dir, &mut s_people)
+                        .await;
+                    pub_client
+                        .cache_images(
+                            &paths.images_dir,
+                            &series_id,
+                            tm.poster_path.as_deref(),
+                            tm.backdrop_path.as_deref(),
+                            &mut s_images,
+                        )
+                        .await;
+                }
+            }
+        }
+        }
+
+        db.upsert_media_item(&MediaItemRecord {
+            id: series_id.clone(),
+            library_id: lib.id.clone(),
+            parent_id: Some(lib.id.clone()),
+            series_id: None,
+            item_type: "Series".to_string(),
+            sort_title: s_title.to_ascii_lowercase(),
+            title: s_title,
+            original_title: s_orig,
+            year: s_year,
+            overview: s_overview,
+            premiere_date: s_premiere,
+            runtime_ticks: None,
+            rating: s_rating,
+            season_number: None,
+            episode_number: None,
+            tmdb_id: s_tmdb.clone(),
+            imdb_id: s_imdb,
+            plex_guid: s_plex_guid.clone(),
+            metadata_locked: false,
+            genres: s_genres,
+            people: s_people,
+            studios: s_studios,
+            image_paths: s_images,
+            trashed_at: None,
+            tagline: s_tagline,
+            content_rating: s_content_rating,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        })?;
+
+        seen_series.insert(series_id.clone(), (s_tmdb.clone(), s_plex_guid.clone()));
+        (s_tmdb, s_plex_guid)
+    };
+
+    let ep_nfo = if allow_local_assets {
+        nfo::find_episode_nfo(video_path).and_then(|p| nfo::parse_nfo_file(&p))
+    } else {
+        None
+    };
+
+    // 季/集号优先级：.plexmatch 逐集映射 > 分集 NFO > .plexmatch 季号 > 文件名解析
+    let pm_ep = pm_hints.lookup_episode(video_path);
+    let mut season_num = pm_ep
+        .and_then(|(s, _)| s)
+        .or_else(|| ep_nfo.as_ref().and_then(|n| n.season))
+        .or(pm_hints.season)
+        .unwrap_or(parsed.season_number);
+    let mut ep_num = pm_ep
+        .map(|(_, e)| e)
+        .or_else(|| ep_nfo.as_ref().and_then(|n| n.episode))
+        .unwrap_or(parsed.episode_number);
+
+    // 按需在线拉取整季数据（Plex 默认刮削服务 → TMDB → TVMaze 零 Key 源，带单次扫描缓存）
+    let mut tmdb_season_meta: Option<&TmdbSeasonMetadata> = None;
+    let mut season_from_plex = false;
+    if let (Some(pa), Some(pguid)) = (plex_agent, series_plex_guid.as_deref()) {
+        if let Some((_, skey)) = parse_plex_id(pguid) {
+            let fetch_season_no = if parsed.air_date.is_some() && season_num >= 1900 {
+                1
+            } else {
+                season_num
+            };
+            let key = (format!("plex:{skey}"), fetch_season_no);
+            if !season_cache.contains_key(&key) {
+                let fetched = pa.fetch_tv_season(&skey, fetch_season_no).await.ok();
+                season_cache.insert(key.clone(), fetched);
+            }
+            tmdb_season_meta = season_cache.get(&key).and_then(|o| o.as_ref());
+            if tmdb_season_meta.is_some() {
+                season_from_plex = true;
+            }
+        }
+    }
+    if tmdb_season_meta.is_none() {
+        if let (Some(client), Some(tid)) = (tmdb, series_tmdb_id.as_deref()) {
+            let fetch_season_no = if parsed.air_date.is_some() && season_num >= 1900 {
+                1
+            } else {
+                season_num
+            };
+            let key = (tid.to_string(), fetch_season_no);
+            if !season_cache.contains_key(&key) {
+                let fetched = client.fetch_tv_season(tid, fetch_season_no).await.ok();
+                season_cache.insert(key.clone(), fetched);
+            }
+            tmdb_season_meta = season_cache.get(&key).and_then(|o| o.as_ref());
+        } else if let (Some(pub_client), Some(tid)) = (public_meta, series_tmdb_id.as_deref()) {
+            if tid.starts_with("tvmaze:") {
+                let fetch_season_no = if parsed.air_date.is_some() && season_num >= 1900 {
+                    1
+                } else {
+                    season_num
+                };
+                let key = (tid.to_string(), fetch_season_no);
+                if !season_cache.contains_key(&key) {
+                    let fetched = pub_client.fetch_tv_season(tid, fetch_season_no).await.ok();
+                    season_cache.insert(key.clone(), fetched);
+                }
+                tmdb_season_meta = season_cache.get(&key).and_then(|o| o.as_ref());
+            }
+        }
+    }
+
+    // 匹配 TMDB 单集（日期剧按 air_date 匹配，常规剧按 episode_number 匹配）
+    let matched_tmdb_ep = tmdb_season_meta.and_then(|sm| {
+        if let Some(ref ad) = parsed.air_date {
+            if let Some(ep) = sm.episodes.iter().find(|e| e.air_date.as_deref() == Some(ad.as_str())) {
+                season_num = sm.season_number;
+                ep_num = ep.episode_number;
+                return Some(ep);
+            }
+        }
+        sm.episodes.iter().find(|e| e.episode_number == ep_num)
+    });
+
+    let season_id = stable_id(&format!("season:{series_id}:{season_num}"));
+    let season_nfo = if allow_local_assets {
+        nfo::find_season_nfo(&series_dir, season_dir_opt, season_num)
+            .and_then(|p| nfo::parse_nfo_file(&p))
+    } else {
+        None
+    };
+    let mut season_imgs =
+        nfo::discover_season_images_with_dir(&series_dir, season_dir_opt, season_num);
+    if season_from_plex {
+        if let (Some(pa), Some(sm)) = (plex_agent, tmdb_season_meta) {
+            if let Some(ref pp) = sm.poster_path {
+                pa.cache_still_image(&paths.images_dir, &season_id, pp, &mut season_imgs)
+                    .await;
+            }
+        }
+    } else if let (Some(client), Some(sm)) = (tmdb, tmdb_season_meta) {
+        if let Some(ref pp) = sm.poster_path {
+            client
+                .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
+                .await;
+        }
+    } else if let (Some(pub_client), Some(sm)) = (public_meta, tmdb_season_meta) {
+        if let Some(ref pp) = sm.poster_path {
+            pub_client
+                .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
+                .await;
+        }
+    }
+    let season_title = season_nfo
+        .as_ref()
+        .and_then(|n| n.title.clone())
+        .or_else(|| tmdb_season_meta.and_then(|s| s.name.clone()))
+        .unwrap_or_else(|| {
+            if season_num == 0 {
+                "特别篇".to_string()
+            } else {
+                format!("第 {season_num} 季")
+            }
+        });
+    let season_overview = season_nfo
+        .as_ref()
+        .and_then(|n| n.overview.clone())
+        .or_else(|| tmdb_season_meta.and_then(|s| s.overview.clone()));
+
+    db.upsert_media_item(&MediaItemRecord {
+        id: season_id.clone(),
+        library_id: lib.id.clone(),
+        parent_id: Some(series_id.clone()),
+        series_id: Some(series_id.clone()),
+        item_type: "Season".to_string(),
+        title: season_title,
+        original_title: None,
+        sort_title: format!("{season_num:04}"),
+        year: None,
+        overview: season_overview,
+        premiere_date: None,
+        runtime_ticks: None,
+        rating: None,
+        season_number: Some(season_num),
+        episode_number: None,
+        tmdb_id: None,
+        imdb_id: None,
+        plex_guid: None,
+        metadata_locked: false,
+        genres: vec![],
+        people: vec![],
+        studios: vec![],
+        image_paths: season_imgs,
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec![],
+        labels: vec![],
+        item_prefs: serde_json::json!({}),
+        date_added: now.clone(),
+        updated_at: now.clone(),
+    })?;
+
+    let ep_id = stable_id(&format!("ep:{path_str}"));
+    let mut ep_images = nfo::discover_episode_images(video_path);
+    if season_from_plex {
+        if let (Some(pa), Some(tep)) = (plex_agent, matched_tmdb_ep) {
+            if let Some(ref sp) = tep.still_path {
+                pa.cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)
+                    .await;
+            }
+        }
+    } else if let (Some(client), Some(tep)) = (tmdb, matched_tmdb_ep) {
+        if let Some(ref sp) = tep.still_path {
+            client
+                .cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)
+                .await;
+        }
+    } else if let (Some(pub_client), Some(tep)) = (public_meta, matched_tmdb_ep) {
+        if let Some(ref sp) = tep.still_path {
+            pub_client
+                .cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)
+                .await;
+        }
+    }
+
+    let ep_title = ep_nfo
+        .as_ref()
+        .and_then(|n| n.title.clone())
+        .or_else(|| matched_tmdb_ep.and_then(|e| e.name.clone()))
+        .or(parsed.episode_title)
+        .unwrap_or_else(|| format!("第 {ep_num} 集"));
+    let ep_overview = ep_nfo
+        .as_ref()
+        .and_then(|n| n.overview.clone())
+        .or_else(|| matched_tmdb_ep.and_then(|e| e.overview.clone()));
+    let ep_premiere = ep_nfo
+        .as_ref()
+        .and_then(|n| n.premiere_date.clone())
+        .or_else(|| matched_tmdb_ep.and_then(|e| e.air_date.clone()))
+        .or(parsed.air_date);
+    let ep_rating = ep_nfo
+        .as_ref()
+        .and_then(|n| n.rating)
+        .or_else(|| matched_tmdb_ep.and_then(|e| e.rating));
+    let ep_runtime = ep_nfo
+        .as_ref()
+        .and_then(|n| n.runtime_minutes)
+        .or_else(|| matched_tmdb_ep.and_then(|e| e.runtime_minutes))
+        .map(|m| m * TICKS_PER_MINUTE);
+
+    db.upsert_media_item(&MediaItemRecord {
+        id: ep_id.clone(),
+        library_id: lib.id.clone(),
+        parent_id: Some(season_id),
+        series_id: Some(series_id),
+        item_type: "Episode".to_string(),
+        title: ep_title,
+        original_title: None,
+        sort_title: format!("{season_num:04}-{ep_num:04}"),
+        year: ep_nfo.as_ref().and_then(|n| n.year),
+        overview: ep_overview,
+        premiere_date: ep_premiere,
+        runtime_ticks: ep_runtime,
+        rating: ep_rating,
+        season_number: Some(season_num),
+        episode_number: Some(ep_num),
+        tmdb_id: ep_nfo.as_ref().and_then(|n| n.tmdb_id.clone()),
+        imdb_id: ep_nfo.as_ref().and_then(|n| n.imdb_id.clone()),
+        plex_guid: None,
+        metadata_locked: false,
+        genres: vec![],
+        people: ep_nfo.as_ref().map(|n| n.people.clone()).unwrap_or_default(),
+        studios: vec![],
+        image_paths: ep_images,
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec![],
+        labels: vec![],
+        item_prefs: serde_json::json!({}),
+        date_added: now.clone(),
+        updated_at: now,
+    })?;
+
+    let container = parser::container_from_path(video_path);
+    let file_id = stable_id(&format!("file:{path_str}"));
+    let (
+        probe_status,
+        duration_ms,
+        bitrate,
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        chapters_json,
+        probed_at,
+        streams,
+    ) = build_streams_with_optional_probe(
+        video_path,
+        &container,
+        parsed.width,
+        parsed.height,
+        parsed.video_codec.as_deref(),
+        parsed.video_range.as_deref(),
+        parsed.bit_depth,
+        parsed.audio_codec.as_deref(),
+        parsed.channels,
+        probe,
+    )
+    .await;
+
+    if let Some(dms) = duration_ms {
+        if dms > 0 {
+            let _ = db.update_item_runtime_ticks(&ep_id, dms * TICKS_PER_MS);
+        }
+    }
+
+    db.upsert_media_file(&MediaFileRecord {
+        id: file_id.clone(),
+        item_id: ep_id,
+        path: path_str,
+        size,
+        mtime_ms,
+        container,
+        version_label: None,
+        fingerprint,
+        probe_status,
+        duration_ms,
+        bitrate,
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        chapters_json,
+        probed_at,
+        last_seen_at: seen_at,
+    })?;
+
+    let sub_start = streams.iter().map(|s| s.stream_index).max().unwrap_or(-1) + 1;
+    let subs = parser::discover_external_subtitles(video_path, sub_start);
+    db.replace_streams_and_subs(&file_id, &streams, &subs)?;
+    Ok(true)
+}
+

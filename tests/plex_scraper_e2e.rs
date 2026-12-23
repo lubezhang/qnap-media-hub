@@ -406,7 +406,7 @@ fn schema_migrates_v5_database_to_v6_idempotently() {
     let ver: i32 = conn_check
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 
     // 再次打开确认幂等且数据保留
     drop(db1);
@@ -491,7 +491,6 @@ async fn plex_default_scraper_full_e2e_with_mock_provider() {
     updated["plex_localized_artwork"] = json!(true);
     updated["enable_public_fallback"] = json!(false);
     updated["tmdb_api_key"] = json!("");
-    updated["metadata_proxy_url"] = json!("");
 
     let (st, save_res) = send_json(
         &app,

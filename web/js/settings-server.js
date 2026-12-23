@@ -127,15 +127,15 @@
     const s = await api('/api/admin/settings');
     const rs = s.plex_ratings_source || 'auto';
     const so = s.plex_show_ordering || 'tmdbAiring';
-    settingShell(root, '元数据代理', 'Plex 默认刮削服务（Plex Movie / Plex Series）、免 Key 元数据代签代理、TMDB API 与本地 NFO 优先级', `
-      <div id="agent-test-box" class="notice info">优先级：本地 NFO/海报 → Plex 默认刮削（已配置 Token/提供端） → 自建元数据代理（免 Key） → TMDB API v3 → 公共兜底刮削。</div>
+    settingShell(root, '元数据代理', 'Plex 默认刮削服务（Plex Movie / Plex Series）、TMDB API 与本地 NFO 优先级', `
+      <div id="agent-test-box" class="notice info">优先级：本地 NFO/海报 → Plex 默认刮削（已配置 Token/提供端） → TMDB API v3 → 公共兜底刮削。</div>
       <div class="setting-group-head" style="margin:12px 0 6px;font-weight:600;color:var(--accent)">Plex 默认刮削服务（Plex Movie / Plex Series）</div>
       <div class="setting-row">
         <div class="setting-info"><strong>启用 Plex 默认刮削服务</strong><div class="muted small">对接 <code>tv.plex.provider.metadata</code> 自描述协议（仅支持自有 Token 或兼容提供端，未配置时自动平滑回退）</div></div>
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-plex-en" ${s.plex_metadata_enabled !== false ? 'checked' : ''}> 开启</label></div>
       </div>
       <div class="setting-row">
-        <div class="setting-info"><strong>Plex Metadata Token</strong><div class="muted small">填写自有 <code>X-Plex-Token</code>；留空时自动回退下方代理 / TMDB / 公开源</div></div>
+        <div class="setting-info"><strong>Plex Metadata Token</strong><div class="muted small">填写自有 <code>X-Plex-Token</code>；留空时自动回退下方 TMDB / 公开源</div></div>
         <div class="setting-control"><input type="password" id="s-plex-tok" value="${escapeHtml(s.plex_metadata_token || '')}" placeholder="可选，自有 X-Plex-Token"></div>
       </div>
       <div class="setting-row adv-only">
@@ -182,15 +182,7 @@
       </div>
       <div class="setting-group-head" style="margin:18px 0 6px;font-weight:600;color:var(--muted)">回退刮削源与字幕服务</div>
       <div class="setting-row">
-        <div class="setting-info"><strong>元数据代理地址</strong><div class="muted small">如 Cloudflare Worker 或自建 VPS 代理（留空则走下方 TMDB 或公共兜底）</div></div>
-        <div class="setting-control"><input id="s-proxy-url" value="${escapeHtml(s.metadata_proxy_url || '')}" placeholder="https://your-worker.workers.dev"></div>
-      </div>
-      <div class="setting-row">
-        <div class="setting-info"><strong>元数据代理访问口令</strong><div class="muted small">若代理端配置了 PROXY_TOKEN 则填写</div></div>
-        <div class="setting-control"><input type="password" id="s-proxy-tok" value="${escapeHtml(s.metadata_proxy_token || '')}"></div>
-      </div>
-      <div class="setting-row">
-        <div class="setting-info"><strong>TMDB API Key (v3)</strong><div class="muted small">配置上方代理地址时可留空</div></div>
+        <div class="setting-info"><strong>TMDB API Key (v3)</strong><div class="muted small">可选，作为 Plex 刮削未配置时的回退源</div></div>
         <div class="setting-control"><input id="s-tmdb-key" value="${escapeHtml(s.tmdb_api_key || '')}"></div>
       </div>
       <div class="setting-row">
@@ -232,8 +224,6 @@
       plex_use_original_title: $('#s-plex-orig-title', root).checked,
       plex_localized_artwork: $('#s-plex-loc-art', root).checked,
       plex_include_adult: $('#s-plex-adult', root).checked,
-      metadata_proxy_url: $('#s-proxy-url', root).value.trim(),
-      metadata_proxy_token: $('#s-proxy-tok', root).value.trim(),
       tmdb_api_key: $('#s-tmdb-key', root).value.trim(),
       language: $('#s-lang', root).value.trim() || 'zh-CN',
       tmdb_api_base: $('#s-tmdb-api', root).value.trim() || 'https://api.themoviedb.org/3',

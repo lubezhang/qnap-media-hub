@@ -219,6 +219,26 @@ pub struct ExternalSubtitleRecord {
     pub mtime_ms: i64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BatchLoadOpts {
+    pub files_and_streams: bool,
+    pub subtitles: bool,
+    pub stream_prefs: bool,
+    pub unwatched_tree_counts: bool,
+    pub parent_series_titles: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MediaBatchContext {
+    pub user_data: std::collections::HashMap<String, UserItemDataRecord>,
+    pub files_by_item: std::collections::HashMap<String, Vec<MediaFileRecord>>,
+    pub streams_by_file: std::collections::HashMap<String, Vec<MediaStreamRecord>>,
+    pub subtitles_by_file: std::collections::HashMap<String, Vec<ExternalSubtitleRecord>>,
+    pub stream_prefs_by_file: std::collections::HashMap<String, UserMediaStreamPref>,
+    pub unwatched_by_tree: std::collections::HashMap<String, (i64, i64)>,
+    pub titles_by_id: std::collections::HashMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UserItemDataRecord {
     pub user_id: String,
@@ -506,10 +526,6 @@ pub struct DashboardAnalytics {
 pub struct AppSettings {
     #[serde(default)]
     pub tmdb_api_key: String,
-    #[serde(default)]
-    pub metadata_proxy_url: String,
-    #[serde(default)]
-    pub metadata_proxy_token: String,
     #[serde(default = "default_tmdb_api_base")]
     pub tmdb_api_base: String,
     #[serde(default = "default_tmdb_image_base")]
@@ -622,6 +638,8 @@ pub struct AppSettings {
     pub butler_optimize_db: bool,
     #[serde(default = "default_true")]
     pub butler_cleanup_thumbs: bool,
+    #[serde(default = "default_thumb_cache_max_mb")]
+    pub thumb_cache_max_mb: u64,
     #[serde(default = "default_true")]
     pub butler_cleanup_sessions: bool,
     #[serde(default)]
@@ -650,12 +668,14 @@ fn default_language() -> String {
     "zh-CN".to_string()
 }
 
+fn default_thumb_cache_max_mb() -> u64 {
+    512
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             tmdb_api_key: String::new(),
-            metadata_proxy_url: String::new(),
-            metadata_proxy_token: String::new(),
             tmdb_api_base: default_tmdb_api_base(),
             tmdb_image_base: default_tmdb_image_base(),
             http_proxy: String::new(),
@@ -703,6 +723,7 @@ impl Default for AppSettings {
             butler_backup_keep: default_butler_backup_keep(),
             butler_optimize_db: true,
             butler_cleanup_thumbs: true,
+            thumb_cache_max_mb: default_thumb_cache_max_mb(),
             butler_cleanup_sessions: true,
             butler_refresh_metadata: false,
             butler_empty_trash: true,

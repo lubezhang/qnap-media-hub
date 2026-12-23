@@ -74,22 +74,11 @@ pub struct TmdbSeasonMetadata {
     pub episodes: Vec<TmdbEpisodeMetadata>,
 }
 
-enum TmdbTransport {
-    Proxy {
-        base_url: String,
-        token: Option<String>,
-    },
-    Direct {
-        api_base: String,
-        api_key: String,
-    },
-}
-
 pub struct TmdbClient {
     http: Client,
-    transport: TmdbTransport,
+    api_base: String,
+    api_key: String,
     image_base: String,
-    use_proxy_images: bool,
     language: String,
 }
 
@@ -228,46 +217,12 @@ pub fn build_bilingual_query_variants(query: &str) -> Vec<String> {
 
 impl TmdbClient {
     pub fn from_settings(s: &AppSettings) -> Option<Self> {
-        let proxy_url = s.metadata_proxy_url.trim().trim_end_matches('/');
         let key = s.tmdb_api_key.trim();
-
-        let (transport, use_proxy_images, image_base) = if !proxy_url.is_empty() {
-            let token = Some(s.metadata_proxy_token.trim().to_string())
-                .filter(|t| !t.is_empty());
-            let raw_img = s.tmdb_image_base.trim().trim_end_matches('/');
-            let custom_mirror = !raw_img.is_empty() && raw_img != "https://image.tmdb.org/t/p";
-            if custom_mirror {
-                (
-                    TmdbTransport::Proxy {
-                        base_url: proxy_url.to_string(),
-                        token,
-                    },
-                    false,
-                    raw_img.to_string(),
-                )
-            } else {
-                (
-                    TmdbTransport::Proxy {
-                        base_url: proxy_url.to_string(),
-                        token,
-                    },
-                    true,
-                    format!("{proxy_url}/services/tmdb/image"),
-                )
-            }
-        } else if !key.is_empty() {
-            let raw_img = s.tmdb_image_base.trim().trim_end_matches('/');
-            (
-                TmdbTransport::Direct {
-                    api_base: s.tmdb_api_base.trim().trim_end_matches('/').to_string(),
-                    api_key: key.to_string(),
-                },
-                false,
-                raw_img.to_string(),
-            )
-        } else {
+        if key.is_empty() {
             return None;
-        };
+        }
+        let api_base = s.tmdb_api_base.trim().trim_end_matches('/').to_string();
+        let image_base = s.tmdb_image_base.trim().trim_end_matches('/').to_string();
 
         let mut builder = Client::builder().timeout(Duration::from_secs(15));
         let proxy = s.http_proxy.trim();
@@ -279,9 +234,9 @@ impl TmdbClient {
         let http = builder.build().ok()?;
         Some(Self {
             http,
-            transport,
+            api_base,
+            api_key: key.to_string(),
             image_base,
-            use_proxy_images,
             language: if s.language.trim().is_empty() {
                 "zh-CN".to_string()
             } else {
@@ -296,37 +251,15 @@ impl TmdbClient {
         params: &[(&str, &str)],
         err_prefix: &str,
     ) -> Result<T, String> {
-        let req = match &self.transport {
-            TmdbTransport::Direct { api_base, api_key } => {
-                let url = format!("{api_base}{path}");
-                let mut q: Vec<(&str, &str)> = Vec::with_capacity(params.len() + 1);
-                q.push(("api_key", api_key.as_str()));
-                q.extend_from_slice(params);
-                self.http.get(&url).query(&q)
-            }
-            TmdbTransport::Proxy { base_url, token } => {
-                let rel_uri = if params.is_empty() {
-                    path.to_string()
-                } else {
-                    let qs = params
-                        .iter()
-                        .map(|(k, v)| {
-                            format!("{}={}", urlencoding::encode(k), urlencoding::encode(v))
-                        })
-                        .collect::<Vec<_>>()
-                        .join("&");
-                    format!("{path}?{qs}")
-                };
-                let url = format!("{base_url}/services/tmdb");
-                let mut r = self.http.get(&url).query(&[("uri", rel_uri.as_str())]);
-                if let Some(t) = token.as_deref() {
-                    r = r.header("X-Proxy-Token", t);
-                }
-                r
-            }
-        };
+        let url = format!("{}{path}", self.api_base);
+        let mut q: Vec<(&str, &str)> = Vec::with_capacity(params.len() + 1);
+        q.push(("api_key", self.api_key.as_str()));
+        q.extend_from_slice(params);
 
-        req.send()
+        self.http
+            .get(&url)
+            .query(&q)
+            .send()
             .await
             .map_err(|e| format!("{err_prefix}: {e}"))?
             .error_for_status()
@@ -336,23 +269,13 @@ impl TmdbClient {
             .map_err(|e| format!("TMDB JSON 解析失败: {e}"))
     }
 
-    fn image_url(&self, size: &str, remote_path: &str, include_query_token: bool) -> String {
+    fn image_url(&self, size: &str, remote_path: &str) -> String {
         let path_part = if remote_path.starts_with('/') {
             remote_path.to_string()
         } else {
             format!("/{remote_path}")
         };
-        let mut url = format!("{}/{size}{path_part}", self.image_base);
-        if include_query_token && self.use_proxy_images {
-            if let TmdbTransport::Proxy {
-                token: Some(t), ..
-            } = &self.transport
-            {
-                url.push_str("?token=");
-                url.push_str(&urlencoding::encode(t));
-            }
-        }
-        url
+        format!("{}/{size}{path_part}", self.image_base)
     }
 
     // ---------- 外部 ID 反查 (/find) ----------
@@ -475,7 +398,7 @@ impl TmdbClient {
                 let poster_url = m
                     .poster_path
                     .as_deref()
-                    .map(|p| self.image_url("w185", p, true));
+                    .map(|p| self.image_url("w185", p));
                 let cand = TmdbSearchCandidate {
                     tmdb_id: tid.clone(),
                     media_type: "movie".to_string(),
@@ -588,7 +511,7 @@ impl TmdbClient {
                 let poster_url = m
                     .poster_path
                     .as_deref()
-                    .map(|p| self.image_url("w185", p, true));
+                    .map(|p| self.image_url("w185", p));
                 let cand = TmdbSearchCandidate {
                     tmdb_id: tid.clone(),
                     media_type: "tv".to_string(),
@@ -963,17 +886,8 @@ impl TmdbClient {
         if dst.exists() {
             return true;
         }
-        let url = self.image_url(size, remote_path, false);
-        let mut req = self.http.get(&url);
-        if self.use_proxy_images {
-            if let TmdbTransport::Proxy {
-                token: Some(t), ..
-            } = &self.transport
-            {
-                req = req.header("X-Proxy-Token", t);
-            }
-        }
-        let Ok(resp) = req.send().await else {
+        let url = self.image_url(size, remote_path);
+        let Ok(resp) = self.http.get(&url).send().await else {
             return false;
         };
         if !resp.status().is_success() {
@@ -1015,21 +929,12 @@ impl TmdbClient {
             if let Some((_p, url)) = crate::core::find_cached_person_avatar(images_dir, &key) {
                 return (idx, Some(url));
             }
-            let (dl_url, send_token) = if raw.starts_with('/') {
-                (self.image_url("w185", &raw, false), self.use_proxy_images)
+            let dl_url = if raw.starts_with('/') {
+                self.image_url("w185", &raw)
             } else {
-                (raw, false)
+                raw
             };
-            let mut req = self.http.get(&dl_url);
-            if send_token {
-                if let TmdbTransport::Proxy {
-                    token: Some(t), ..
-                } = &self.transport
-                {
-                    req = req.header("X-Proxy-Token", t);
-                }
-            }
-            let Ok(resp) = req.send().await else {
+            let Ok(resp) = self.http.get(&dl_url).send().await else {
                 return (idx, None);
             };
             if !resp.status().is_success() {

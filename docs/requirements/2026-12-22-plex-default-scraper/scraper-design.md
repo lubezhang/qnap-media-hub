@@ -9,8 +9,8 @@
 - **零新增 Cargo 依赖、零转码依赖**：完全复用现有 `reqwest`（`rustls-tls`）、`rusqlite`（`bundled` + WAL）、`axum 0.8`、`serde_json` 与 `tokio`。
 - **严格合规**：绝不调用 `meta.plex.tv/metadata/key` 或 `meta.plex.tv/tmdb/key`。官方主机 `metadata.provider.plex.tv` 仅在用户填写自有 `X-Plex-Token` 时启用；自建兼容提供端（自定义 URL）允许无 Token 接入。
 - **平滑多级回退**：
-  `本地 NFO/海报 → Plex 默认刮削（已配置 Token/提供端） → 自建元数据代理（免 Key） → TMDB API v3 → 公共兜底刮削`。
-- **向后兼容**：保留既有 `tmdb_api_key`、`metadata_proxy_url`、公共兜底与 `create_library_ext` / `update_library_ext` 调用契约，旧版数据库打开即自动幂等升级。
+  `本地 NFO/海报 → Plex 默认刮削（已配置 Token/提供端） → TMDB API v3 → 公共兜底刮削`。
+- **向后兼容**：保留既有 `tmdb_api_key`、公共兜底与 `create_library_ext` / `update_library_ext` 调用契约，旧版数据库打开即自动幂等升级。
 
 ## 2. 数据库 Schema v6 变更
 

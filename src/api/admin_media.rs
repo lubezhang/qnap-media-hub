@@ -21,19 +21,24 @@ use crate::db::{ChapterEntry, ExternalSubtitleRecord, MediaItemRecord};
 const MAX_SUBTITLE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const MAX_ARTWORK_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 
-pub(crate) fn enrich_item_full(state: &AppState, user_id: &str, item: &MediaItemRecord) -> Value {
-    let ud = state
-        .db
-        .get_user_item_data(user_id, &item.id)
-        .unwrap_or_default();
-    let files = state
-        .db
-        .list_media_files_for_item(&item.id)
-        .unwrap_or_default();
+pub(crate) fn enrich_item_full_with_ctx(
+    item: &MediaItemRecord,
+    ctx: &crate::db::MediaBatchContext,
+) -> Value {
+    let ud = ctx.user_data.get(&item.id).cloned().unwrap_or_default();
+    let files = ctx
+        .files_by_item
+        .get(&item.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let file_count = files.len();
     let primary_file = files.first();
     let (height, video_range, video_codec, audio_codec, channels) = if let Some(f) = primary_file {
-        let streams = state.db.list_streams_for_file(&f.id).unwrap_or_default();
+        let streams = ctx
+            .streams_by_file
+            .get(&f.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let vs = streams.iter().find(|s| s.stream_type == "Video");
         let aus = streams.iter().find(|s| s.stream_type == "Audio");
         (
@@ -50,10 +55,7 @@ pub(crate) fn enrich_item_full(state: &AppState, user_id: &str, item: &MediaItem
     };
     let (episode_count, unwatched_count) =
         if item.item_type == "Series" || item.item_type == "Season" {
-            state
-                .db
-                .count_unwatched_episodes_in_tree(user_id, &item.id, &item.item_type)
-                .unwrap_or((0, 0))
+            ctx.unwatched_by_tree.get(&item.id).copied().unwrap_or((0, 0))
         } else {
             (0, 0)
         };
@@ -91,6 +93,49 @@ pub(crate) fn enrich_item_full(state: &AppState, user_id: &str, item: &MediaItem
         );
     }
     obj
+}
+
+pub(crate) fn enrich_items_full_batch(
+    state: &AppState,
+    user_id: &str,
+    items: &[MediaItemRecord],
+) -> Vec<Value> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let ctx = state
+        .db
+        .load_media_batch_context(
+            user_id,
+            items,
+            crate::db::BatchLoadOpts {
+                files_and_streams: true,
+                unwatched_tree_counts: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_default();
+    items
+        .iter()
+        .map(|it| enrich_item_full_with_ctx(it, &ctx))
+        .collect()
+}
+
+pub(crate) fn enrich_item_full(state: &AppState, user_id: &str, item: &MediaItemRecord) -> Value {
+    let items = std::slice::from_ref(item);
+    let ctx = state
+        .db
+        .load_media_batch_context(
+            user_id,
+            items,
+            crate::db::BatchLoadOpts {
+                files_and_streams: true,
+                unwatched_tree_counts: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_default();
+    enrich_item_full_with_ctx(item, &ctx)
 }
 
 fn canonical_roots_for_library(state: &AppState, library_id: &str) -> Vec<PathBuf> {
@@ -260,7 +305,8 @@ pub async fn get_media_detail(
             ..Default::default()
         };
         let (seasons, _) = state.db.query_items(&user.id, &sq).unwrap_or_default();
-        for s in seasons {
+        let season_values = enrich_items_full_batch(&state, &user.id, &seasons);
+        for (s, sv) in seasons.into_iter().zip(season_values.into_iter()) {
             let eq = crate::db::ItemQuery {
                 series_id: Some(item.id.clone()),
                 parent_id: Some(s.id.clone()),
@@ -271,10 +317,9 @@ pub async fn get_media_detail(
                 ..Default::default()
             };
             let (eps, _) = state.db.query_items(&user.id, &eq).unwrap_or_default();
-            let mut ep_values = Vec::with_capacity(eps.len());
+            let ep_values = enrich_items_full_batch(&state, &user.id, &eps);
             let mut unwatched = 0i64;
-            for ep in &eps {
-                let ev = enrich_item_full(&state, &user.id, ep);
+            for ev in &ep_values {
                 let played = ev
                     .pointer("/user_data/played")
                     .and_then(|v| v.as_bool())
@@ -285,13 +330,12 @@ pub async fn get_media_detail(
                         next_up_episode = Some(ev.clone());
                     }
                 }
-                ep_values.push(ev);
             }
             if next_up_episode.is_none() && !ep_values.is_empty() {
                 next_up_episode = Some(ep_values[0].clone());
             }
             seasons_out.push(json!({
-                "season": enrich_item_full(&state, &user.id, &s),
+                "season": sv,
                 "episode_count": ep_values.len(),
                 "unwatched_count": unwatched,
                 "episodes": ep_values
@@ -307,8 +351,8 @@ pub async fn get_media_detail(
             ..Default::default()
         };
         let (eps, _) = state.db.query_items(&user.id, &eq).unwrap_or_default();
-        for ep in &eps {
-            let ev = enrich_item_full(&state, &user.id, ep);
+        let ep_values = enrich_items_full_batch(&state, &user.id, &eps);
+        for ev in &ep_values {
             let played = ev
                 .pointer("/user_data/played")
                 .and_then(|v| v.as_bool())
@@ -316,8 +360,8 @@ pub async fn get_media_detail(
             if !played && next_up_episode.is_none() {
                 next_up_episode = Some(ev.clone());
             }
-            episodes_out.push(ev);
         }
+        episodes_out = ep_values;
         if next_up_episode.is_none() && !episodes_out.is_empty() {
             next_up_episode = Some(episodes_out[0].clone());
         }
@@ -337,20 +381,12 @@ pub async fn get_media_detail(
                 ..Default::default()
             };
             let (eps, _) = state.db.query_items(&user.id, &eq).unwrap_or_default();
-            episodes_out = eps
-                .iter()
-                .map(|e| enrich_item_full(&state, &user.id, e))
-                .collect();
+            episodes_out = enrich_items_full_batch(&state, &user.id, &eps);
         }
     }
 
-    let related: Vec<Value> = state
-        .db
-        .list_related_items(&item, 12)
-        .unwrap_or_default()
-        .iter()
-        .map(|it| enrich_item_full(&state, &user.id, it))
-        .collect();
+    let related_items = state.db.list_related_items(&item, 12).unwrap_or_default();
+    let related: Vec<Value> = enrich_items_full_batch(&state, &user.id, &related_items);
     let play_history = state
         .db
         .list_item_playback_history(&item.id, 20)

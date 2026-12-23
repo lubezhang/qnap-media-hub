@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::db::now_iso;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 6;
+pub const LATEST_SCHEMA_VERSION: i32 = 7;
 
 pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -50,6 +50,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     }
     if current_version < 6 {
         migrate_v6(conn)?;
+    }
+    if current_version < 7 {
+        migrate_v7(conn)?;
     }
     Ok(())
 }
@@ -343,6 +346,86 @@ fn migrate_v6(conn: &Connection) -> Result<(), String> {
 
     tx.commit()
         .map_err(|e| format!("提交 v6 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+fn migrate_v7(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 v7 迁移事务失败: {e}"))?;
+
+    // 1. 大库高频复合索引与外键/外部 ID 索引
+    tx.execute_batch(
+        r#"
+CREATE INDEX IF NOT EXISTS idx_media_items_lib_trash_type_sort
+    ON media_items(library_id, trashed_at, item_type, sort_title);
+CREATE INDEX IF NOT EXISTS idx_media_items_lib_trash_type_added
+    ON media_items(library_id, trashed_at, item_type, date_added DESC);
+CREATE INDEX IF NOT EXISTS idx_media_items_type_trash_added
+    ON media_items(item_type, trashed_at, date_added DESC);
+CREATE INDEX IF NOT EXISTS idx_media_items_tmdb
+    ON media_items(tmdb_id) WHERE tmdb_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_media_items_imdb
+    ON media_items(imdb_id) WHERE imdb_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_media_items_plex_guid
+    ON media_items(plex_guid) WHERE plex_guid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_media_files_item_seen
+    ON media_files(item_id, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_user_item_data_item_user
+    ON user_item_data(item_id, user_id, played);
+"#,
+    )
+    .map_err(|e| format!("创建 v7 复合索引失败: {e}"))?;
+
+    // 2. SQLite FTS5 trigram 全文搜索表（支持中英文 3+ 字符子串秒级检索）
+    tx.execute_batch(
+        r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS media_items_fts USING fts5(
+    item_id UNINDEXED,
+    title,
+    original_title,
+    people_json,
+    tokenize = 'trigram'
+);
+
+DROP TRIGGER IF EXISTS trg_media_items_fts_ai;
+DROP TRIGGER IF EXISTS trg_media_items_fts_au;
+DROP TRIGGER IF EXISTS trg_media_items_fts_ad;
+
+CREATE TRIGGER trg_media_items_fts_ai AFTER INSERT ON media_items
+BEGIN
+    DELETE FROM media_items_fts WHERE item_id = NEW.id;
+    INSERT INTO media_items_fts(item_id, title, original_title, people_json)
+    VALUES (NEW.id, NEW.title, COALESCE(NEW.original_title, ''), COALESCE(NEW.people_json, ''));
+END;
+
+CREATE TRIGGER trg_media_items_fts_au AFTER UPDATE OF title, original_title, people_json ON media_items
+BEGIN
+    DELETE FROM media_items_fts WHERE item_id = OLD.id;
+    INSERT INTO media_items_fts(item_id, title, original_title, people_json)
+    VALUES (NEW.id, NEW.title, COALESCE(NEW.original_title, ''), COALESCE(NEW.people_json, ''));
+END;
+
+CREATE TRIGGER trg_media_items_fts_ad AFTER DELETE ON media_items
+BEGIN
+    DELETE FROM media_items_fts WHERE item_id = OLD.id;
+END;
+
+DELETE FROM media_items_fts;
+INSERT INTO media_items_fts(item_id, title, original_title, people_json)
+SELECT id, title, COALESCE(original_title, ''), COALESCE(people_json, '') FROM media_items;
+"#,
+    )
+    .map_err(|e| format!("初始化 v7 FTS5 全文索引失败: {e}"))?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v7 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v7 迁移事务失败: {e}"))?;
     Ok(())
 }
 

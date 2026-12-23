@@ -32,6 +32,10 @@ fn enrich_item(state: &AppState, user_id: &str, item: &MediaItemRecord) -> Value
     crate::api::admin_media::enrich_item_full(state, user_id, item)
 }
 
+fn enrich_items_batch(state: &AppState, user_id: &str, items: &[MediaItemRecord]) -> Vec<Value> {
+    crate::api::admin_media::enrich_items_full_batch(state, user_id, items)
+}
+
 #[derive(Deserialize)]
 pub struct AdminLoginReq {
     pub username: String,
@@ -144,9 +148,9 @@ pub async fn home(
 
     Json(json!({
         "libraries": libraries,
-        "continue_watching": resume_items.iter().map(|i| enrich_item(&state, &user.id, i)).collect::<Vec<_>>(),
-        "next_up": next_up_items.iter().map(|i| enrich_item(&state, &user.id, i)).collect::<Vec<_>>(),
-        "latest": latest_items.iter().map(|i| enrich_item(&state, &user.id, i)).collect::<Vec<_>>(),
+        "continue_watching": enrich_items_batch(&state, &user.id, &resume_items),
+        "next_up": enrich_items_batch(&state, &user.id, &next_up_items),
+        "latest": enrich_items_batch(&state, &user.id, &latest_items),
         "collections": collections,
         "playlists": playlists
     }))
@@ -491,10 +495,7 @@ pub async fn list_media(
     };
     match state.db.query_items(&user.id, &q) {
         Ok((items, total)) => {
-            let enriched: Vec<Value> = items
-                .iter()
-                .map(|i| enrich_item(&state, &user.id, i))
-                .collect();
+            let enriched: Vec<Value> = enrich_items_batch(&state, &user.id, &items);
             Json(json!({ "items": enriched, "total": total })).into_response()
         }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -576,7 +577,7 @@ pub async fn get_media_detail(
             let (eps, _) = state.db.query_items(&user.id, &eq).unwrap_or_default();
             seasons_out.push(json!({
                 "season": s,
-                "episodes": eps.iter().map(|e| enrich_item(&state, &user.id, e)).collect::<Vec<_>>()
+                "episodes": enrich_items_batch(&state, &user.id, &eps)
             }));
         }
     }
@@ -1075,7 +1076,7 @@ pub async fn get_collection_detail(
         .unwrap_or_default();
     Json(json!({
         "collection": col,
-        "items": items.iter().map(|i| enrich_item(&state, &user.id, i)).collect::<Vec<_>>()
+        "items": enrich_items_batch(&state, &user.id, &items)
     }))
     .into_response()
 }
@@ -1234,12 +1235,14 @@ pub async fn get_playlist_detail(
         .db
         .list_playlist_items(&id, allowed.as_deref())
         .unwrap_or_default();
+    let entry_items: Vec<MediaItemRecord> = entries.iter().map(|e| e.item.clone()).collect();
+    let entry_values = enrich_items_batch(&state, &user.id, &entry_items);
     Json(json!({
         "playlist": pl,
-        "items": entries.iter().map(|e| {
+        "items": entries.iter().zip(entry_values.into_iter()).map(|(e, val)| {
             json!({
                 "position": e.position,
-                "item": enrich_item(&state, &user.id, &e.item)
+                "item": val
             })
         }).collect::<Vec<_>>()
     }))

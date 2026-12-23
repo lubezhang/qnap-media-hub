@@ -1,3 +1,7 @@
+mod library;
+mod manage;
+mod nodes;
+mod playback;
 pub mod routes;
 pub mod xml;
 

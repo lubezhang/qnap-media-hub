@@ -700,20 +700,18 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
 }
 
 #[tokio::test]
-async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
-    use qnap_infuse::core::metadata_proxy::{build_proxy_router, MetadataProxyConfig};
+async fn tmdb_bilingual_search_e2e() {
+    const NEZHA_POSTER: &[u8] = b"FAKE_JPEG_NEZHA_POSTER";
 
-    const NEZHA_POSTER: &[u8] = b"FAKE_JPEG_NEZHA_PROXY_POSTER";
-
-    // 1. Mock 上游 TMDB Server（强制校验服务端注入的 server-secret-key）
+    // 1. Mock 上游 TMDB Server
     let upstream = Router::new()
         .route(
             "/search/movie",
             get(|Query(q): Query<HashMap<String, String>>| async move {
                 assert_eq!(
                     q.get("api_key").map(String::as_str),
-                    Some("server-secret-key"),
-                    "上游必须收到代理注入的密钥"
+                    Some("mock-tmdb-key"),
+                    "请求必须携带 TMDB API Key"
                 );
                 let term = q.get("query").map(String::as_str).unwrap_or("");
                 if term == "哪吒" {
@@ -739,7 +737,7 @@ async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
         .route(
             "/movie/{id}",
             get(|AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>| async move {
-                assert_eq!(q.get("api_key").map(String::as_str), Some("server-secret-key"));
+                assert_eq!(q.get("api_key").map(String::as_str), Some("mock-tmdb-key"));
                 if id == "615453" {
                     Json(json!({
                         "id": 615453,
@@ -762,7 +760,7 @@ async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
         .route(
             "/movie/{id}/images",
             get(|Query(q): Query<HashMap<String, String>>| async move {
-                assert_eq!(q.get("api_key").map(String::as_str), Some("server-secret-key"));
+                assert_eq!(q.get("api_key").map(String::as_str), Some("mock-tmdb-key"));
                 Json(json!({
                     "posters": [
                         { "file_path": "/nezha_poster.jpg", "iso_639_1": "zh", "vote_average": 8.5, "vote_count": 50 }
@@ -789,41 +787,7 @@ async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
     });
     let up_base = format!("http://{up_addr}");
 
-    // 2. 启动真实的 QnapInfuse 元数据代签代理
-    let proxy_app = build_proxy_router(MetadataProxyConfig {
-        tmdb_api_key: "server-secret-key".to_string(),
-        tmdb_api_base: up_base.clone(),
-        tmdb_image_base: format!("{up_base}/t/p"),
-        proxy_token: Some("tok-123".to_string()),
-        http_proxy: None,
-    })
-    .unwrap();
-    let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let p_addr = p_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(p_listener, proxy_app).await;
-    });
-    let proxy_base = format!("http://{p_addr}");
-
-    // 3. 验证代理自身的健康检查、鉴权与 SSRF 白名单拦截
-    let client = reqwest::Client::new();
-    let h = client.get(format!("{proxy_base}/health")).send().await.unwrap();
-    assert_eq!(h.status().as_u16(), 200);
-    let unauth = client
-        .get(format!("{proxy_base}/services/tmdb?uri=%2Fconfiguration"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauth.status().as_u16(), 401);
-    let ssrf = client
-        .get(format!("{proxy_base}/services/tmdb?uri=%2Faccount"))
-        .header("X-Proxy-Token", "tok-123")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ssrf.status().as_u16(), 400);
-
-    // 4. 启动免 Key 的 QnapInfuse 实例，放入中英混排电影文件
+    // 2. 启动 QnapInfuse 实例，放入中英混排电影文件
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let movies_dir = tmp.path().join("media").join("Movies");
@@ -861,7 +825,7 @@ async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
     assert_eq!(st, StatusCode::OK);
     let token = login["token"].as_str().unwrap().to_string();
 
-    // 仅配置元数据代理地址与口令，留空 tmdb_api_key
+    // 配置直连 Mock TMDB API
     let (st, _) = send_json(
         &app,
         Request::builder()
@@ -871,11 +835,9 @@ async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
             .header("x-emby-token", &token)
             .body(Body::from(
                 json!({
-                    "metadata_proxy_url": proxy_base,
-                    "metadata_proxy_token": "tok-123",
-                    "tmdb_api_key": "",
-                    "tmdb_api_base": "https://api.themoviedb.org/3",
-                    "tmdb_image_base": "https://image.tmdb.org/t/p",
+                    "tmdb_api_key": "mock-tmdb-key",
+                    "tmdb_api_base": up_base,
+                    "tmdb_image_base": format!("{up_base}/t/p"),
                     "http_proxy": "",
                     "language": "zh-CN",
                     "scan_interval_minutes": 0,
@@ -945,7 +907,7 @@ async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
         NEZHA_POSTER
     );
 
-    // 验证 Fix Match 搜索接口在免 Key + 中英混排片名下同样正常并返回代理海报 URL
+    // 验证 Fix Match 搜索接口在中英混排片名下同样正常并返回海报 URL
     let encoded_q = urlencoding::encode("哪吒Nezha Birth of the Demon Child");
     let (st, candidates) = send_json(
         &app,
@@ -962,7 +924,7 @@ async fn metadata_proxy_keyless_and_bilingual_search_e2e() {
     assert_eq!(arr[0]["tmdb_id"], "615453");
     assert_eq!(
         arr[0]["poster_url"].as_str().unwrap(),
-        format!("{proxy_base}/services/tmdb/image/w185/nezha_poster.jpg?token=tok-123")
+        format!("{up_base}/t/p/w185/nezha_poster.jpg")
     );
 }
 
@@ -1226,7 +1188,6 @@ async fn refresh_single_item_fetches_public_metadata_when_only_imdb_id_and_locke
     let mut settings = db.get_settings().unwrap();
     settings.enable_public_fallback = true;
     settings.tmdb_api_key.clear();
-    settings.metadata_proxy_url.clear();
     db.save_settings(&settings).unwrap();
 
     let lib = db

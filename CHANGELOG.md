@@ -32,7 +32,7 @@
 - 【自建元数据代签代理与中英混排搜索】复刻 Plex `/services/tmdb` 解耦代签架构，客户端免填 TMDB Key（严守合规边界，不盗用 Plex 私有云端接口）：
   - 新增 `src/core/metadata_proxy.rs` 与 `qnap-infuse proxy` 子命令（支持严格白名单 SSRF 防护、自动剥离客户端 `api_key`、可选 `PROXY_TOKEN` 鉴权与图片代理转发），零新增依赖、零 Schema 变更；
   - 升级 `src/core/tmdb.rs` 支持 `metadata_proxy_url` + `metadata_proxy_token` 免 Key 代理模式，并新增中英混排片名自动拆分回退搜索（如「`哪吒Nezha Birth of the Demon Child`」自动拆分为 `哪吒` 与 `Nezha Birth of the Demon Child` 并按 Levenshtein 合并打分）；
-  - 新增 `proxy/cloudflare-worker/`（免费 Cloudflare Worker 边缘缓存版）与 `proxy/Dockerfile` + `proxy/docker-compose.yml`（VPS/Docker 自托管版），更新 Web「系统设置」UI 与部署指南 [proxy-guide.md](docs/requirements/2026-12-22-metadata-proxy/proxy-guide.md)。
+  - 新增 `proxy/cloudflare-worker/`（免费 Cloudflare Worker 边缘缓存版）与 `proxy/Dockerfile` + `proxy/docker-compose.yml`（VPS/Docker 自托管版），更新 Web「系统设置」UI 与部署指南（历史记录，后续已移除）。
 - 【开箱即用零 Key 公开聚合刮削器】新增 `src/core/public_meta.rs`（IMDb Suggest + Wikidata/中文维基 + TVMaze 公开免费 API）：未配置 TMDB Key 或代理时自动无缝接管扫描刮削、季/集刮削、Fix Match 候选搜索与手动绑定，零配置直接可用。
 
 ## v0.1.0 (2026-12-20)

@@ -69,9 +69,9 @@ fn schema_v1_migrates_losslessly_to_v4() {
         .unwrap();
     }
 
-    // 用新 Database::open() 自动迁移到 v6
+    // 用新 Database::open() 自动迁移到 v7
     let db = Database::open(&db_path).unwrap();
-    assert_eq!(db.schema_version(), 6);
+    assert_eq!(db.schema_version(), 7);
     assert_eq!(db.get_user_by_username("legacy_admin").unwrap().unwrap().id, "u1");
     assert_eq!(db.get_library("lib1").unwrap().unwrap().name, "老电影库");
 

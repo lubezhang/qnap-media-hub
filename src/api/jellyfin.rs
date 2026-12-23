@@ -55,14 +55,16 @@ fn image_tags_for(item: &MediaItemRecord) -> Value {
     Value::Object(map)
 }
 
-fn media_sources_for(state: &AppState, item: &MediaItemRecord) -> Vec<Value> {
-    let Ok(files) = state.db.list_media_files_for_item(&item.id) else {
-        return Vec::new();
-    };
+fn media_sources_from_ctx(item: &MediaItemRecord, ctx: &crate::db::MediaBatchContext) -> Vec<Value> {
+    let files = ctx
+        .files_by_item
+        .get(&item.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let mut sources = Vec::new();
     for f in files {
         let mut media_streams = Vec::new();
-        if let Ok(streams) = state.db.list_streams_for_file(&f.id) {
+        if let Some(streams) = ctx.streams_by_file.get(&f.id) {
             for s in streams {
                 media_streams.push(json!({
                     "Index": s.stream_index,
@@ -97,7 +99,7 @@ fn media_sources_for(state: &AppState, item: &MediaItemRecord) -> Vec<Value> {
                 }));
             }
         }
-        if let Ok(subs) = state.db.list_subtitles_for_file(&f.id) {
+        if let Some(subs) = ctx.subtitles_by_file.get(&f.id) {
             for sub in subs {
                 let delivery_url = format!(
                     "/Videos/{}/{}/Subtitles/{}/Stream.{}",
@@ -156,6 +158,22 @@ fn media_sources_for(state: &AppState, item: &MediaItemRecord) -> Vec<Value> {
     sources
 }
 
+fn media_sources_for(state: &AppState, item: &MediaItemRecord) -> Vec<Value> {
+    let ctx = state
+        .db
+        .load_media_batch_context(
+            "",
+            std::slice::from_ref(item),
+            crate::db::BatchLoadOpts {
+                files_and_streams: true,
+                subtitles: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_default();
+    media_sources_from_ctx(item, &ctx)
+}
+
 fn format_jellyfin_iso_date(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -202,11 +220,70 @@ fn normalize_item_type(raw: &str) -> Option<String> {
     }
 }
 
-fn item_dto(state: &AppState, user_id: &str, item: &MediaItemRecord, include_detail: bool) -> Value {
-    let ud = state
+fn item_dtos_batch(
+    state: &AppState,
+    user_id: &str,
+    items: &[MediaItemRecord],
+    include_detail: bool,
+) -> Vec<Value> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let ctx = state
         .db
-        .get_user_item_data(user_id, &item.id)
+        .load_media_batch_context(
+            user_id,
+            items,
+            crate::db::BatchLoadOpts {
+                files_and_streams: true,
+                subtitles: true,
+                parent_series_titles: true,
+                ..Default::default()
+            },
+        )
         .unwrap_or_default();
+    let series_ids: Vec<String> = items
+        .iter()
+        .filter(|i| i.item_type == "Episode")
+        .filter_map(|i| i.series_id.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let series_map: std::collections::HashMap<String, MediaItemRecord> = if series_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let sq = ItemQuery {
+            ids: series_ids,
+            limit: 500,
+            ..Default::default()
+        };
+        state
+            .db
+            .query_items(user_id, &sq)
+            .map(|(list, _)| list.into_iter().map(|s| (s.id.clone(), s)).collect())
+            .unwrap_or_default()
+    };
+    items
+        .iter()
+        .map(|it| item_dto_with_ctx(state, it, include_detail, &ctx, &series_map))
+        .collect()
+}
+
+fn item_dto(state: &AppState, user_id: &str, item: &MediaItemRecord, include_detail: bool) -> Value {
+    item_dtos_batch(state, user_id, std::slice::from_ref(item), include_detail)
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null)
+}
+
+fn item_dto_with_ctx(
+    state: &AppState,
+    item: &MediaItemRecord,
+    include_detail: bool,
+    ctx: &crate::db::MediaBatchContext,
+    series_map: &std::collections::HashMap<String, MediaItemRecord>,
+) -> Value {
+    let ud = ctx.user_data.get(&item.id).cloned().unwrap_or_default();
     let pct = match (item.runtime_ticks, ud.position_ticks) {
         (Some(rt), pos) if rt > 0 && pos > 0 => ((pos as f64 / rt as f64) * 100.0).min(100.0),
         _ => 0.0,
@@ -265,11 +342,13 @@ fn item_dto(state: &AppState, user_id: &str, item: &MediaItemRecord, include_det
 
     if item.item_type == "Episode" {
         if let Some(sid) = &item.series_id {
-            if let Ok(Some(series)) = state.db.get_media_item(sid) {
+            if let Some(series) = series_map.get(sid) {
                 obj["SeriesName"] = json!(series.title);
                 if series.image_paths.primary.is_some() {
                     obj["SeriesPrimaryImageTag"] = json!("primary");
                 }
+            } else if let Some(title) = ctx.titles_by_id.get(sid) {
+                obj["SeriesName"] = json!(title);
             }
         }
         if let Some(sn) = item.season_number {
@@ -280,7 +359,7 @@ fn item_dto(state: &AppState, user_id: &str, item: &MediaItemRecord, include_det
     if matches!(item.item_type.as_str(), "Movie" | "Episode") {
         obj["VideoType"] = json!("VideoFile");
         // 无论客户端是否显式传 Fields=MediaSources，均附带直连媒体源，确保 Infuse 始终可识别视频文件
-        let sources = media_sources_for(state, item);
+        let sources = media_sources_from_ctx(item, ctx);
         if let Some(first) = sources.first() {
             if let Some(p) = first.get("Path") {
                 obj["Path"] = p.clone();
@@ -770,10 +849,7 @@ pub async fn get_items(
                 .list_collection_items(pid, allowed.as_deref())
                 .unwrap_or_default();
             let total = items.len();
-            let dtos: Vec<Value> = items
-                .iter()
-                .map(|i| item_dto(&state, &user.id, i, true))
-                .collect();
+            let dtos: Vec<Value> = item_dtos_batch(&state, &user.id, &items, true);
             return Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": 0 }))
                 .into_response();
         }
@@ -790,10 +866,7 @@ pub async fn get_items(
 
     match state.db.query_items(&user.id, &q) {
         Ok((items, total)) => {
-            let dtos: Vec<Value> = items
-                .iter()
-                .map(|i| item_dto(&state, &user.id, i, include_detail))
-                .collect();
+            let dtos: Vec<Value> = item_dtos_batch(&state, &user.id, &items, include_detail);
             Json(json!({
                 "Items": dtos,
                 "TotalRecordCount": total,
@@ -885,7 +958,7 @@ pub async fn get_latest_items(
         .db
         .get_latest_items_for_libs(parent_id, allowed.as_deref(), limit)
         .unwrap_or_default();
-    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, true)).collect();
+    let dtos: Vec<Value> = item_dtos_batch(&state, &user.id, &items, true);
     Json(dtos).into_response()
 }
 
@@ -908,7 +981,7 @@ pub async fn get_resume_items(
         .db
         .get_resume_items_for_libs(&user.id, allowed.as_deref(), limit)
         .unwrap_or_default();
-    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, true)).collect();
+    let dtos: Vec<Value> = item_dtos_batch(&state, &user.id, &items, true);
     Json(json!({
         "Items": dtos,
         "TotalRecordCount": total,
@@ -941,7 +1014,7 @@ pub async fn get_seasons(
         ..Default::default()
     };
     let (items, total) = state.db.query_items(&user.id, &q).unwrap_or_default();
-    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, false)).collect();
+    let dtos: Vec<Value> = item_dtos_batch(&state, &user.id, &items, false);
     Json(json!({
         "Items": dtos,
         "TotalRecordCount": total,
@@ -982,7 +1055,7 @@ pub async fn get_episodes(
         items.retain(|i| i.season_number == Some(sn));
     }
     let total = items.len();
-    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, true)).collect();
+    let dtos: Vec<Value> = item_dtos_batch(&state, &user.id, &items, true);
     Json(json!({
         "Items": dtos,
         "TotalRecordCount": total,
@@ -1012,7 +1085,7 @@ pub async fn get_next_up(
         .get_next_up_items_for_libs(&user.id, series_id, allowed.as_deref(), limit)
         .unwrap_or_default();
     let total = items.len();
-    let dtos: Vec<Value> = items.iter().map(|i| item_dto(&state, &user.id, i, true)).collect();
+    let dtos: Vec<Value> = item_dtos_batch(&state, &user.id, &items, true);
     Json(json!({
         "Items": dtos,
         "TotalRecordCount": total,
@@ -1353,14 +1426,11 @@ pub async fn get_playlist_items(
         .list_playlist_items(&playlist_id, allowed.as_deref())
         .unwrap_or_default();
     let total = entries.len();
-    let dtos: Vec<Value> = entries
-        .iter()
-        .map(|e| {
-            let mut dto = item_dto(&state, &user.id, &e.item, true);
-            dto["PlaylistItemId"] = json!(e.item.id);
-            dto
-        })
-        .collect();
+    let entry_items: Vec<MediaItemRecord> = entries.iter().map(|e| e.item.clone()).collect();
+    let mut dtos = item_dtos_batch(&state, &user.id, &entry_items, true);
+    for (dto, e) in dtos.iter_mut().zip(entries.iter()) {
+        dto["PlaylistItemId"] = json!(e.item.id);
+    }
     Json(json!({
         "Items": dtos,
         "TotalRecordCount": total,

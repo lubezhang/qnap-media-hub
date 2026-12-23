@@ -162,7 +162,22 @@ impl SchedulerHandle {
             "cleanup_thumbs" => {
                 let thumbs_dir = paths.images_dir.join("thumbs");
                 let removed = cleanup_old_files(&thumbs_dir, Duration::from_secs(30 * 86400));
-                format!("已清理 {removed} 个过期缩略图缓存")
+                let max_mb = db
+                    .get_settings()
+                    .map(|s| s.thumb_cache_max_mb)
+                    .unwrap_or(512);
+                let (lru_removed, lru_freed) = if max_mb > 0 {
+                    enforce_dir_size_limit(&thumbs_dir, max_mb.saturating_mul(1024 * 1024))
+                } else {
+                    (0, 0)
+                };
+                if lru_removed > 0 {
+                    format!(
+                        "已清理 {removed} 个过期缩略图，按容量上限（{max_mb} MB）LRU 淘汰 {lru_removed} 个（释放 {lru_freed} B）"
+                    )
+                } else {
+                    format!("已清理 {removed} 个过期缩略图缓存")
+                }
             }
             "cleanup_sessions" => {
                 let removed = sessions.cleanup_stale(db, 300);
@@ -450,4 +465,45 @@ fn cleanup_old_files(dir: &Path, max_age: Duration) -> usize {
         }
     }
     removed
+}
+
+/// 按最旧修改时间（LRU 近似）裁剪目录总大小，超限时回落至上限的 80% 水位。
+pub fn enforce_dir_size_limit(dir: &Path, max_bytes: u64) -> (usize, u64) {
+    if max_bytes == 0 || !dir.is_dir() {
+        return (0, 0);
+    }
+    let mut files: Vec<(std::path::PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let size = meta.len();
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(size);
+                files.push((p, size, modified));
+            }
+        }
+    }
+    if total_bytes <= max_bytes {
+        return (0, 0);
+    }
+    let target_bytes = max_bytes.saturating_mul(80) / 100;
+    files.sort_by_key(|(_, _, modified)| *modified);
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for (path, size, _) in files {
+        if total_bytes <= target_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(size);
+            freed = freed.saturating_add(size);
+            removed += 1;
+        }
+    }
+    (removed, freed)
 }

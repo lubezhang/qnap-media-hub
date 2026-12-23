@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
@@ -11,7 +11,6 @@ use qnap_infuse::api::AppState;
 use qnap_infuse::build_app;
 use qnap_infuse::config::AppPaths;
 use qnap_infuse::core::log_capture::LogBuffer;
-use qnap_infuse::core::metadata_proxy::{build_proxy_router, MetadataProxyConfig};
 use qnap_infuse::core::probe::ProbeManager;
 use qnap_infuse::core::webhook::spawn_webhook_dispatcher;
 use qnap_infuse::db::Database;
@@ -19,9 +18,6 @@ use qnap_infuse::db::Database;
 #[derive(Parser, Debug)]
 #[command(name = "qnap-infuse", version, about = "Lightweight ARM64 media server for Infuse Direct Mode")]
 struct Cli {
-    #[command(subcommand)]
-    command: Option<Commands>,
-
     #[arg(long, env = "QNAP_INFUSE_DATA_DIR", default_value = "./data")]
     data_dir: PathBuf,
     #[arg(long, env = "QNAP_INFUSE_HOST")]
@@ -30,76 +26,9 @@ struct Cli {
     port: Option<u16>,
 }
 
-#[derive(Subcommand, Debug)]
-enum Commands {
-    /// 启动与 Plex /services/tmdb 同构的自建元数据代签代理服务
-    Proxy {
-        #[arg(long, env = "PROXY_HOST", default_value = "0.0.0.0")]
-        host: String,
-        #[arg(long, env = "PROXY_PORT", default_value_t = 8787)]
-        port: u16,
-        #[arg(long, env = "TMDB_API_KEY")]
-        tmdb_api_key: String,
-        #[arg(long, env = "TMDB_API_BASE", default_value = "https://api.themoviedb.org/3")]
-        tmdb_api_base: String,
-        #[arg(long, env = "TMDB_IMAGE_BASE", default_value = "https://image.tmdb.org/t/p")]
-        tmdb_image_base: String,
-        #[arg(long, env = "PROXY_TOKEN")]
-        proxy_token: Option<String>,
-        #[arg(long, env = "HTTP_PROXY")]
-        http_proxy: Option<String>,
-    },
-}
-
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-
-    if let Some(Commands::Proxy {
-        host,
-        port,
-        tmdb_api_key,
-        tmdb_api_base,
-        tmdb_image_base,
-        proxy_token,
-        http_proxy,
-    }) = cli.command
-    {
-        let filter =
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        tracing_subscriber::fmt().with_env_filter(filter).init();
-
-        let proxy_cfg = MetadataProxyConfig {
-            tmdb_api_key,
-            tmdb_api_base,
-            tmdb_image_base,
-            proxy_token,
-            http_proxy,
-        };
-        let has_token = proxy_cfg
-            .proxy_token
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let app = build_proxy_router(proxy_cfg).expect("初始化元数据代理失败");
-        let addr: SocketAddr = format!("{host}:{port}")
-            .parse()
-            .expect("代理监听地址格式非法");
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .expect("绑定代理监听端口失败");
-
-        tracing::info!(
-            "QnapInfuse 元数据代理 v{} 启动成功: http://{} (protocol=plex-services-tmdb, auth_token={})",
-            env!("CARGO_PKG_VERSION"),
-            addr,
-            if has_token { "enabled" } else { "disabled" }
-        );
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .expect("元数据代理服务运行异常");
-        return;
-    }
 
     let paths = AppPaths::from_data_dir(&cli.data_dir);
     let mut cfg = paths

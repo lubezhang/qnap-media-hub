@@ -288,7 +288,7 @@
         </div>
         <div class="card">
           <h3>旧版插件 (Python 2.7 Agents)</h3>
-          <p class="muted small" style="line-height:1.6">Plex 官方已废弃旧版 Python 插件框架；本项目以 Rust 原生高速刮削与自建 <code>/services/tmdb</code> 元数据代签代理替代，零外部运行库依赖。</p>
+          <p class="muted small" style="line-height:1.6">Plex 官方已废弃旧版 Python 插件框架；本项目以 Rust 原生高速刮削与 Plex 默认元数据提供端替代，零外部运行库依赖。</p>
         </div>
         <div class="card">
           <h3>现代扩展方式</h3>
