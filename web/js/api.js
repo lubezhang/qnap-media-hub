@@ -191,18 +191,15 @@
   }
 
   function libTypeLabel(t) {
-    if (t === 'tvshows') return '剧集';
-    if (t === 'other') return '其他视频';
-    return '电影';
+    return window.QnapDict ? window.QnapDict.shortLabel('library_types', t, '电影') : (t === 'tvshows' ? '剧集' : t === 'other' ? '其他视频' : '电影');
   }
 
   const icon = (name, cls = '') => window.QnapIcons ? window.QnapIcons.icon(name, cls) : '';
   const brandLogo = (size = 28) => window.QnapIcons ? window.QnapIcons.brandLogo(size) : '';
 
   function libTypeIcon(t, cls = '') {
-    if (t === 'tvshows') return icon('tv', cls);
-    if (t === 'other') return icon('video', cls);
-    return icon('movie', cls);
+    const iconName = window.QnapDict?.item('library_types', t)?.icon || (t === 'tvshows' ? 'tv' : t === 'other' ? 'video' : 'movie');
+    return icon(iconName, cls);
   }
 
   window.QI = {

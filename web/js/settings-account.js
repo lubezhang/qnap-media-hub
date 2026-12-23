@@ -1,5 +1,5 @@
 (() => {
-  const { $, escapeHtml, toast, formatTime, getWebPrefs, setWebPrefs, api, openModal, closeModal, state } = window.QI;
+  const { $, escapeHtml, toast, formatTime, getWebPrefs, setWebPrefs, api, openModal, closeModal, state, dict } = window.QI;
 
   async function renderAccount(root) {
     const data = await api('/api/admin/account');
@@ -16,20 +16,20 @@
         <form id="acc-prefs-form">
           <div class="setting-row">
             <div class="setting-info"><strong>首选音轨语言</strong></div>
-            <div class="setting-control narrow"><input id="ap-aud" value="${escapeHtml(prefs.preferred_audio_language || 'zh')}"></div>
+            <div class="setting-control">
+              <select id="ap-aud">${dict.optionsHtml('media_languages', prefs.preferred_audio_language || 'zh')}</select>
+            </div>
           </div>
           <div class="setting-row">
             <div class="setting-info"><strong>首选字幕语言</strong></div>
-            <div class="setting-control narrow"><input id="ap-sub" value="${escapeHtml(prefs.preferred_subtitle_language || 'zh')}"></div>
+            <div class="setting-control">
+              <select id="ap-sub">${dict.optionsHtml('media_languages', prefs.preferred_subtitle_language || 'zh')}</select>
+            </div>
           </div>
           <div class="setting-row">
             <div class="setting-info"><strong>字幕显示模式</strong></div>
             <div class="setting-control">
-              <select id="ap-mode">
-                <option value="0" ${prefs.subtitle_mode === 0 ? 'selected' : ''}>手动</option>
-                <option value="1" ${prefs.subtitle_mode === 1 ? 'selected' : ''}>外语音频时自动显示</option>
-                <option value="2" ${prefs.subtitle_mode === 2 ? 'selected' : ''}>始终显示</option>
-              </select>
+              <select id="ap-mode">${dict.optionsHtml('subtitle_modes', String(prefs.subtitle_mode ?? 1), { labelField: 'short_label' })}</select>
             </div>
           </div>
           <div class="setting-row">
@@ -92,7 +92,7 @@
               ${devices.map((d) => `
                 <tr>
                   <td>${escapeHtml(d.username || d.user_id)}</td>
-                  <td><span class="badge ${d.protocol === 'plex' ? 'accent' : 'info'}">${escapeHtml(d.protocol)}</span></td>
+                  <td><span class="badge ${escapeHtml(dict.item('protocols', d.protocol)?.badge || 'info')}">${escapeHtml(dict.label('protocols', d.protocol, d.protocol))}</span></td>
                   <td>${escapeHtml([d.client_name, d.device_name].filter(Boolean).join(' · ') || '浏览器/API')}</td>
                   <td><code>${escapeHtml(d.token_preview)}</code></td>
                   <td class="muted small">${formatTime(d.last_used_at)}</td>
@@ -111,18 +111,11 @@
     });
   }
 
-  const WH_EVENTS = [
-    ['media.play', '开始播放'],
-    ['media.pause', '暂停播放'],
-    ['media.stop', '停止播放'],
-    ['media.scrobble', '自动已看'],
-    ['library.new', '媒体库更新'],
-  ];
-
   async function renderWebhooks(root) {
+    const whEvents = dict.list('webhook_events');
     const hooks = await api('/api/admin/webhooks');
     const openHookModal = (existing = null) => {
-      const sel = new Set(existing?.events || WH_EVENTS.map((x) => x[0]));
+      const sel = new Set(existing?.events || whEvents.map((x) => x.value));
       const body = openModal(existing ? '编辑 Webhook' : '添加 Webhook', `
         <form id="wh-form">
           <label>名称 <input id="wh-name" value="${escapeHtml(existing?.name || '')}" placeholder="例如：飞书播放通知" required></label>
@@ -130,7 +123,7 @@
           <div class="field-block">
             <span class="small muted">订阅事件</span>
             <div class="actions" style="margin-top:0">
-              ${WH_EVENTS.map(([k, lbl]) => `<label class="checkbox-row small"><input type="checkbox" class="wh-ev" value="${k}" ${sel.has(k) ? 'checked' : ''}> ${lbl}</label>`).join('')}
+              ${whEvents.map((ev) => `<label class="checkbox-row small"><input type="checkbox" class="wh-ev" value="${escapeHtml(ev.value)}" ${sel.has(ev.value) ? 'checked' : ''}> ${escapeHtml(ev.label)}</label>`).join('')}
             </div>
           </div>
           <label class="checkbox-row"><input type="checkbox" id="wh-en" ${existing ? (existing.enabled ? 'checked' : '') : 'checked'}> 启用此 Webhook</label>
@@ -168,7 +161,7 @@
             <div class="row-meta">
               <div><strong>${escapeHtml(h.name)}</strong><span class="badge ${h.enabled ? 'ok' : ''}">${h.enabled ? '启用' : '停用'}</span>${h.last_status ? `<span class="badge ${h.last_status < 400 ? 'ok' : 'err'}">HTTP ${h.last_status}</span>` : ''}</div>
               <div class="muted small"><code>${escapeHtml(h.url)}</code></div>
-              <div class="muted small">事件：${(h.events || []).map(escapeHtml).join(', ')}${h.last_error ? ` · 最近错误：${escapeHtml(h.last_error)}` : ''}</div>
+              <div class="muted small">事件：${(h.events || []).map((ev) => escapeHtml(dict.label('webhook_events', ev, ev))).join('、')}${h.last_error ? ` · 最近错误：${escapeHtml(h.last_error)}` : ''}</div>
             </div>
             <div class="actions">
               <button class="btn small" data-test-wh="${escapeHtml(h.id)}">发送测试</button>
@@ -298,11 +291,7 @@
           <div class="setting-row">
             <div class="setting-info"><strong>海报墙卡片密度</strong></div>
             <div class="setting-control narrow">
-              <select id="wp-density">
-                <option value="compact" ${wp.density === 'compact' ? 'selected' : ''}>紧凑</option>
-                <option value="normal" ${(wp.density || 'normal') === 'normal' ? 'selected' : ''}>标准</option>
-                <option value="large" ${wp.density === 'large' ? 'selected' : ''}>宽松大图</option>
-              </select>
+              <select id="wp-density">${dict.optionsHtml('web_densities', wp.density || 'normal')}</select>
             </div>
           </div>
           <div class="actions end"><button class="btn primary" id="wp-save">保存</button></div>
@@ -322,11 +311,7 @@
           <div class="setting-row">
             <div class="setting-info"><strong>字幕字号</strong></div>
             <div class="setting-control narrow">
-              <select id="wp-sub-size">
-                <option value="small" ${wp.sub_size === 'small' ? 'selected' : ''}>小 (16px)</option>
-                <option value="medium" ${(wp.sub_size || 'medium') === 'medium' ? 'selected' : ''}>中 (20px)</option>
-                <option value="large" ${wp.sub_size === 'large' ? 'selected' : ''}>大 (26px)</option>
-              </select>
+              <select id="wp-sub-size">${dict.optionsHtml('web_sub_sizes', wp.sub_size || 'medium')}</select>
             </div>
           </div>
           <div class="setting-row">

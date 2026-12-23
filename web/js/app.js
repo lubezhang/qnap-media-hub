@@ -1,5 +1,5 @@
 (() => {
-  const { $, $$, escapeHtml, toast, formatTime, api, state, connectWs, disconnectWs, updateActivityIndicator, libTypeIcon, icon, TOKEN_KEY } = window.QI;
+  const { $, $$, escapeHtml, toast, formatTime, api, state, connectWs, disconnectWs, updateActivityIndicator, libTypeIcon, icon, dict, TOKEN_KEY } = window.QI;
 
   let currentHash = '#!/home';
   let libModalOnDone = null;
@@ -213,6 +213,7 @@
     state.token = '';
     state.user = null;
     localStorage.removeItem(TOKEN_KEY);
+    dict?.reset?.();
     showLogin();
   }
 
@@ -249,33 +250,13 @@
   function syncLibAgentOptions(collectionType, selectedAgent) {
     const sel = $('#lib-agent');
     if (!sel) return;
-    let opts;
-    if (collectionType === 'tvshows') {
-      opts = [
-        ['tv.plex.agents.series', 'Plex Series (默认)'],
-        ['tmdb', 'TMDB v3'],
-        ['public', '公开源'],
-        ['tv.plex.agents.localmedia', '仅本地资源 (Local Media)'],
-        ['tv.plex.agents.none', '仅文件名 (Personal Media)'],
-      ];
-    } else if (collectionType === 'other') {
-      opts = [
-        ['tv.plex.agents.none', '仅文件名 (Personal Media)'],
-        ['tv.plex.agents.localmedia', '仅本地资源 (Local Media)'],
-      ];
-    } else {
-      opts = [
-        ['tv.plex.agents.movie', 'Plex Movie (默认)'],
-        ['tmdb', 'TMDB v3'],
-        ['public', '公开源'],
-        ['tv.plex.agents.localmedia', '仅本地资源 (Local Media)'],
-        ['tv.plex.agents.none', '仅文件名 (Personal Media)'],
-      ];
+    const opts = dict.list('metadata_agents', { scope: collectionType });
+    const fallback = dict.defaultAgentFor(collectionType);
+    const val = (!selectedAgent || selectedAgent === 'auto') ? (opts[0]?.value || fallback) : selectedAgent;
+    dict.fillSelect(sel, 'metadata_agents', val, { scope: collectionType, includeMissing: false });
+    if (!opts.some((o) => o.value === val) && opts[0]) {
+      sel.value = opts[0].value;
     }
-    const val = (!selectedAgent || selectedAgent === 'auto') ? opts[0][0] : selectedAgent;
-    const hasVal = opts.some(([k]) => k === val);
-    sel.innerHTML = opts.map(([k, label]) => `<option value="${escapeHtml(k)}">${escapeHtml(label)}</option>`).join('');
-    sel.value = hasVal ? val : opts[0][0];
   }
 
   function boolToTri(v) {
@@ -293,19 +274,19 @@
     $('#lib-modal-title').textContent = existing ? '编辑媒体库' : '添加媒体库';
     $('#lib-edit-id').value = existing?.id || '';
     $('#lib-name').value = existing?.name || '';
-    $('#lib-type').value = colType;
+    dict.fillSelect($('#lib-type'), 'library_types', colType);
     $('#lib-type-wrap').classList.toggle('hidden', Boolean(existing));
-    $('#lib-language').value = existing?.language || '';
+    dict.fillSelect($('#lib-language'), 'scrape_languages', existing?.language || '', { emptyLabel: '跟随全局' });
     syncLibAgentOptions(colType, existing?.agent);
     $('#lib-type').onchange = () => syncLibAgentOptions($('#lib-type').value, '');
-    $('#lib-pref-country').value = prefs.country || '';
-    $('#lib-pref-ratings').value = prefs.ratings_source || '';
-    $('#lib-pref-ordering').value = prefs.show_ordering || '';
+    dict.fillSelect($('#lib-pref-country'), 'countries', prefs.country || '', { emptyLabel: '跟随全局' });
+    dict.fillSelect($('#lib-pref-ratings'), 'ratings_sources', prefs.ratings_source || '', { emptyLabel: '跟随全局' });
+    dict.fillSelect($('#lib-pref-ordering'), 'show_orderings', prefs.show_ordering || '', { emptyLabel: '跟随全局' });
     $('#lib-pref-col-threshold').value = prefs.auto_collection_threshold ?? 0;
-    $('#lib-pref-orig-title').value = boolToTri(prefs.use_original_title);
-    $('#lib-pref-loc-art').value = boolToTri(prefs.localized_artwork);
-    $('#lib-pref-season-titles').value = boolToTri(prefs.use_season_titles);
-    $('#lib-pref-adult').value = boolToTri(prefs.include_adult);
+    dict.fillSelect($('#lib-pref-orig-title'), 'tri_state_bool', boolToTri(prefs.use_original_title), { emptyLabel: '跟随全局' });
+    dict.fillSelect($('#lib-pref-loc-art'), 'tri_state_bool', boolToTri(prefs.localized_artwork), { emptyLabel: '跟随全局' });
+    dict.fillSelect($('#lib-pref-season-titles'), 'tri_state_bool', boolToTri(prefs.use_season_titles), { emptyLabel: '跟随默认（开启）' });
+    dict.fillSelect($('#lib-pref-adult'), 'tri_state_bool', boolToTri(prefs.include_adult), { emptyLabel: '跟随全局' });
     $('#lib-agent-adv').open = Boolean(
       prefs.country || prefs.ratings_source || prefs.show_ordering
       || prefs.auto_collection_threshold
@@ -341,7 +322,7 @@
               <img src="/Items/${encodeURIComponent(it.id)}/Images/Primary${it.updated_at ? `?v=${encodeURIComponent(it.updated_at)}` : ''}" onerror="this.style.visibility='hidden'">
               <div style="min-width:0">
                 <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(it.title)}</div>
-                <div class="muted small">${it.item_type === 'Series' ? '剧集' : '电影'}${it.year ? ` · ${it.year}` : ''}</div>
+                <div class="muted small">${escapeHtml(dict.label('media_item_types', it.item_type, '电影'))}${it.year ? ` · ${it.year}` : ''}</div>
               </div>
             </div>`).join('') : '<div class="muted small" style="padding:10px">无匹配结果</div>';
           dd.classList.remove('hidden');
@@ -429,22 +410,23 @@
 
     const alertPillCls = errCount > 0 ? 'err' : (warnCount > 0 ? 'warn' : '');
     const jobStatusLabel = (st) => {
-      if (st === 'running') return { text: '运行中', cls: 'accent' };
-      if (st === 'completed') return { text: '已完成', cls: 'ok' };
-      if (st === 'failed') return { text: '失败', cls: 'err' };
+      const it = dict.item('job_statuses', st);
+      if (it) return { text: it.label, cls: it.badge || '' };
       return { text: st || '未知', cls: '' };
     };
 
     const sessionsHtml = sessions.length
       ? sessions.slice(0, 3).map((s) => {
         const pct = s.duration_ms > 0 ? Math.min(100, Math.round((s.position_ms / s.duration_ms) * 100)) : 0;
+        const protoText = dict.label('protocols', s.protocol, s.protocol || 'Direct');
+        const stateText = dict.label('playback_states', s.state, s.state || 'playing');
         return `
           <button type="button" class="activity-entry" data-act-nav="#!/settings/server/dashboard">
             <div class="activity-entry-top">
               <strong class="activity-entry-title">${escapeHtml(s.item_title || '未知影片')}</strong>
-              <span class="badge info">${escapeHtml(s.protocol || 'Direct')}</span>
+              <span class="badge info">${escapeHtml(protoText)}</span>
             </div>
-            <div class="muted small">${escapeHtml(s.username || '用户')} · ${escapeHtml(s.state || 'playing')} · ${pct}%</div>
+            <div class="muted small">${escapeHtml(s.username || '用户')} · ${escapeHtml(stateText)} · ${pct}%</div>
             <div class="activity-progress"><div class="activity-progress-fill" style="width:${pct}%"></div></div>
           </button>`;
       }).join('')
@@ -654,12 +636,7 @@
       })();
     };
 
-    const sourceLabel = (src) => {
-      const k = String(src || 'tmdb').toLowerCase();
-      if (k === 'plex') return 'Plex';
-      if (k === 'public') return '公开源';
-      return 'TMDB';
-    };
+    const sourceLabel = (src) => dict.label('rematch_agents', String(src || 'tmdb').toLowerCase(), 'TMDB');
 
     const runSearch = async () => {
       const q = $('#rematch-search-query').value.trim();
@@ -728,7 +705,12 @@
   async function bootSession() {
     if (!state.token) return showLogin();
     try {
-      const acc = await api('/api/admin/account');
+      const [acc] = await Promise.all([
+        api('/api/admin/account'),
+        dict.load().catch(() => null),
+      ]);
+      dict.fillSelect($('#rematch-search-type'), 'rematch_media_types', $('#rematch-search-type')?.value || 'movie');
+      dict.fillSelect($('#rematch-search-agent'), 'rematch_agents', $('#rematch-search-agent')?.value || 'auto');
       state.user = acc.user;
       state.libraries = acc.libraries || [];
       state.serverName = acc.server_name || 'QnapInfuse';
@@ -856,6 +838,8 @@
       if (state.token && state.user) renderRoute(window.location.hash || '#!/home');
     });
 
+    dict.fillSelect($('#rematch-search-type'), 'rematch_media_types', 'movie');
+    dict.fillSelect($('#rematch-search-agent'), 'rematch_agents', 'auto');
     setupGlobalSearch();
     setupRematchModal();
     bootSession();

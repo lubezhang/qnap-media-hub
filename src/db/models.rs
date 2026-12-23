@@ -26,7 +26,7 @@ pub struct TokenRecord {
 }
 
 fn default_agent() -> String {
-    "auto".to_string()
+    crate::core::dict::DEFAULT_AGENT.to_string()
 }
 
 fn default_plex_metadata_url() -> String {
@@ -34,15 +34,15 @@ fn default_plex_metadata_url() -> String {
 }
 
 fn default_plex_country() -> String {
-    "CN".to_string()
+    crate::core::dict::DEFAULT_COUNTRY.to_string()
 }
 
 fn default_plex_ratings_source() -> String {
-    "auto".to_string()
+    crate::core::dict::DEFAULT_RATINGS_SOURCE.to_string()
 }
 
 fn default_plex_show_ordering() -> String {
-    "tmdbAiring".to_string()
+    crate::core::dict::DEFAULT_SHOW_ORDERING.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -371,11 +371,11 @@ fn default_lan_networks() -> String {
 }
 
 fn default_short_lang() -> String {
-    "zh".to_string()
+    crate::core::dict::DEFAULT_MEDIA_LANGUAGE.to_string()
 }
 
 fn default_subtitle_mode() -> u8 {
-    1
+    crate::core::dict::DEFAULT_SUBTITLE_MODE
 }
 
 fn default_butler_start() -> u8 {
@@ -665,7 +665,7 @@ fn default_tmdb_image_base() -> String {
 }
 
 fn default_language() -> String {
-    "zh-CN".to_string()
+    crate::core::dict::DEFAULT_SCRAPE_LANGUAGE.to_string()
 }
 
 fn default_thumb_cache_max_mb() -> u64 {

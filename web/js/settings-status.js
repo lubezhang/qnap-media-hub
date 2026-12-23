@@ -1,5 +1,5 @@
 (() => {
-  const { $, escapeHtml, toast, formatBytes, formatDuration, formatTime, api, state, updateActivityIndicator, icon } = window.QI;
+  const { $, escapeHtml, toast, formatBytes, formatDuration, formatTime, api, state, updateActivityIndicator, icon, dict } = window.QI;
 
   function renderSvgTrend(daily, valueKey, color, formatter) {
     if (!daily || !daily.length) return '<div class="muted small">暂无趋势数据</div>';
@@ -76,8 +76,8 @@
             <div class="job-row">
               <div style="flex:1;min-width:220px">
                 <div><strong>${escapeHtml(s.username)}</strong> 正在观看 <strong>${escapeHtml(s.item_title)}</strong>
-                  <span class="badge info">${escapeHtml(s.protocol)}</span>
-                  <span class="badge ok">${escapeHtml(s.state)}</span>
+                  <span class="badge info">${escapeHtml(dict.label('protocols', s.protocol, s.protocol))}</span>
+                  <span class="badge ok">${escapeHtml(dict.label('playback_states', s.state, s.state))}</span>
                   <span class="badge">DirectPlay</span>
                 </div>
                 <div class="muted small" style="margin-top:4px">${escapeHtml(s.client_name || '未知客户端')} · ${escapeHtml(s.device_name || '')} · 进度 ${pct}% · 已传 ${formatBytes(s.bytes_sent)}</div>
@@ -104,7 +104,7 @@
           <h3>协议占比 & 热门用户</h3>
           ${(an.protocols || []).length ? an.protocols.map((p) => `
             <div class="bar-row">
-              <span class="bar-label heading-with-icon">${icon('network', 'sm')} ${escapeHtml(p.protocol)}</span>
+              <span class="bar-label heading-with-icon">${icon('network', 'sm')} ${escapeHtml(dict.label('protocols', p.protocol, p.protocol))}</span>
               <div class="bar-track"><div class="bar-fill info" style="width:${Math.round((p.plays / totalProtoPlays) * 100)}%"></div></div>
               <span class="bar-val">${p.plays} 次</span>
             </div>`).join('') : '<div class="muted small">暂无数据</div>'}
@@ -166,7 +166,7 @@
                 <tr>
                   <td>${escapeHtml(h.username || h.user_id)}</td>
                   <td>${escapeHtml(h.item_title || h.item_id)}</td>
-                  <td><span class="badge">${escapeHtml(h.protocol)}</span></td>
+                  <td><span class="badge">${escapeHtml(dict.label('protocols', h.protocol, h.protocol))}</span></td>
                   <td class="muted small">${escapeHtml(h.client_name || '-')}</td>
                   <td>${formatBytes(h.bytes_sent)}</td>
                   <td>${formatDuration(h.duration_watched_sec)}</td>
@@ -214,12 +214,7 @@
             <div class="page-subtitle">实时捕获扫描异常、Webhook 投递失败、备份与维护通知</div>
           </div>
           <div class="inline-controls">
-            <select id="al-level">
-              <option value="all" ${levelFilter === 'all' ? 'selected' : ''}>全部级别</option>
-              <option value="error" ${levelFilter === 'error' ? 'selected' : ''}>错误 (Error)</option>
-              <option value="warn" ${levelFilter === 'warn' ? 'selected' : ''}>警告 (Warn)</option>
-              <option value="info" ${levelFilter === 'info' ? 'selected' : ''}>信息 (Info)</option>
-            </select>
+            <select id="al-level">${dict.optionsHtml('alert_levels', levelFilter, { includeMissing: false })}</select>
             <button class="btn" id="al-refresh">刷新</button>
             <button class="btn danger" id="al-clear">清空警报</button>
           </div>
@@ -228,7 +223,7 @@
           ${alerts.length ? alerts.map((a) => `
             <div class="job-row">
               <div>
-                <span class="badge ${a.level === 'error' ? 'err' : a.level === 'warn' ? 'warn' : 'info'}">${escapeHtml(a.level.toUpperCase())}</span>
+                ${(() => { const lv = dict.item('alert_levels', a.level); return `<span class="badge ${escapeHtml(lv?.badge || 'info')}">${escapeHtml(lv?.label || String(a.level || '').toUpperCase())}</span>`; })()}
                 <span class="badge">${escapeHtml(a.category)}</span>
                 <strong style="margin-left:6px">${escapeHtml(a.title)}</strong>
                 ${a.detail ? `<div class="muted small" style="margin-top:4px">${escapeHtml(a.detail)}</div>` : ''}
@@ -280,7 +275,7 @@
               ${data.scan_jobs.map((j) => `
                 <tr>
                   <td>${j.id}</td>
-                  <td><span class="badge ${j.status === 'completed' ? 'ok' : j.status === 'failed' ? 'err' : 'accent'}">${escapeHtml(j.status)}</span></td>
+                  <td>${(() => { const st = dict.item('job_statuses', j.status); return `<span class="badge ${escapeHtml(st?.badge || 'accent')}">${escapeHtml(st?.label || j.status)}</span>`; })()}</td>
                   <td>${escapeHtml(j.library_id || '全部')}</td>
                   <td>${j.processed_files} / ${j.total_files}</td>
                   <td>${j.matched_count}</td>

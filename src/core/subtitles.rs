@@ -147,37 +147,11 @@ pub fn build_default_query(item: &MediaItemRecord, file: &MediaFileRecord) -> St
 }
 
 pub fn normalize_lang_code(raw: &str) -> String {
-    let s = raw.trim().to_ascii_lowercase().replace('_', "-");
-    if s.is_empty() {
-        return "zh-CN".to_string();
-    }
-    match s.as_str() {
-        "zh" | "chs" | "sc" | "chi" | "zho" | "zh-cn" | "zh-hans" | "zh-sg" => "zh-CN".to_string(),
-        "cht" | "tc" | "zh-tw" | "zh-hk" | "zh-hant" => "zh-TW".to_string(),
-        "en" | "eng" | "en-us" | "en-gb" => "en".to_string(),
-        "ja" | "jpn" => "ja".to_string(),
-        "ko" | "kor" => "ko".to_string(),
-        "fr" | "fra" | "fre" => "fr".to_string(),
-        "de" | "deu" | "ger" => "de".to_string(),
-        "es" | "spa" => "es".to_string(),
-        "all" | "*" => "all".to_string(),
-        _ => raw.trim().to_string(),
-    }
+    crate::core::dict::normalize_subtitle_lang(raw)
 }
 
 pub fn lang_display_label(code: &str) -> &'static str {
-    match normalize_lang_code(code).as_str() {
-        "zh-CN" => "中文（简体）",
-        "zh-TW" => "中文（繁体）",
-        "en" => "英语",
-        "ja" => "日语",
-        "ko" => "韩语",
-        "fr" => "法语",
-        "de" => "德语",
-        "es" => "西班牙语",
-        "all" => "全部语言",
-        _ => "其他语言",
-    }
+    crate::core::dict::lang_display_label(code)
 }
 
 fn lang_matches(target: &str, candidate: &str) -> bool {

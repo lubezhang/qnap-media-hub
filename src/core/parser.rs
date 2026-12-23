@@ -1070,30 +1070,7 @@ fn parse_subtitle_tags(
         || lower.contains("zh")
         || lower.contains("chs");
 
-    let (lang, label) = if lower.contains("cht")
-        || lower.contains("zh-tw")
-        || lower.contains("zh-hk")
-        || tokens.contains(&"tc")
-        || lower.contains("繁体")
-    {
-        (Some("zho".to_string()), "繁体中文")
-    } else if lower.contains("chs")
-        || lower.contains("zh-cn")
-        || lower.contains("zh")
-        || lower.contains("chi")
-        || tokens.contains(&"sc")
-        || lower.contains("简体")
-    {
-        (Some("zho".to_string()), "简体中文")
-    } else if lower.contains("eng") || tokens.contains(&"en") {
-        (Some("eng".to_string()), "English")
-    } else if lower.contains("jpn") || tokens.contains(&"ja") || tokens.contains(&"jp") {
-        (Some("jpn".to_string()), "日本語")
-    } else if lower.contains("kor") || tokens.contains(&"ko") || tokens.contains(&"kr") {
-        (Some("kor".to_string()), "한국어")
-    } else {
-        (None, "")
-    };
+    let (lang, label) = crate::core::dict::detect_subtitle_lang_iso639_2(&lower, &tokens);
 
     let mut tags = Vec::new();
     if is_forced {

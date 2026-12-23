@@ -111,14 +111,7 @@ impl LogBuffer {
     }
 
     pub fn recent(&self, level: Option<&str>, q: Option<&str>, limit: usize) -> Vec<LogEntry> {
-        let level_rank = match level.map(|s| s.to_ascii_uppercase()).as_deref() {
-            Some("ERROR") => 4,
-            Some("WARN") => 3,
-            Some("INFO") => 2,
-            Some("DEBUG") => 1,
-            Some("TRACE") => 0,
-            _ => 0,
-        };
+        let level_rank = level.map(crate::core::dict::log_level_rank).unwrap_or(0);
         let q_lower = q
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
@@ -169,13 +162,7 @@ impl LogBuffer {
 }
 
 fn rank_of(level: &str) -> u8 {
-    match level {
-        "ERROR" => 4,
-        "WARN" => 3,
-        "INFO" => 2,
-        "DEBUG" => 1,
-        _ => 0,
-    }
+    crate::core::dict::log_level_rank(level)
 }
 
 fn rotate_file(path: &PathBuf, keep: usize) {

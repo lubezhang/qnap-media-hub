@@ -592,4 +592,148 @@ async fn infuse_direct_mode_full_flow() {
     assert!(activity["recent_alerts"].is_array());
     assert!(activity["error_alerts_count"].is_u64());
     assert!(activity["warn_alerts_count"].is_u64());
+
+    // 校验 /api/admin/dictionaries 鉴权（未登录 401、管理员与普通用户均可读取 200）及关键字典结构
+    let (st, _, _) = send_json(
+        &app,
+        Request::get("/api/admin/dictionaries")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, dicts) = send_json(
+        &app,
+        Request::get("/api/admin/dictionaries")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for key in [
+        "scrape_languages",
+        "media_languages",
+        "subtitle_search_languages",
+        "countries",
+        "library_types",
+        "metadata_agents",
+        "ratings_sources",
+        "show_orderings",
+        "subtitle_modes",
+        "webhook_events",
+        "log_levels",
+        "alert_levels",
+        "job_statuses",
+        "languages",
+    ] {
+        assert!(
+            dicts[key].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+            "dictionaries.{key} 应为非空数组"
+        );
+    }
+    assert!(dicts["language_aliases"].is_object());
+    assert!(dicts["defaults"].is_object());
+    assert_eq!(dicts["defaults"]["scrape_language"], "zh-CN");
+    assert_eq!(dicts["defaults"]["media_language"], "zh");
+
+    // 创建普通用户，验证非管理员也可访问字典接口
+    let (st, _, _) = send_json(
+        &app,
+        Request::post("/api/admin/users")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "username": "dict_viewer",
+                    "password": "viewer_pass_123",
+                    "is_admin": false,
+                    "library_ids": []
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, viewer_login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "username": "dict_viewer", "password": "viewer_pass_123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_token = viewer_login["token"].as_str().unwrap().to_string();
+
+    let (st, _, viewer_dicts) = send_json(
+        &app,
+        Request::get("/api/admin/dictionaries")
+            .header("x-emby-token", &viewer_token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(viewer_dicts["defaults"]["country"], "CN");
+
+    // 校验 settings 与账户偏好的字典归一化（zh_cn / cn / RT / tvdbdvd / eng）
+    let (st, _, cur_settings) = send_json(
+        &app,
+        Request::get("/api/admin/settings")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut patched = cur_settings.clone();
+    patched["language"] = json!("zh_cn");
+    patched["plex_metadata_country"] = json!("cn");
+    patched["plex_ratings_source"] = json!("RT");
+    patched["plex_show_ordering"] = json!("tvdbdvd");
+    patched["default_audio_language"] = json!("eng");
+    patched["default_subtitle_language"] = json!("zho");
+    let (st, _, saved_settings) = send_json(
+        &app,
+        Request::put("/api/admin/settings")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(patched.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved_settings["language"], "zh-CN");
+    assert_eq!(saved_settings["plex_metadata_country"], "CN");
+    assert_eq!(saved_settings["plex_ratings_source"], "rottentomatoes");
+    assert_eq!(saved_settings["plex_show_ordering"], "tvdbDvd");
+    assert_eq!(saved_settings["default_audio_language"], "en");
+    assert_eq!(saved_settings["default_subtitle_language"], "zh");
+
+    let (st, _, saved_prefs) = send_json(
+        &app,
+        Request::put("/api/admin/account/preferences")
+            .header("x-emby-token", &viewer_token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "preferred_audio_language": "jpn",
+                    "preferred_subtitle_language": "zh_cn",
+                    "subtitle_mode": 5
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved_prefs["preferred_audio_language"], "ja");
+    assert_eq!(saved_prefs["preferred_subtitle_language"], "zh-CN");
+    assert_eq!(saved_prefs["subtitle_mode"], 2);
 }

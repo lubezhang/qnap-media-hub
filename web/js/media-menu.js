@@ -1,5 +1,5 @@
 (() => {
-  const { $, escapeHtml, toast, formatBytes, formatDuration, formatTime, api, openModal, closeModal, state, icon } = window.QI;
+  const { $, escapeHtml, toast, formatBytes, formatDuration, formatTime, api, openModal, closeModal, state, icon, dict } = window.QI;
 
   let activeMenuEl = null;
   let selectionIds = new Set();
@@ -626,48 +626,32 @@
           ${item.item_type === 'Series' ? `
             <div class="form-row-2" style="margin-top:12px">
               <label>剧集排序方式
-                <select id="em-pref-sort">
-                  <option value="oldest" ${prefs.episode_sorting !== 'newest' ? 'selected' : ''}>最旧优先（正序 E01→E10）</option>
-                  <option value="newest" ${prefs.episode_sorting === 'newest' ? 'selected' : ''}>最新优先（倒序 E10→E01）</option>
-                </select>
+                <select id="em-pref-sort">${dict.optionsHtml('episode_sortings', prefs.episode_sorting === 'newest' ? 'newest' : 'oldest', { includeMissing: false })}</select>
               </label>
               <label>季显示偏好
-                <select id="em-pref-season">
-                  <option value="default" ${prefs.season_display !== 'flat' ? 'selected' : ''}>显示季海报</option>
-                  <option value="flat" ${prefs.season_display === 'flat' ? 'selected' : ''}>默认展开单集列表</option>
-                </select>
+                <select id="em-pref-season">${dict.optionsHtml('season_displays', prefs.season_display === 'flat' ? 'flat' : 'default', { includeMissing: false })}</select>
               </label>
             </div>` : ''}
           <div class="form-row-2" style="margin-top:12px">
             <label>条目默认音轨语言偏好
-              <input type="text" id="em-pref-audio" value="${escapeHtml(prefs.preferred_audio_language || '')}" placeholder="留空跟随用户全局设置（如 zh / en / ja）">
+              <select id="em-pref-audio">${dict.optionsHtml('media_languages', prefs.preferred_audio_language || '', { emptyLabel: '跟随用户全局设置' })}</select>
             </label>
             <label>条目默认字幕语言偏好
-              <input type="text" id="em-pref-sub" value="${escapeHtml(prefs.preferred_subtitle_language || '')}" placeholder="留空跟随用户全局设置">
+              <select id="em-pref-sub">${dict.optionsHtml('media_languages', prefs.preferred_subtitle_language || '', { emptyLabel: '跟随用户全局设置' })}</select>
             </label>
           </div>
           <div class="form-row-2" style="margin-top:12px">
             <label>条目刮削语言覆盖 (languageOverride)
-              <input type="text" id="em-pref-lang" value="${escapeHtml(prefs.languageOverride || prefs.language_override || '')}" placeholder="留空跟随媒体库（如 zh-CN / en-US / ja-JP）">
+              <select id="em-pref-lang">${dict.optionsHtml('scrape_languages', prefs.languageOverride || prefs.language_override || '', { emptyLabel: '跟随媒体库' })}</select>
             </label>
             <label>使用原始片名 (useOriginalTitle)
-              <select id="em-pref-orig-title">
-                <option value="" ${prefs.useOriginalTitle == null && prefs.use_original_title == null ? 'selected' : ''}>跟随媒体库</option>
-                <option value="true" ${prefs.useOriginalTitle === true || prefs.use_original_title === true ? 'selected' : ''}>开启</option>
-                <option value="false" ${prefs.useOriginalTitle === false || prefs.use_original_title === false ? 'selected' : ''}>关闭</option>
-              </select>
+              <select id="em-pref-orig-title">${dict.optionsHtml('tri_state_bool', (prefs.useOriginalTitle === true || prefs.use_original_title === true) ? 'true' : (prefs.useOriginalTitle === false || prefs.use_original_title === false) ? 'false' : '', { emptyLabel: '跟随媒体库', includeMissing: false })}</select>
             </label>
           </div>
           ${item.item_type === 'Series' ? `
             <div class="form-row-2" style="margin-top:12px">
               <label>刮削分集排序 (showOrdering)
-                <select id="em-pref-show-ordering">
-                  <option value="" ${!(prefs.showOrdering || prefs.show_ordering) ? 'selected' : ''}>跟随媒体库</option>
-                  <option value="tmdbAiring" ${(prefs.showOrdering || prefs.show_ordering) === 'tmdbAiring' ? 'selected' : ''}>TMDB 播出顺序</option>
-                  <option value="tvdbAiring" ${(prefs.showOrdering || prefs.show_ordering) === 'tvdbAiring' ? 'selected' : ''}>TVDB 播出顺序</option>
-                  <option value="tvdbDvd" ${(prefs.showOrdering || prefs.show_ordering) === 'tvdbDvd' ? 'selected' : ''}>TVDB DVD 顺序</option>
-                  <option value="tvdbAbsolute" ${(prefs.showOrdering || prefs.show_ordering) === 'tvdbAbsolute' ? 'selected' : ''}>TVDB 绝对集号</option>
-                </select>
+                <select id="em-pref-show-ordering">${dict.optionsHtml('show_orderings', prefs.showOrdering || prefs.show_ordering || '', { emptyLabel: '跟随媒体库' })}</select>
               </label>
               <div></div>
             </div>` : ''}
@@ -892,15 +876,7 @@
         ${isAdmin ? `
           <div class="sub-upload-zone" id="sm-dropzone">
             <div class="inline-controls" style="justify-content:center;flex-wrap:wrap">
-              <select id="sm-lang" style="width:auto">
-                <option value="zh">中文 (zh)</option>
-                <option value="zh-CN">简体中文 (zh-CN)</option>
-                <option value="zh-TW">繁体中文 (zh-TW)</option>
-                <option value="en">英文 (en)</option>
-                <option value="ja">日语 (ja)</option>
-                <option value="ko">韩语 (ko)</option>
-                <option value="">自动识别</option>
-              </select>
+              <select id="sm-lang" style="width:auto">${dict.optionsHtml('media_languages', 'zh', { emptyLabel: '自动识别' })}</select>
               <input type="text" id="sm-title" placeholder="字幕标题（可选）" style="width:160px">
               <label class="checkbox-row"><input type="checkbox" id="sm-forced"> 强制 (Forced)</label>
               <label class="checkbox-row"><input type="checkbox" id="sm-default" checked> 设为默认</label>
@@ -921,7 +897,7 @@
               <tr>
                 <td>${s.sub_index}</td>
                 <td><span class="badge accent">${escapeHtml(String(s.format || '').toUpperCase())}</span>${s.is_default ? ' <span class="badge ok">默认</span>' : ''}${s.is_forced ? ' <span class="badge">强制</span>' : ''}</td>
-                <td>${escapeHtml(s.language || '-')}</td>
+                <td>${escapeHtml(s.language ? dict.formatLanguage(s.language).detail : '-')}</td>
                 <td class="small">${escapeHtml(s.title || s.path.split('/').pop())}</td>
                 <td class="small muted">${formatBytes(s.size)}</td>
                 <td>
@@ -945,7 +921,7 @@
               <tr>
                 <td>${s.stream_index}</td>
                 <td><span class="badge">${escapeHtml(String(s.codec || '').toUpperCase())}</span>${s.is_default ? ' <span class="badge ok">默认</span>' : ''}${s.is_forced ? ' <span class="badge">强制</span>' : ''}</td>
-                <td>${escapeHtml(s.language || '-')}</td>
+                <td>${escapeHtml(s.language ? dict.formatLanguage(s.language).detail : '-')}</td>
                 <td class="small">${escapeHtml(s.title || '-')}</td>
                 <td><button type="button" class="btn small" data-int-use="${s.stream_index}">设为默认轨</button></td>
               </tr>`).join('')}</tbody>
@@ -1032,23 +1008,44 @@
         };
       });
       body.querySelectorAll('[data-sub-edit]').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => {
           const idx = Number(b.dataset.subEdit);
           const s = (currentFile.subtitles || []).find((x) => x.sub_index === idx);
           if (!s) return;
-          const lang = prompt('字幕语言代码（如 zh / en / ja）：', s.language || '');
-          if (lang === null) return;
-          const title = prompt('字幕显示标题：', s.title || '');
-          if (title === null) return;
-          try {
-            await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/${idx}`, {
-              method: 'PUT', body: JSON.stringify({ language: lang, title }),
-            });
-            toast('字幕信息已更新');
-            const nd = await fetchDetail(itemId);
-            currentFile = (nd.files || []).find((f) => f.id === currentFile.id) || nd.files?.[0];
-            renderBody(body);
-          } catch (e) { toast(e.message, false); }
+          const oldEditor = $('#sm-inline-edit', body);
+          if (oldEditor) oldEditor.remove();
+          const tr = b.closest('tr');
+          if (!tr) return;
+          const editRow = document.createElement('tr');
+          editRow.id = 'sm-inline-edit';
+          editRow.innerHTML = `
+            <td colspan="6" style="background:var(--bg-soft, rgba(255,255,255,0.03));padding:10px">
+              <div class="inline-controls" style="flex-wrap:wrap;justify-content:space-between">
+                <div class="inline-controls" style="flex-wrap:wrap;flex:1">
+                  <select id="sm-edit-lang" style="width:auto">${dict.optionsHtml('media_languages', s.language || '', { emptyLabel: '未指定语言' })}</select>
+                  <input type="text" id="sm-edit-title" value="${escapeHtml(s.title || '')}" placeholder="字幕显示标题" style="flex:1;min-width:160px">
+                </div>
+                <div class="inline-controls">
+                  <button type="button" class="btn primary small" id="sm-edit-save">保存</button>
+                  <button type="button" class="btn small" id="sm-edit-cancel">取消</button>
+                </div>
+              </div>
+            </td>`;
+          tr.insertAdjacentElement('afterend', editRow);
+          $('#sm-edit-cancel', editRow).onclick = () => editRow.remove();
+          $('#sm-edit-save', editRow).onclick = async () => {
+            const lang = $('#sm-edit-lang', editRow).value;
+            const title = $('#sm-edit-title', editRow).value.trim();
+            try {
+              await api(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/${idx}`, {
+                method: 'PUT', body: JSON.stringify({ language: lang, title }),
+              });
+              toast('字幕信息已更新');
+              const nd = await fetchDetail(itemId);
+              currentFile = (nd.files || []).find((f) => f.id === currentFile.id) || nd.files?.[0];
+              renderBody(body);
+            } catch (e) { toast(e.message, false); }
+          };
         };
       });
       body.querySelectorAll('[data-sub-del]').forEach((b) => {
@@ -1097,7 +1094,7 @@
           <div><span class="muted">总码率</span><span>${f.bitrate ? `${Math.round(f.bitrate / 1000)} kbps` : '-'}</span></div>
           <div><span class="muted">分辨率</span><span>${f.width && f.height ? `${f.width}×${f.height}` : '-'}</span></div>
           <div><span class="muted">时长</span><span>${f.duration_ms ? formatDuration(f.duration_ms / 1000) : '-'}</span></div>
-          <div><span class="muted">探测状态</span><span>${escapeHtml(f.probe_status)}</span></div>
+          <div><span class="muted">探测状态</span><span>${escapeHtml(dict.label('probe_statuses', f.probe_status, f.probe_status))}</span></div>
         </div>
         <table class="data-table" style="margin-top:10px">
           <thead><tr><th>#</th><th>类型</th><th>编码</th><th>语言</th><th>详细参数</th></tr></thead>
@@ -1105,9 +1102,9 @@
             ${(f.streams || []).map((s) => `
               <tr>
                 <td>${s.stream_index}</td>
-                <td>${escapeHtml(s.stream_type)}</td>
+                <td>${escapeHtml(dict.label('stream_types', s.stream_type, s.stream_type))}</td>
                 <td>${escapeHtml(s.codec_long_name || s.codec || '-')}</td>
-                <td>${escapeHtml(s.language || '-')}</td>
+                <td>${escapeHtml(s.language ? dict.formatLanguage(s.language).detail : '-')}</td>
                 <td class="muted small">${escapeHtml([
                   s.profile,
                   s.width && s.height ? `${s.width}×${s.height}` : null,
@@ -1125,7 +1122,7 @@
                 <td>ext:${s.sub_index}</td>
                 <td>外挂字幕</td>
                 <td>${escapeHtml(String(s.format || '').toUpperCase())}</td>
-                <td>${escapeHtml(s.language || '-')}</td>
+                <td>${escapeHtml(s.language ? dict.formatLanguage(s.language).detail : '-')}</td>
                 <td class="muted small">${escapeHtml([formatBytes(s.size), s.is_default ? '默认' : null, s.is_forced ? '强制' : null, s.title].filter(Boolean).join(' · '))}</td>
               </tr>`).join('')}
           </tbody>
@@ -1246,14 +1243,7 @@
         </label>` : ''}
       <form id="ss-form" class="sub-search-bar">
         <input type="text" id="ss-query" value="${escapeHtml(defaultQuery)}" placeholder="输入片名 / 英文名 / S01E01…" required>
-        <select id="ss-lang">
-          <option value="zh-CN">简体中文</option>
-          <option value="zh-TW">繁体中文</option>
-          <option value="en">英语</option>
-          <option value="ja">日语</option>
-          <option value="ko">韩语</option>
-          <option value="all">全部语言</option>
-        </select>
+        <select id="ss-lang">${dict.optionsHtml('subtitle_search_languages', 'zh-CN', { includeMissing: false })}</select>
         <button type="submit" class="btn primary small">${icon('search', 'sm')} 搜索</button>
       </form>
       <div class="sub-search-opts small muted">

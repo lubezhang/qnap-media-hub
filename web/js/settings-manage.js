@@ -1,20 +1,13 @@
 (() => {
-  const { $, escapeHtml, toast, formatBytes, formatTime, api, downloadFile, state, libTypeLabel, libTypeIcon } = window.QI;
+  const { $, escapeHtml, toast, formatBytes, formatTime, api, downloadFile, state, libTypeLabel, libTypeIcon, dict } = window.QI;
 
   function libAgentBadge(agent, collectionType) {
-    const a = String(agent || '').toLowerCase();
-    const map = {
-      'tv.plex.agents.movie': 'Plex Movie',
-      'tv.plex.agents.series': 'Plex Series',
-      'tv.plex.agents.localmedia': '本地媒体',
-      'tv.plex.agents.none': '个人媒体',
-      tmdb: 'TMDB',
-      public: '公开源',
-    };
-    if (map[a]) return map[a];
-    if (collectionType === 'tvshows') return 'Plex Series';
-    if (collectionType === 'other') return '个人媒体';
-    return 'Plex Movie';
+    const a = String(agent || '').trim();
+    const fallbackId = dict.defaultAgentFor(collectionType);
+    if (a && a.toLowerCase() !== 'auto') {
+      return dict.shortLabel('metadata_agents', a, dict.shortLabel('metadata_agents', fallbackId, 'Plex Movie'));
+    }
+    return dict.shortLabel('metadata_agents', fallbackId, 'Plex Movie');
   }
 
   async function renderManageLibraries(root) {
@@ -43,7 +36,7 @@
                 <span class="badge info">${escapeHtml(libAgentBadge(l.agent, l.collection_type))}</span>
                 ${l.enable_watch ? '<span class="badge ok">监听中</span>' : ''}
                 ${l.hidden_from_home ? '<span class="badge">首页隐藏</span>' : ''}
-                ${l.language ? `<span class="badge info">${escapeHtml(l.language)}</span>` : ''}
+                ${l.language ? `<span class="badge info">${escapeHtml(dict.shortLabel('scrape_languages', l.language, l.language))}</span>` : ''}
               </div>
               <div class="muted small" style="margin-top:4px">${(l.paths || []).map((p) => `<code>${escapeHtml(p)}</code>`).join(' ')}</div>
             </div>
@@ -207,13 +200,7 @@
         </div>
       </div>
       <div class="console-toolbar">
-        <select id="con-level">
-          <option value="TRACE">全部 (TRACE+)</option>
-          <option value="DEBUG">DEBUG+</option>
-          <option value="INFO">INFO+</option>
-          <option value="WARN">WARN+</option>
-          <option value="ERROR">ERROR</option>
-        </select>
+        <select id="con-level">${dict.optionsHtml('log_levels', levelFilter)}</select>
         <input type="search" id="con-search" placeholder="过滤关键字…" style="min-width:200px">
         <button class="btn small" id="con-pause">暂停滚动</button>
         <button class="btn small" id="con-clear">清屏</button>
@@ -222,10 +209,10 @@
       <div class="console-box" id="con-box"></div>`;
 
     const box = $('#con-box', root);
-    const rank = { TRACE: 0, DEBUG: 1, INFO: 2, WARN: 3, ERROR: 4 };
+    const rankOf = (lvl) => dict.item('log_levels', String(lvl || '').toUpperCase())?.rank ?? 2;
 
     const match = (e) => {
-      if ((rank[e.level] ?? 2) < (rank[levelFilter] ?? 0)) return false;
+      if (rankOf(e.level) < (dict.item('log_levels', levelFilter)?.rank ?? 0)) return false;
       if (qFilter) {
         const ql = qFilter.toLowerCase();
         return (e.message || '').toLowerCase().includes(ql) || (e.target || '').toLowerCase().includes(ql);

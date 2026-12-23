@@ -1,3 +1,4 @@
+pub mod dict;
 pub mod events;
 pub mod gdm;
 pub mod log_capture;

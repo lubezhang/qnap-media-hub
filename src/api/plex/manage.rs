@@ -693,14 +693,9 @@ pub async fn system_agents(
     if let Err(r) = require_plex_user(&state, &headers, &query) {
         return r;
     }
-    let agents = [
-        ("tv.plex.agents.movie", "Plex Movie", "movie"),
-        ("tv.plex.agents.series", "Plex Series", "show"),
-        ("tv.plex.agents.localmedia", "Plex Local Media", "movie,show"),
-        ("tv.plex.agents.none", "Plex Personal Media", "movie,show"),
-    ];
+    let agents = crate::core::dict::plex_system_agents();
     let mut mc = media_container(agents.len() as i64);
-    for (id, name, types) in agents {
+    for &(id, name, types) in agents {
         mc = mc.child(
             PlexNode::new("Agent")
                 .str("identifier", id)
@@ -710,7 +705,7 @@ pub async fn system_agents(
                 .str("shortIdentifier", id)
                 .child(
                     PlexNode::new("LanguageCode")
-                        .str("code", "zh-CN")
+                        .str("code", crate::core::dict::DEFAULT_SCRAPE_LANGUAGE)
                         .str("code_en", "en-US"),
                 )
                 .str("title", name)

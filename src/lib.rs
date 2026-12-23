@@ -467,6 +467,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/admin/fs", get(admin::browse_fs))
         // 扩展管理端 API（WS / 账户 / 设备 / Webhooks / 仪表盘 / 警报 / 维护 / 诊断）
         .route("/api/admin/ws", get(admin_ext::admin_ws))
+        .route("/api/admin/dictionaries", get(admin_ext::get_dictionaries))
         .route("/api/admin/account", get(admin_ext::get_account))
         .route(
             "/api/admin/account/preferences",

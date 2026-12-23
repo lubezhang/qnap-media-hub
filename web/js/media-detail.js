@@ -1,5 +1,5 @@
 (() => {
-  const { $, escapeHtml, toast, formatBytes, formatDuration, api, state, icon } = window.QI;
+  const { $, escapeHtml, toast, formatBytes, formatDuration, api, state, icon, dict } = window.QI;
   const M = () => window.QnapMediaMenu;
 
   let epViewMode = localStorage.getItem('qnap_ep_view_mode') || 'grid';
@@ -23,7 +23,8 @@
     if (file.container) badges.push(`<span class="badge">${escapeHtml(String(file.container).toUpperCase())}</span>`);
     const subCnt = (file.subtitles || []).length + streams.filter((s) => s.stream_type === 'Subtitle').length;
     if (subCnt > 0) badges.push(`<span class="badge">字幕 ${subCnt}</span>`);
-    badges.push(`<span class="badge ${file.probe_status === 'probed' ? 'ok' : ''}">${file.probe_status === 'probed' ? 'ffprobe 精确' : '轻量解析'}</span>`);
+    const probeMeta = dict.item('probe_statuses', file.probe_status);
+    badges.push(`<span class="badge ${escapeHtml(probeMeta?.badge || '')}">${escapeHtml(probeMeta?.label || file.probe_status || '轻量解析')}</span>`);
     return badges.join('');
   }
 
@@ -39,18 +40,13 @@
 
   function formatAudioLabel(s) {
     const ch = s.channel_layout || (s.channels === 8 ? '7.1' : s.channels === 6 ? '5.1' : s.channels === 2 ? 'Stereo' : s.channels ? `${s.channels}ch` : '');
-    return [s.language || '未知语言', (s.codec || '').toUpperCase(), ch, s.title].filter(Boolean).join(' · ');
+    const langText = s.language ? dict.formatLanguage(s.language).main : '未知语言';
+    return [langText, (s.codec || '').toUpperCase(), ch, s.title].filter(Boolean).join(' · ');
   }
 
   function formatShortLang(code) {
-    const c = String(code || '').toLowerCase().replace('_', '-');
-    if (c === 'zh-cn' || c === 'zh-hans' || c === 'chs' || c === 'sc') return { main: '中文', detail: '中文（简体）' };
-    if (c === 'zh-tw' || c === 'zh-hk' || c === 'zh-hant' || c === 'cht' || c === 'tc') return { main: '中文', detail: '中文（繁體）' };
-    if (c === 'zh' || c === 'chi' || c === 'zho') return { main: '中文', detail: '中文' };
-    if (c === 'en' || c === 'eng' || c.startsWith('en-')) return { main: '英语', detail: 'English' };
-    if (c === 'ja' || c === 'jpn') return { main: '日语', detail: '日本語' };
-    if (c === 'ko' || c === 'kor') return { main: '韩语', detail: '한국어' };
-    return { main: code || '未知语言', detail: code || '' };
+    const info = dict.formatLanguage(code);
+    return { main: info.main || code || '未知语言', detail: info.detail || code || '' };
   }
 
   function formatSubtitleOption(prefix, idx, format, language, title, isForced, isDefault) {
@@ -108,10 +104,8 @@
   }
 
   function crewTypeLabel(t) {
-    if (t === 'Director') return '导演';
-    if (t === 'Writer') return '编剧';
-    if (t === 'Producer') return '制片';
-    return '';
+    if (!t || t === 'Actor') return '';
+    return dict.label('person_types', t, '');
   }
 
   // 复刻 Plex module 12063 + module 56642：按 Cast -> Crew(Director/Writer/Producer) 顺序整理并跨组去重合并角色

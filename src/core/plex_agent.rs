@@ -60,45 +60,46 @@ impl EffectivePlexPrefs {
                 let s = settings.language.trim();
                 (!s.is_empty()).then_some(s)
             })
-            .unwrap_or("zh-CN")
+            .unwrap_or(crate::core::dict::DEFAULT_SCRAPE_LANGUAGE)
             .to_string();
 
-        let country = lp
-            .map(|p| p.country.trim())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = settings.plex_metadata_country.trim();
-                (!s.is_empty()).then_some(s)
-            })
-            .unwrap_or("CN")
-            .to_ascii_uppercase();
+        let country = crate::core::dict::normalize_country_code(
+            lp.map(|p| p.country.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let s = settings.plex_metadata_country.trim();
+                    (!s.is_empty()).then_some(s)
+                })
+                .unwrap_or(crate::core::dict::DEFAULT_COUNTRY),
+        );
 
-        let ratings_source = lp
-            .map(|p| p.ratings_source.trim())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = settings.plex_ratings_source.trim();
-                (!s.is_empty()).then_some(s)
-            })
-            .unwrap_or("auto")
-            .to_ascii_lowercase();
+        let ratings_source = crate::core::dict::normalize_ratings_source(
+            lp.map(|p| p.ratings_source.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let s = settings.plex_ratings_source.trim();
+                    (!s.is_empty()).then_some(s)
+                })
+                .unwrap_or(crate::core::dict::DEFAULT_RATINGS_SOURCE),
+        );
 
         let item_ordering = item_prefs
             .and_then(|v| v.get("showOrdering").or_else(|| v.get("show_ordering")))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let show_ordering = item_ordering
-            .or_else(|| {
-                lp.map(|p| p.show_ordering.trim())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                let s = settings.plex_show_ordering.trim();
-                (!s.is_empty()).then_some(s)
-            })
-            .unwrap_or("tmdbAiring")
-            .to_string();
+        let show_ordering = crate::core::dict::normalize_show_ordering(
+            item_ordering
+                .or_else(|| {
+                    lp.map(|p| p.show_ordering.trim())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    let s = settings.plex_show_ordering.trim();
+                    (!s.is_empty()).then_some(s)
+                })
+                .unwrap_or(crate::core::dict::DEFAULT_SHOW_ORDERING),
+        );
 
         let item_orig_title = item_prefs
             .and_then(|v| v.get("useOriginalTitle").or_else(|| v.get("use_original_title")))
@@ -256,11 +257,7 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
 pub fn normalized_library_agent(lib: &LibraryRecord) -> &str {
     let a = lib.agent.trim();
     if a.is_empty() {
-        if lib.collection_type == "other" {
-            "tv.plex.agents.none"
-        } else {
-            "auto"
-        }
+        crate::core::dict::default_agent_for_library_type(&lib.collection_type)
     } else {
         a
     }
@@ -1309,12 +1306,12 @@ fn parse_search_candidate(
 
 /// 依据 `ratingsSource` 偏好从 `Rating[]` 中挑选评分，缺失时回退 `audienceRating` / `rating`
 pub fn select_rating(meta: &Value, ratings_source: &str) -> Option<f64> {
-    let want = ratings_source.trim().to_ascii_lowercase();
+    let want = crate::core::dict::normalize_ratings_source(ratings_source);
     if let Some(arr) = meta.get("Rating").and_then(|v| v.as_array()) {
         let target_needle = match want.as_str() {
             "imdb" => Some("imdb://"),
-            "tmdb" | "themoviedb" => Some("themoviedb://"),
-            "rottentomatoes" | "rt" => Some("rottentomatoes://"),
+            "tmdb" => Some("themoviedb://"),
+            "rottentomatoes" => Some("rottentomatoes://"),
             _ => None,
         };
         if let Some(needle) = target_needle {

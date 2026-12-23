@@ -208,16 +208,7 @@ fn detect_local_address(headers: &HeaderMap, port: u16) -> String {
 }
 
 fn normalize_item_type(raw: &str) -> Option<String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "movie" | "video" => Some("Movie".to_string()),
-        "series" => Some("Series".to_string()),
-        "season" => Some("Season".to_string()),
-        "episode" => Some("Episode".to_string()),
-        "boxset" => Some("BoxSet".to_string()),
-        "playlist" => Some("Playlist".to_string()),
-        "" => None,
-        _ => Some(raw.trim().to_string()),
-    }
+    crate::core::dict::normalize_jellyfin_item_type(raw)
 }
 
 fn item_dtos_batch(

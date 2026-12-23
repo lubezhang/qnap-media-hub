@@ -1,5 +1,5 @@
 (() => {
-  const { $, escapeHtml, toast, api, state } = window.QI;
+  const { $, escapeHtml, toast, api, state, dict } = window.QI;
 
   function advToggleHtml() {
     return `<button class="btn small ${state.showAdvanced ? 'primary' : ''}" id="toggle-adv-btn">${state.showAdvanced ? '隐藏高级' : '显示高级'}</button>`;
@@ -144,28 +144,20 @@
       </div>
       <div class="setting-row adv-only">
         <div class="setting-info"><strong>默认国家/地区 (X-Plex-Country)</strong><div class="muted small">如 CN / US / JP / HK / TW</div></div>
-        <div class="setting-control narrow"><input id="s-plex-country" value="${escapeHtml(s.plex_metadata_country || 'CN')}" placeholder="CN"></div>
+        <div class="setting-control">
+          <select id="s-plex-country">${dict.optionsHtml('countries', s.plex_metadata_country || 'CN')}</select>
+        </div>
       </div>
       <div class="setting-row adv-only">
         <div class="setting-info"><strong>默认评分来源</strong><div class="muted small">按 Plex <code>ratingsSource</code> 优先级选取影片评分</div></div>
-        <div class="setting-control narrow">
-          <select id="s-plex-ratings">
-            <option value="auto" ${rs === 'auto' ? 'selected' : ''}>自动 (auto)</option>
-            <option value="imdb" ${rs === 'imdb' ? 'selected' : ''}>IMDb</option>
-            <option value="rottentomatoes" ${rs === 'rottentomatoes' ? 'selected' : ''}>烂番茄 (Rotten Tomatoes)</option>
-            <option value="tmdb" ${rs === 'tmdb' ? 'selected' : ''}>TMDB</option>
-          </select>
+        <div class="setting-control">
+          <select id="s-plex-ratings">${dict.optionsHtml('ratings_sources', rs)}</select>
         </div>
       </div>
       <div class="setting-row adv-only">
         <div class="setting-info"><strong>默认剧集排序 (showOrdering)</strong><div class="muted small">传递给 metadata provider 的 <code>episodeOrder</code></div></div>
-        <div class="setting-control narrow">
-          <select id="s-plex-ordering">
-            <option value="tmdbAiring" ${so === 'tmdbAiring' ? 'selected' : ''}>TMDB 播出顺序</option>
-            <option value="tvdbAiring" ${so === 'tvdbAiring' ? 'selected' : ''}>TVDB 播出顺序</option>
-            <option value="tvdbDvd" ${so === 'tvdbDvd' ? 'selected' : ''}>TVDB DVD 顺序</option>
-            <option value="tvdbAbsolute" ${so === 'tvdbAbsolute' ? 'selected' : ''}>TVDB 绝对集号</option>
-          </select>
+        <div class="setting-control">
+          <select id="s-plex-ordering">${dict.optionsHtml('show_orderings', so)}</select>
         </div>
       </div>
       <div class="setting-row adv-only">
@@ -187,7 +179,9 @@
       </div>
       <div class="setting-row">
         <div class="setting-info"><strong>刮削语言</strong><div class="muted small">默认 zh-CN</div></div>
-        <div class="setting-control narrow"><input id="s-lang" value="${escapeHtml(s.language || 'zh-CN')}"></div>
+        <div class="setting-control">
+          <select id="s-lang">${dict.optionsHtml('scrape_languages', s.language || 'zh-CN')}</select>
+        </div>
       </div>
       <div class="setting-row adv-only">
         <div class="setting-info"><strong>TMDB API Base URL</strong></div>
@@ -348,20 +342,20 @@
       </div>
       <div class="setting-row">
         <div class="setting-info"><strong>首选音轨语言</strong></div>
-        <div class="setting-control narrow"><input id="s-aud-lang" value="${escapeHtml(s.default_audio_language || 'zh')}"></div>
+        <div class="setting-control">
+          <select id="s-aud-lang">${dict.optionsHtml('media_languages', s.default_audio_language || 'zh')}</select>
+        </div>
       </div>
       <div class="setting-row">
         <div class="setting-info"><strong>首选字幕语言</strong></div>
-        <div class="setting-control narrow"><input id="s-sub-lang" value="${escapeHtml(s.default_subtitle_language || 'zh')}"></div>
+        <div class="setting-control">
+          <select id="s-sub-lang">${dict.optionsHtml('media_languages', s.default_subtitle_language || 'zh')}</select>
+        </div>
       </div>
       <div class="setting-row">
         <div class="setting-info"><strong>默认字幕模式</strong></div>
         <div class="setting-control">
-          <select id="s-sub-mode">
-            <option value="0" ${s.default_subtitle_mode === 0 ? 'selected' : ''}>手动选择 (Manual)</option>
-            <option value="1" ${s.default_subtitle_mode === 1 ? 'selected' : ''}>外语音频时显示 (Foreign Audio)</option>
-            <option value="2" ${s.default_subtitle_mode === 2 ? 'selected' : ''}>始终开启 (Always On)</option>
-          </select>
+          <select id="s-sub-mode">${dict.optionsHtml('subtitle_modes', String(s.default_subtitle_mode ?? 1))}</select>
         </div>
       </div>`);
     bindAdvToggle(root, () => renderLanguages(root));

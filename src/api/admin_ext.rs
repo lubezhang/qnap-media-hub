@@ -83,6 +83,19 @@ async fn handle_admin_ws(
     }
 }
 
+// ---------- Dictionaries ----------
+
+pub async fn get_dictionaries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_user(&state, &headers, &query) {
+        return r;
+    }
+    Json(crate::core::dict::catalog()).into_response()
+}
+
 // ---------- Account & Preferences ----------
 
 pub async fn get_account(
@@ -137,10 +150,20 @@ pub async fn update_account_preferences(
         .get_user_preferences(&user.id)
         .unwrap_or_else(|_| UserPreferencesRecord::default_for(&user.id));
     if let Some(a) = req.preferred_audio_language {
-        prefs.preferred_audio_language = a.trim().to_string();
+        let norm = crate::core::dict::normalize_media_language(&a);
+        prefs.preferred_audio_language = if norm.is_empty() {
+            crate::core::dict::DEFAULT_MEDIA_LANGUAGE.to_string()
+        } else {
+            norm
+        };
     }
     if let Some(s) = req.preferred_subtitle_language {
-        prefs.preferred_subtitle_language = s.trim().to_string();
+        let norm = crate::core::dict::normalize_media_language(&s);
+        prefs.preferred_subtitle_language = if norm.is_empty() {
+            crate::core::dict::DEFAULT_MEDIA_LANGUAGE.to_string()
+        } else {
+            norm
+        };
     }
     if let Some(m) = req.subtitle_mode {
         prefs.subtitle_mode = m.min(2);

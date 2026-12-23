@@ -10,21 +10,11 @@ use crate::db::{
 };
 
 pub(super) fn plex_type_and_tag(item_type: &str) -> (&'static str, &'static str) {
-    match item_type {
-        "Movie" => ("movie", "Video"),
-        "Series" => ("show", "Directory"),
-        "Season" => ("season", "Directory"),
-        "Episode" => ("episode", "Video"),
-        _ => ("movie", "Video"),
-    }
+    crate::core::dict::plex_item_type_and_tag(item_type)
 }
 
 pub(super) fn plex_section_type(collection_type: &str) -> &'static str {
-    if collection_type == "tvshows" {
-        "show"
-    } else {
-        "movie"
-    }
+    crate::core::dict::plex_section_type(collection_type)
 }
 
 pub(super) fn pagination(headers: &HeaderMap, query: &HashMap<String, String>) -> (usize, usize) {
@@ -49,9 +39,19 @@ pub(super) fn section_node(lib: &LibraryRecord) -> PlexNode {
         .str("key", &lib.id)
         .str("type", plex_section_type(&lib.collection_type))
         .str("title", &lib.name)
-        .str("agent", "tv.plex.agents.movie")
+        .str(
+            "agent",
+            crate::core::dict::resolved_plex_agent(&lib.agent, &lib.collection_type),
+        )
         .str("scanner", "QnapInfuse")
-        .str("language", "zh-CN")
+        .str(
+            "language",
+            lib.language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(crate::core::dict::DEFAULT_SCRAPE_LANGUAGE),
+        )
         .str("uuid", &lib.id)
         .bool("refreshing", false)
         .child(PlexNode::new("Location").str("id", &lib.id).str("path", lib.paths.first().cloned().unwrap_or_default()))

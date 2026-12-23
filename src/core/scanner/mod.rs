@@ -143,14 +143,14 @@ async fn scan_single_library_inner(
     let machine_id = db.get_or_create_machine_id();
 
     let (plex_agent, tmdb, public_meta) = match agent_mode.as_str() {
-        "tv.plex.agents.none" | "tv.plex.agents.localmedia" => (None, None, None),
-        "tv.plex.agents.movie" | "tv.plex.agents.series" => (
+        crate::core::dict::AGENT_NONE | crate::core::dict::AGENT_LOCAL_MEDIA => (None, None, None),
+        crate::core::dict::AGENT_PLEX_MOVIE | crate::core::dict::AGENT_PLEX_SERIES => (
             PlexAgentClient::from_settings(&settings, Some(lib), None, &machine_id),
             None,
             None,
         ),
-        "tmdb" => (None, TmdbClient::from_settings(&settings), None),
-        "public" => (None, None, Some(PublicMetadataClient::from_settings(&settings))),
+        crate::core::dict::AGENT_TMDB => (None, TmdbClient::from_settings(&settings), None),
+        crate::core::dict::AGENT_PUBLIC => (None, None, Some(PublicMetadataClient::from_settings(&settings))),
         _ => {
             let pa = PlexAgentClient::from_settings(&settings, Some(lib), None, &machine_id);
             let tc = TmdbClient::from_settings(&settings);
@@ -162,7 +162,7 @@ async fn scan_single_library_inner(
             (pa, tc, pm)
         }
     };
-    let disable_nfo = agent_mode == "tv.plex.agents.none";
+    let disable_nfo = agent_mode == crate::core::dict::AGENT_NONE;
     let allow_local_assets = !disable_nfo && lib.prefer_nfo && settings.prefer_local_assets;
     let col_threshold = lib
         .agent_prefs

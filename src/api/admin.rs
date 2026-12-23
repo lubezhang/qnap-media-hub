@@ -239,27 +239,30 @@ pub async fn create_library(
     if req.name.trim().is_empty() || clean_paths.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "媒体库名称和路径不能为空");
     }
-    let default_agent = if req.collection_type.eq_ignore_ascii_case("other")
-        || req.collection_type.eq_ignore_ascii_case("homevideos")
-    {
-        "tv.plex.agents.none"
-    } else {
-        "auto"
-    };
+    let collection_type = crate::core::dict::normalize_collection_type(&req.collection_type);
+    let default_agent = crate::core::dict::default_agent_for_library_type(collection_type);
     let agent = req
         .agent
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_agent);
-    let agent_prefs = req.agent_prefs.unwrap_or_default();
+    let norm_lang = req
+        .language
+        .as_deref()
+        .map(crate::core::dict::normalize_scrape_language)
+        .filter(|s| !s.is_empty());
+    let mut agent_prefs = req.agent_prefs.unwrap_or_default();
+    agent_prefs.country = crate::core::dict::normalize_country_code(&agent_prefs.country);
+    agent_prefs.ratings_source = crate::core::dict::normalize_ratings_source(&agent_prefs.ratings_source);
+    agent_prefs.show_ordering = crate::core::dict::normalize_show_ordering(&agent_prefs.show_ordering);
     let lib = match state.db.create_library_full(
         req.name.trim(),
-        &req.collection_type,
+        collection_type,
         &clean_paths,
         req.prefer_nfo,
         req.enable_watch,
-        req.language.as_deref(),
+        norm_lang.as_deref(),
         req.auto_collections,
         req.hidden_from_home,
         agent,
@@ -329,18 +332,26 @@ pub async fn update_library(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&existing.agent);
+    let norm_lang = req
+        .language
+        .as_deref()
+        .map(crate::core::dict::normalize_scrape_language)
+        .filter(|s| !s.is_empty());
     let needs_rescan = req.auto_scan
         && (existing.paths != clean_paths
             || existing.agent != agent
-            || existing.language.as_deref() != req.language.as_deref());
-    let agent_prefs = req.agent_prefs.unwrap_or(existing.agent_prefs);
+            || existing.language.as_deref() != norm_lang.as_deref());
+    let mut agent_prefs = req.agent_prefs.unwrap_or(existing.agent_prefs);
+    agent_prefs.country = crate::core::dict::normalize_country_code(&agent_prefs.country);
+    agent_prefs.ratings_source = crate::core::dict::normalize_ratings_source(&agent_prefs.ratings_source);
+    agent_prefs.show_ordering = crate::core::dict::normalize_show_ordering(&agent_prefs.show_ordering);
     match state.db.update_library_full(
         &id,
         req.name.trim(),
         &clean_paths,
         req.prefer_nfo,
         req.enable_watch,
-        req.language.as_deref(),
+        norm_lang.as_deref(),
         req.auto_collections,
         req.hidden_from_home,
         agent,
@@ -1344,7 +1355,7 @@ pub async fn save_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
-    Json(s): Json<AppSettings>,
+    Json(mut s): Json<AppSettings>,
 ) -> Response {
     let user = match require_user(&state, &headers, &query) {
         Ok(u) => u,
@@ -1353,6 +1364,43 @@ pub async fn save_settings(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
+    let norm_lang = crate::core::dict::normalize_scrape_language(&s.language);
+    s.language = if norm_lang.is_empty() {
+        crate::core::dict::DEFAULT_SCRAPE_LANGUAGE.to_string()
+    } else {
+        norm_lang
+    };
+    let norm_country = crate::core::dict::normalize_country_code(&s.plex_metadata_country);
+    s.plex_metadata_country = if norm_country.is_empty() {
+        crate::core::dict::DEFAULT_COUNTRY.to_string()
+    } else {
+        norm_country
+    };
+    let norm_ratings = crate::core::dict::normalize_ratings_source(&s.plex_ratings_source);
+    s.plex_ratings_source = if norm_ratings.is_empty() {
+        crate::core::dict::DEFAULT_RATINGS_SOURCE.to_string()
+    } else {
+        norm_ratings
+    };
+    let norm_ordering = crate::core::dict::normalize_show_ordering(&s.plex_show_ordering);
+    s.plex_show_ordering = if norm_ordering.is_empty() {
+        crate::core::dict::DEFAULT_SHOW_ORDERING.to_string()
+    } else {
+        norm_ordering
+    };
+    let norm_aud = crate::core::dict::normalize_media_language(&s.default_audio_language);
+    s.default_audio_language = if norm_aud.is_empty() {
+        crate::core::dict::DEFAULT_MEDIA_LANGUAGE.to_string()
+    } else {
+        norm_aud
+    };
+    let norm_sub = crate::core::dict::normalize_media_language(&s.default_subtitle_language);
+    s.default_subtitle_language = if norm_sub.is_empty() {
+        crate::core::dict::DEFAULT_MEDIA_LANGUAGE.to_string()
+    } else {
+        norm_sub
+    };
+    s.default_subtitle_mode = s.default_subtitle_mode.min(2);
     match state.db.save_settings(&s) {
         Ok(()) => {
             state.logs.set_max_files(s.log_max_files);

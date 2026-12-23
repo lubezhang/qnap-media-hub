@@ -19,7 +19,8 @@
     const wp = getWebPrefs();
     const root = document.documentElement.style;
     const sizeMap = { small: '16px', medium: '20px', large: '26px' };
-    root.setProperty('--sub-size', sizeMap[wp.sub_size] || '20px');
+    const dictSize = window.QnapDict?.item('web_sub_sizes', wp.sub_size)?.extra;
+    root.setProperty('--sub-size', dictSize || sizeMap[wp.sub_size] || '20px');
     root.setProperty('--sub-color', wp.sub_color || '#ffffff');
     const alpha = typeof wp.sub_bg_opacity === 'number' ? wp.sub_bg_opacity : 0.65;
     root.setProperty('--sub-bg', `rgba(0,0,0,${Math.max(0, Math.min(1, alpha))})`);

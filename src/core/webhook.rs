@@ -132,12 +132,8 @@ fn map_event_to_webhook(ev: &ServerEvent, server_name: &str) -> Option<(&'static
             protocol,
             client_name,
         } => {
-            let name = match state.as_str() {
-                "playing" => "media.play",
-                "paused" => "media.pause",
-                "stopped" => "media.stop",
-                "scrobble" => "media.scrobble",
-                _ => return None,
+            let Some(name) = crate::core::dict::webhook_event_for_playback_state(&state) else {
+                return None;
             };
             Some((
                 name,
@@ -154,9 +150,9 @@ fn map_event_to_webhook(ev: &ServerEvent, server_name: &str) -> Option<(&'static
             ))
         }
         ServerEvent::LibraryUpdated { library_id } => Some((
-            "library.new",
+            crate::core::dict::WEBHOOK_EVENT_LIBRARY_NEW,
             json!({
-                "event": "library.new",
+                "event": crate::core::dict::WEBHOOK_EVENT_LIBRARY_NEW,
                 "Server": { "title": server_name },
                 "Library": { "id": library_id },
                 "timestamp": now_iso(),

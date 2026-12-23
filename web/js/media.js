@@ -1,5 +1,5 @@
 (() => {
-  const { $, escapeHtml, toast, formatBytes, formatDuration, getWebPrefs, api, openModal, closeModal, state, libTypeLabel, libTypeIcon, icon } = window.QI;
+  const { $, escapeHtml, toast, formatBytes, formatDuration, getWebPrefs, api, openModal, closeModal, state, libTypeLabel, libTypeIcon, icon, dict } = window.QI;
 
   function posterBadgeText(item) {
     const b = item.badges || {};
@@ -27,7 +27,7 @@
     const isPlayable = item.item_type === 'Movie' || item.item_type === 'Episode';
     const sub = item.item_type === 'Episode'
       ? `S${item.season_number || 1}E${item.episode_number || 1}`
-      : (item.year || (item.item_type === 'Series' ? '剧集' : '电影'));
+      : (item.year || dict.label('media_item_types', item.item_type, '电影'));
     const fallbackIcon = isSeries ? 'tv' : 'movie';
     return `
       <div class="poster-card" data-item-id="${escapeHtml(item.id)}">
@@ -178,23 +178,9 @@
           <div class="page-subtitle">${libObj ? `${escapeHtml(libTypeLabel(libObj.collection_type))} · ${escapeHtml((libObj.paths || []).join(' / '))}` : '跨媒体库检索与筛选'}${initGenre ? ` · 类型：${escapeHtml(initGenre)}` : ''}${initPerson ? ` · 演职员：${escapeHtml(initPerson)}` : ''}</div>
         </div>
         <div class="inline-controls">
-          <select id="b-type">
-            <option value="Movie,Series">全部条目</option>
-            <option value="Movie">仅电影/视频</option>
-            <option value="Series">仅剧集</option>
-          </select>
-          <select id="b-filter">
-            <option value="">全部状态</option>
-            <option value="unplayed">未看</option>
-            <option value="played">已看</option>
-            <option value="favorite">收藏</option>
-          </select>
-          <select id="b-sort">
-            <option value="DateCreated:desc">最近添加</option>
-            <option value="SortName:asc">标题 A-Z</option>
-            <option value="ProductionYear:desc">年份倒序</option>
-            <option value="CommunityRating:desc">评分倒序</option>
-          </select>
+          <select id="b-type">${dict.optionsHtml('media_browse_types', 'Movie,Series', { includeMissing: false })}</select>
+          <select id="b-filter">${dict.optionsHtml('media_browse_filters', '', { includeMissing: false })}</select>
+          <select id="b-sort">${dict.optionsHtml('media_browse_sorts', 'DateCreated:desc', { includeMissing: false })}</select>
           <input type="search" id="b-search" placeholder="筛选片名…">
           ${initGenre ? `<button class="btn small" id="b-clear-genre">清除类型筛选</button>` : ''}
           ${initPerson ? `<button class="btn small" id="b-clear-person">清除演职员筛选</button>` : ''}
