@@ -9,6 +9,13 @@ use crate::db::{
 
 const FILE_BATCH_CHUNK: usize = 500;
 
+pub struct LibraryFileScanState {
+    pub fingerprint: String,
+    pub item_title: String,
+    pub metadata_locked: bool,
+    pub has_online_id: bool,
+}
+
 impl Database {
     pub fn get_media_file_by_path(&self, path: &str) -> Result<Option<MediaFileRecord>, String> {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
@@ -821,6 +828,43 @@ impl Database {
                 let rec = r.map_err(|e| e.to_string())?;
                 out.insert(rec.file_id.clone(), rec);
             }
+        }
+        Ok(out)
+    }
+
+    pub fn list_library_file_scan_states(
+        &self,
+        library_id: &str,
+    ) -> Result<HashMap<String, LibraryFileScanState>, String> {
+        let conn = self.read_lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT mf.path, mf.fingerprint, mi.title, mi.metadata_locked,
+                        (CASE WHEN COALESCE(mi.plex_guid, '') != ''
+                                OR COALESCE(mi.tmdb_id, '') != ''
+                                OR COALESCE(mi.imdb_id, '') != '' THEN 1 ELSE 0 END)
+                 FROM media_files mf
+                 JOIN media_items mi ON mi.id = mf.item_id
+                 WHERE mi.library_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![library_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    LibraryFileScanState {
+                        fingerprint: r.get(1)?,
+                        item_title: r.get(2)?,
+                        metadata_locked: r.get::<_, i32>(3)? != 0,
+                        has_online_id: r.get::<_, i32>(4)? != 0,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (p, st) = r.map_err(|e| e.to_string())?;
+            out.insert(p, st);
         }
         Ok(out)
     }

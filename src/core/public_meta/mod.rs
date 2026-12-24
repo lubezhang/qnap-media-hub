@@ -350,14 +350,24 @@ impl PublicMetadataClient {
             }
         }
 
-        // Bangumi 官方免 Key API 补全动画/华语演职员高清头像（严格精确片名+年份匹配）
+        // Bangumi 官方免 Key API 补全动画/华语中文片名与演职员高清头像（严格精确片名+年份匹配）
+        let title_needs_zh = self.wants_zh() && !title.chars().any(is_cjk);
         let need_bangumi = !self.bangumi_base.is_empty()
-            && (people.iter().filter(|p| p.person_type == "Actor").count() < 3
+            && (title_needs_zh
+                || people.iter().filter(|p| p.person_type == "Actor").count() < 3
                 || people.iter().take(12).any(|p| p.thumb.is_none()));
         if need_bangumi {
-            let bgm_people = self
-                .fetch_bangumi_credits(&title, original_title.as_deref(), year)
+            let (bgm_zh_title, bgm_people) = self
+                .fetch_bangumi_enrichment(&title, original_title.as_deref(), year)
                 .await;
+            if title_needs_zh {
+                if let Some(zh) = bgm_zh_title.filter(|z| z != &title) {
+                    if original_title.is_none() {
+                        original_title = Some(title.clone());
+                    }
+                    title = zh;
+                }
+            }
             merge_bangumi_credits(&mut people, bgm_people);
         }
 
@@ -707,13 +717,23 @@ impl PublicMetadataClient {
             .as_deref()
             .and_then(|d| d.get(..4))
             .and_then(|y| y.parse::<i32>().ok());
+        let title_needs_zh = self.wants_zh() && !title.chars().any(is_cjk);
         let need_bangumi = !self.bangumi_base.is_empty()
-            && (!people.iter().any(|p| p.person_type == "Actor")
+            && (title_needs_zh
+                || !people.iter().any(|p| p.person_type == "Actor")
                 || people.iter().take(12).any(|p| p.thumb.is_none()));
         if need_bangumi {
-            let bgm_people = self
-                .fetch_bangumi_credits(&title, original_title.as_deref(), year)
+            let (bgm_zh_title, bgm_people) = self
+                .fetch_bangumi_enrichment(&title, original_title.as_deref(), year)
                 .await;
+            if title_needs_zh {
+                if let Some(zh) = bgm_zh_title.filter(|z| z != &title) {
+                    if original_title.is_none() {
+                        original_title = Some(title.clone());
+                    }
+                    title = zh;
+                }
+            }
             merge_bangumi_credits(&mut people, bgm_people);
         }
         let studios = s

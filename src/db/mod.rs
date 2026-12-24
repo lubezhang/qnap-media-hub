@@ -17,6 +17,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, Row, Transaction};
 use uuid::Uuid;
 
+pub use files::LibraryFileScanState;
 pub use media::normalize_dedup_title;
 pub use models::*;
 

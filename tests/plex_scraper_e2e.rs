@@ -1142,3 +1142,232 @@ async fn plex_scraper_concurrency_rate_limit_and_circuit_breaker() {
 
     PlexAgentClient::reset_provider_state(&base_url);
 }
+
+#[tokio::test]
+async fn movie_scan_overwrites_filename_like_nfo_title_and_heals_on_rescan() {
+    let tmp = TempDir::new().unwrap();
+    let media_dir = tmp.path().join("media");
+    let movie_dir = media_dir.join("Mojin.The.Worm.Valley.2018");
+    fs::create_dir_all(&movie_dir).unwrap();
+    let video_path = movie_dir.join("Mojin.The.Worm.Valley.2018.1080p.mkv");
+    fs::write(&video_path, b"fake-video-content-mojin").unwrap();
+    fs::write(
+        movie_dir.join("Mojin.The.Worm.Valley.2018.1080p.nfo"),
+        r#"<movie>
+            <title>Mojin.The.Worm.Valley.2018.1080p</title>
+            <year>2018</year>
+            <fileinfo><streamdetails><video><title>Mojin.The.Worm.Valley.2018.1080p</title></video></streamdetails></fileinfo>
+            <uniqueid type="imdb">tt1160419</uniqueid>
+        </movie>"#,
+    )
+    .unwrap();
+
+    // 本地 Mock Plex Provider：返回中文正式片名「云南虫谷」
+    let mock_router = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                Json(json!({
+                    "MediaProvider": {
+                        "title": "Title Fix Mock",
+                        "identifier": "tv.plex.provider.metadata",
+                        "Feature": [
+                            { "type": "match", "key": "/library/metadata/matches" },
+                            { "type": "metadata", "key": "/library/metadata" }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/library/metadata/matches",
+            post(|| async {
+                Json(json!({
+                    "MediaContainer": {
+                        "Metadata": [{
+                            "ratingKey": "mojin2018",
+                            "guid": "plex://movie/mojin2018",
+                            "title": "云南虫谷",
+                            "originalTitle": "Mojin: The Worm Valley",
+                            "year": 2018
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/library/metadata/mojin2018",
+            get(|| async {
+                Json(json!({
+                    "MediaContainer": {
+                        "Metadata": [{
+                            "ratingKey": "mojin2018",
+                            "guid": "plex://movie/mojin2018",
+                            "title": "云南虫谷",
+                            "originalTitle": "Mojin: The Worm Valley",
+                            "year": 2018,
+                            "summary": "胡八一一行人深入云南虫谷寻找雮尘珠。",
+                            "Guid": [
+                                { "id": "imdb://tt1160419" },
+                                { "id": "tmdb://568160" }
+                            ]
+                        }]
+                    }
+                }))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let data_dir = tmp.path().join("data");
+    let paths = AppPaths::from_data_dir(&data_dir);
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
+    let state = AppState::with_probe(
+        Arc::new(AppConfig { port: 8621, ..cfg }),
+        Arc::new(paths.clone()),
+        db,
+        probe,
+    );
+    let app = build_app(state);
+
+    // 管理员登录
+    let (st, login) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "login failed: {login}");
+    let token = login["token"].as_str().unwrap().to_string();
+
+    // 配置 Plex Provider
+    let (st, cur_settings) = send_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/admin/settings")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut updated = cur_settings;
+    updated["plex_metadata_enabled"] = json!(true);
+    updated["plex_metadata_url"] = json!(mock_url);
+    updated["plex_metadata_token"] = json!("tok-title-fix");
+    updated["prefer_local_assets"] = json!(true);
+    updated["enable_public_fallback"] = json!(false);
+    updated["tmdb_api_key"] = json!("");
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri("/api/admin/settings")
+            .header("x-emby-token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(updated.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 创建并扫描电影库
+    let (st, lib_res) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "Movies",
+                    "collection_type": "movies",
+                    "paths": [media_dir.to_string_lossy()],
+                    "prefer_nfo": true,
+                    "agent": "tv.plex.agents.movie"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create lib failed: {lib_res}");
+    let lib_id = lib_res["id"].as_str().unwrap().to_string();
+
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/admin/libraries/{lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, list1) = send_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/admin/media?library_id={lib_id}&types=Movie"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list1["items"][0]["title"], json!("云南虫谷"));
+    let item_id = list1["items"][0]["id"].as_str().unwrap().to_string();
+
+    // 模拟修复前的存量记录：文件指纹未变，但数据库里标题仍是原始文件名
+    {
+        let conn = Connection::open(&paths.db_path).unwrap();
+        conn.execute(
+            "UPDATE media_items SET title = 'Mojin.The.Worm.Valley.2018.1080p' WHERE id = ?1",
+            [&item_id],
+        )
+        .unwrap();
+    }
+
+    // 再次扫描，必须自动触发重刮自愈为「云南虫谷」
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/admin/libraries/{lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, list2) = send_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/admin/media?library_id={lib_id}&types=Movie"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list2["items"][0]["title"], json!("云南虫谷"));
+
+    qnap_media_hub::core::plex_agent::PlexAgentClient::reset_provider_state(&mock_url);
+}

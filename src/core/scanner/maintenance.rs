@@ -157,7 +157,10 @@ pub async fn refresh_library_metadata(
         .filter(|i| {
             matches!(i.item_type.as_str(), "Movie" | "Series")
                 && !i.metadata_locked
-                && (i.plex_guid.is_some() || i.tmdb_id.is_some() || i.imdb_id.is_some())
+                && (i.plex_guid.is_some()
+                    || i.tmdb_id.is_some()
+                    || i.imdb_id.is_some()
+                    || nfo::looks_like_raw_filename_title(&i.title))
         })
         .collect();
     let total = targets.len() as i64;
@@ -169,15 +172,15 @@ pub async fn refresh_library_metadata(
     let plex_opt = PlexAgentClient::from_settings(&settings, lib_opt.as_ref(), None, &machine_id);
 
     for (idx, item) in targets.iter().enumerate() {
-        let Some(ref_id) = item
+        let ref_id_opt = item
             .plex_guid
             .as_deref()
             .or(item.tmdb_id.as_deref())
-            .or(item.imdb_id.as_deref())
-        else {
-            continue;
-        };
-        if parse_plex_id(ref_id).is_some() {
+            .or(item.imdb_id.as_deref());
+        let needs_plex_check = ref_id_opt
+            .map(|r| parse_plex_id(r).is_some())
+            .unwrap_or(true);
+        if needs_plex_check {
             if let Some(ref pa) = plex_opt {
                 if pa.is_in_cooldown() {
                     let st = pa.provider_status();
@@ -189,7 +192,14 @@ pub async fn refresh_library_metadata(
                 }
             }
         }
-        if rematch_item_by_tmdb(db, paths, &item.id, ref_id).await.is_ok() {
+        let ok = if let Some(ref_id) = ref_id_opt {
+            rematch_item_by_tmdb(db, paths, &item.id, ref_id)
+                .await
+                .is_ok()
+        } else {
+            refresh_single_item(db, paths, &item.id).await.is_ok()
+        };
+        if ok {
             refreshed += 1;
         }
         if let Some(ev) = events {
@@ -721,8 +731,13 @@ pub async fn refresh_single_item(
                 nfo::find_movie_nfo(vp).and_then(|p| nfo::parse_nfo_file(&p))
             };
             if let Some(n) = nfo_opt {
+                let raw_stem = vp.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if !is_locked("title", &item) {
-                    if let Some(v) = n.title { item.title = v; }
+                    if let Some(v) = n.title {
+                        if !nfo::is_filename_like_title(&v, raw_stem) {
+                            item.title = v;
+                        }
+                    }
                 }
                 if !is_locked("original_title", &item) && n.original_title.is_some() {
                     item.original_title = n.original_title;
@@ -771,8 +786,11 @@ pub async fn refresh_single_item(
         }
     }
 
-    // 2) 若已有 Plex GUID / TMDB / 公开源 ID 或 IMDb ID，尝试在线拉取最新元数据与演职员头像（只覆盖未锁字段）
-    if (item.plex_guid.is_some() || item.tmdb_id.is_some() || item.imdb_id.is_some())
+    // 2) 若已有 Plex GUID / TMDB / 公开源 ID、IMDb ID 或标题仍是文件名样式，尝试在线拉取最新元数据与演职员头像（只覆盖未锁字段）
+    if (item.plex_guid.is_some()
+        || item.tmdb_id.is_some()
+        || item.imdb_id.is_some()
+        || nfo::looks_like_raw_filename_title(&item.title))
         && (item.item_type == "Movie" || item.item_type == "Series")
     {
         let settings = db.get_settings().unwrap_or_default();
@@ -796,7 +814,7 @@ pub async fn refresh_single_item(
         let raw_tid = item.tmdb_id.clone();
         let raw_imdb = item.imdb_id.clone();
 
-        let meta_res = if let (Some(ref pa), Some(ref pg)) = (&plex_opt, &raw_pguid) {
+        let mut meta_res = if let (Some(ref pa), Some(ref pg)) = (&plex_opt, &raw_pguid) {
             if let Some((_, pkey)) = parse_plex_id(pg) {
                 used_plex = true;
                 let auto_col = lib
@@ -872,6 +890,86 @@ pub async fn refresh_single_item(
         } else {
             None
         };
+
+        // 若未命中外部 ID（或老条目尚未绑定 ID），按清洗后的片名+年份兜底在线检索
+        if meta_res.is_none() {
+            let (clean_q, parsed_year) = parser::clean_video_name(&item.title);
+            let search_title = if clean_q.trim().is_empty() {
+                item.title.clone()
+            } else {
+                clean_q
+            };
+            let search_year = item.year.or(parsed_year);
+            if let Some(ref pa) = plex_opt {
+                if !pa.is_in_cooldown() {
+                    let auto_col = lib
+                        .as_ref()
+                        .map(|l| l.auto_collections)
+                        .unwrap_or(settings.auto_collections_enabled);
+                    let guid_hint = raw_imdb.as_deref().map(|i| format!("imdb://{i}"));
+                    let fname = files
+                        .first()
+                        .and_then(|f| Path::new(&f.path).file_name())
+                        .and_then(|s| s.to_str());
+                    let found = if is_series {
+                        pa.search_and_fetch_tv(&search_title, search_year, guid_hint.as_deref(), fname)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        pa.search_and_fetch_movie(
+                            &search_title,
+                            search_year,
+                            guid_hint.as_deref(),
+                            fname,
+                            None,
+                            auto_col,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                    };
+                    if found.is_some() {
+                        used_plex = true;
+                        meta_res = found;
+                    }
+                }
+            }
+            if meta_res.is_none() {
+                if let Some(ref c) = tmdb_opt {
+                    meta_res = if is_series {
+                        c.search_and_fetch_tv(&search_title, search_year)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        c.search_and_fetch_movie(&search_title, search_year)
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                }
+            }
+            if meta_res.is_none() {
+                if let Some(ref pc) = pub_client_opt {
+                    let found = if is_series {
+                        pc.search_and_fetch_tv(&search_title, search_year)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        pc.search_and_fetch_movie(&search_title, search_year)
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    if found.is_some() {
+                        used_public = true;
+                        meta_res = found;
+                    }
+                }
+            }
+        }
 
         if let Some(mut m) = meta_res {
             if !is_locked("title", &item) && !m.title.is_empty() {

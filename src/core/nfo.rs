@@ -183,8 +183,14 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
                     (_, "set") if meta.collection_name.is_none() => {
                         meta.collection_name = Some(text);
                     }
-                    (_, "title") if meta.title.is_none() => meta.title = Some(text),
-                    (_, "originaltitle") if meta.original_title.is_none() => {
+                    (None | Some("movie") | Some("tvshow") | Some("episodedetails") | Some("season"), "title")
+                        if meta.title.is_none() =>
+                    {
+                        meta.title = Some(text)
+                    }
+                    (None | Some("movie") | Some("tvshow") | Some("episodedetails") | Some("season"), "originaltitle")
+                        if meta.original_title.is_none() =>
+                    {
                         meta.original_title = Some(text)
                     }
                     (_, "tagline") if meta.tagline.is_none() => meta.tagline = Some(text),
@@ -265,6 +271,84 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
     }
 
     meta
+}
+
+const VIDEO_EXT_SUFFIXES: &[&str] = &[
+    ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".iso", ".rmvb", ".wmv", ".flv", ".webm",
+];
+
+const RELEASE_TAGS: &[&str] = &[
+    "1080p", "2160p", "720p", "480p", "x264", "x265", "h264", "h265", "hevc", "avc", "bluray",
+    "bdrip", "webrip", "hdrip", "dvdrip", "remux", "dts", "dtshd", "truehd", "atmos", "ddp5",
+    "aac2",
+];
+
+/// 判断标题是否看起来像未经清洗的原始文件名/发布名（例如 `Mojin.The.Worm.Valley.2018.1080p`、`Attack.on.Titan.THE.LAST.ATTACK`）。
+/// 刻意放行 `Mr. & Mrs. Smith`、`Dr. Strangelove`、`S.H.I.E.L.D.`、`Ne Zha 2`、`封神第一部：朝歌风云` 等正常片名。
+pub fn looks_like_raw_filename_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if VIDEO_EXT_SUFFIXES.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+    if lower.contains("web-dl") {
+        return true;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut dot_joins = 0usize;
+    let mut dots = 0usize;
+    let mut spaces = 0usize;
+    let mut underscores = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '.' => {
+                dots += 1;
+                if i > 0
+                    && i + 1 < chars.len()
+                    && !chars[i - 1].is_whitespace()
+                    && !chars[i + 1].is_whitespace()
+                {
+                    dot_joins += 1;
+                }
+            }
+            ' ' => spaces += 1,
+            '_' => underscores += 1,
+            _ => {}
+        }
+    }
+    if dot_joins >= 2
+        && dots > spaces
+        && trimmed.split('.').any(|seg| seg.chars().count() >= 3)
+    {
+        return true;
+    }
+    if underscores >= 2 && spaces == 0 {
+        return true;
+    }
+    for tok in lower.split(|c: char| matches!(c, '.' | '_' | '-' | ' ' | '[' | ']' | '(' | ')')) {
+        if RELEASE_TAGS.contains(&tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断给定标题是否应视为文件名占位/污染标题（含 NFO 直接回声原始带点号/下划线的文件主干名）。
+pub fn is_filename_like_title(title: &str, raw_file_stem: &str) -> bool {
+    if looks_like_raw_filename_title(title) {
+        return true;
+    }
+    let stem = raw_file_stem.trim();
+    if !stem.is_empty()
+        && title.trim().eq_ignore_ascii_case(stem)
+        && (stem.contains('.') || stem.contains('_') || looks_like_raw_filename_title(stem))
+    {
+        return true;
+    }
+    false
 }
 
 const IMG_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "tbn"];
@@ -457,5 +541,50 @@ mod tests {
         let raw = "Release Group Info\nIMDb: https://www.imdb.com/title/tt0816692/\nEnjoy!";
         let m = parse_nfo_str(raw);
         assert_eq!(m.imdb_id.as_deref(), Some("tt0816692"));
+    }
+
+    #[test]
+    fn ignores_nested_streamdetails_title_and_reads_root_movie_title() {
+        let nested_only = r#"
+        <movie>
+          <year>2018</year>
+          <fileinfo><streamdetails><video><title>Mojin.The.Worm.Valley.2018.1080p</title></video></streamdetails></fileinfo>
+          <uniqueid type="imdb">tt1160419</uniqueid>
+        </movie>"#;
+        let m1 = parse_nfo_str(nested_only);
+        assert_eq!(m1.title, None);
+        assert_eq!(m1.imdb_id.as_deref(), Some("tt1160419"));
+
+        let with_root = r#"
+        <movie>
+          <fileinfo><streamdetails><video><title>wrong.track.title</title></video></streamdetails></fileinfo>
+          <title>云南虫谷</title>
+          <originaltitle>Mojin: The Worm Valley</originaltitle>
+        </movie>"#;
+        let m2 = parse_nfo_str(with_root);
+        assert_eq!(m2.title.as_deref(), Some("云南虫谷"));
+        assert_eq!(m2.original_title.as_deref(), Some("Mojin: The Worm Valley"));
+    }
+
+    #[test]
+    fn detects_raw_filename_titles_without_false_positives() {
+        assert!(looks_like_raw_filename_title("Mojin.The.Worm.Valley"));
+        assert!(looks_like_raw_filename_title("Attack.on.Titan.THE.LAST.ATTACK"));
+        assert!(looks_like_raw_filename_title("Demon.Slayer.the.Movie"));
+        assert!(looks_like_raw_filename_title("Jujutsu.Kaisen.0.The.Movie"));
+        assert!(looks_like_raw_filename_title("哪吒Nezha.Birth.of.the.Demon.Child"));
+        assert!(looks_like_raw_filename_title("Mojin_The_Worm_Valley_2018"));
+        assert!(looks_like_raw_filename_title("Movie 1080p WEB-DL"));
+        assert!(looks_like_raw_filename_title("Film.mkv"));
+
+        assert!(!looks_like_raw_filename_title("Mr. & Mrs. Smith"));
+        assert!(!looks_like_raw_filename_title("Dr. Strangelove"));
+        assert!(!looks_like_raw_filename_title("S.H.I.E.L.D."));
+        assert!(!looks_like_raw_filename_title("Ne Zha 2"));
+        assert!(!looks_like_raw_filename_title("封神第一部：朝歌风云"));
+        assert!(!looks_like_raw_filename_title("云南虫谷"));
+
+        assert!(is_filename_like_title("Dune.2021", "Dune.2021"));
+        assert!(!is_filename_like_title("沙丘", "Dune.2021"));
     }
 }

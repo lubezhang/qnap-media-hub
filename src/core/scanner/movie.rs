@@ -25,19 +25,23 @@ pub(super) async fn process_movie(
     tmdb: Option<&TmdbClient>,
     public_meta: Option<&PublicMetadataClient>,
     probe: Option<&ProbeManager>,
+    force_rescrape: bool,
 ) -> Result<bool, String> {
     let path_str = video_path.to_string_lossy().to_string();
     let (size, mtime_ms, fingerprint) = file_stat(video_path)?;
     let seen_at = now_iso();
 
-    if let Some(existing) = db.get_media_file_by_path(&path_str)? {
-        if existing.fingerprint == fingerprint {
-            db.touch_media_file_seen(&path_str, &seen_at)?;
-            return Ok(true);
+    if !force_rescrape {
+        if let Some(existing) = db.get_media_file_by_path(&path_str)? {
+            if existing.fingerprint == fingerprint {
+                db.touch_media_file_seen(&path_str, &seen_at)?;
+                return Ok(true);
+            }
         }
     }
 
     let parsed = parser::parse_movie_path(video_path);
+    let raw_stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let movie_dir = video_path.parent();
     let pm_hints = movie_dir
         .map(|d| PlexMatchHints::load_merged(&[d]))
@@ -51,11 +55,29 @@ pub(super) async fn process_movie(
 
     let mut image_paths = nfo::discover_movie_images(video_path);
 
-    // 优先级：.plexmatch > NFO > 内联标签 > 文件/目录解析
+    let raw_nfo_title = nfo_meta
+        .as_ref()
+        .and_then(|n| n.title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_nfo_title = raw_nfo_title
+        .filter(|t| !nfo::is_filename_like_title(t, raw_stem))
+        .map(str::to_string);
+    let nfo_is_stub = nfo_meta
+        .as_ref()
+        .map(|n| n.overview.is_none() && n.people.is_empty() && n.genres.is_empty())
+        .unwrap_or(false);
+    // 仅当本地 NFO 提供的是明确人工整理的正式片名（非文件名样式、且非仅回声文件名的空壳 NFO）时，才阻止在线刮削覆盖 title
+    let has_authoritative_nfo_title = clean_nfo_title
+        .as_deref()
+        .map(|t| !(nfo_is_stub && t.eq_ignore_ascii_case(parsed.title.trim())))
+        .unwrap_or(false);
+
+    // 优先级：.plexmatch > 有效 NFO 正式片名 > 内联标签 > 文件/目录解析
     let mut title = pm_hints
         .title
         .clone()
-        .or_else(|| nfo_meta.as_ref().and_then(|n| n.title.clone()))
+        .or_else(|| clean_nfo_title.clone())
         .unwrap_or_else(|| parsed.title.clone());
     let mut original_title = nfo_meta.as_ref().and_then(|n| n.original_title.clone());
     let mut year = pm_hints
@@ -99,7 +121,7 @@ pub(super) async fn process_movie(
     // 对齐 Plex Movie Scanner：单电影且非 Plex Versions 目录时，用规范目录名辅助搜索
     if dir_file_count == 1
         && pm_hints.title.is_none()
-        && nfo_meta.as_ref().and_then(|n| n.title.as_ref()).is_none()
+        && clean_nfo_title.is_none()
     {
         if let Some(dir_name) = movie_dir.and_then(|d| d.file_name()).and_then(|s| s.to_str()) {
             let parent_str = movie_dir.map(|d| d.to_string_lossy()).unwrap_or_default();
@@ -135,7 +157,9 @@ pub(super) async fn process_movie(
 
     let mut online_filled = false;
     if let Some(pa) = plex_agent {
-        let need_online = overview.is_none()
+        let need_online = force_rescrape
+            || nfo::looks_like_raw_filename_title(&title)
+            || overview.is_none()
             || image_paths.primary.is_none()
             || plex_guid.is_none()
             || people.is_empty();
@@ -171,7 +195,8 @@ pub(super) async fn process_movie(
                     imdb_id = tm.imdb_id;
                 }
                 if pm_hints.title.is_none()
-                    && nfo_meta.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                    && !has_authoritative_nfo_title
+                    && !tm.title.trim().is_empty()
                 {
                     title = tm.title;
                 }
@@ -229,7 +254,9 @@ pub(super) async fn process_movie(
 
     if !online_filled {
     if let Some(client) = tmdb {
-        let need_online = overview.is_none()
+        let need_online = force_rescrape
+            || nfo::looks_like_raw_filename_title(&title)
+            || overview.is_none()
             || image_paths.primary.is_none()
             || tmdb_id.is_none()
             || people.is_empty();
@@ -261,7 +288,8 @@ pub(super) async fn process_movie(
                     imdb_id = tm.imdb_id;
                 }
                 if pm_hints.title.is_none()
-                    && nfo_meta.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                    && !has_authoritative_nfo_title
+                    && !tm.title.trim().is_empty()
                 {
                     title = tm.title;
                 }
@@ -313,8 +341,11 @@ pub(super) async fn process_movie(
             }
         }
     } else if let Some(pub_client) = public_meta {
-        let need_online =
-            overview.is_none() || image_paths.primary.is_none() || people.is_empty();
+        let need_online = force_rescrape
+            || nfo::looks_like_raw_filename_title(&title)
+            || overview.is_none()
+            || image_paths.primary.is_none()
+            || people.is_empty();
         if need_online {
             let fetched = if let Some(iid) = imdb_id.as_deref() {
                 pub_client.fetch_movie_by_imdb(iid).await.ok()
@@ -330,7 +361,8 @@ pub(super) async fn process_movie(
                     imdb_id = tm.imdb_id;
                 }
                 if pm_hints.title.is_none()
-                    && nfo_meta.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                    && !has_authoritative_nfo_title
+                    && !tm.title.trim().is_empty()
                 {
                     title = tm.title;
                 }

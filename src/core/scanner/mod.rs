@@ -392,7 +392,8 @@ async fn scan_single_library_inner(
         HashMap::new();
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
     let mut ignore_cache: HashMap<PathBuf, PlexIgnoreRules> = HashMap::new();
-    let existing_fps = db.list_library_file_fingerprints(&lib.id).unwrap_or_default();
+    let has_online_agent = plex_agent.is_some() || tmdb.is_some() || public_meta.is_some();
+    let existing_states = db.list_library_file_scan_states(&lib.id).unwrap_or_default();
     let mut unchanged_paths: Vec<String> = Vec::new();
 
     let custom_ignores: Vec<String> = settings
@@ -523,29 +524,39 @@ async fn scan_single_library_inner(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
+            let mut force_rescrape = false;
             if let Ok((_, _, fp)) = file_stat(&file_path) {
                 let path_str = file_path.to_string_lossy().to_string();
-                if existing_fps.get(&path_str).map(|s| s == &fp).unwrap_or(false) {
-                    unchanged_paths.push(path_str);
-                    processed += 1;
-                    matched += 1;
-                    if let Some(rep) = reporter.as_deref_mut() {
-                        rep.report(
-                            "scraping",
-                            total,
-                            processed,
-                            matched,
-                            failed,
-                            Some(&fname),
-                            Some(format!("跳过未变更文件：{fname}")),
-                            false,
-                        );
+                if let Some(st) = existing_states.get(&path_str) {
+                    if st.fingerprint == fp {
+                        let needs_title_heal = !st.metadata_locked
+                            && lib.collection_type != "other"
+                            && (crate::core::nfo::looks_like_raw_filename_title(&st.item_title)
+                                || (has_online_agent && !st.has_online_id));
+                        if !needs_title_heal {
+                            unchanged_paths.push(path_str);
+                            processed += 1;
+                            matched += 1;
+                            if let Some(rep) = reporter.as_deref_mut() {
+                                rep.report(
+                                    "scraping",
+                                    total,
+                                    processed,
+                                    matched,
+                                    failed,
+                                    Some(&fname),
+                                    Some(format!("跳过未变更文件：{fname}")),
+                                    false,
+                                );
+                            }
+                            if unchanged_paths.len() >= 500 {
+                                db.batch_touch_media_files_seen(&unchanged_paths, &now_iso())?;
+                                unchanged_paths.clear();
+                            }
+                            continue;
+                        }
+                        force_rescrape = true;
                     }
-                    if unchanged_paths.len() >= 500 {
-                        db.batch_touch_media_files_seen(&unchanged_paths, &now_iso())?;
-                        unchanged_paths.clear();
-                    }
-                    continue;
                 }
             }
             if let Some(rep) = reporter.as_deref_mut() {
@@ -596,6 +607,7 @@ async fn scan_single_library_inner(
                     tmdb.as_ref(),
                     public_meta.as_ref(),
                     active_probe,
+                    force_rescrape,
                 )
                 .await
             };

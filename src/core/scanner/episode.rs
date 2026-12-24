@@ -69,11 +69,29 @@ pub(super) async fn process_episode(
         } else {
             None
         };
+        let show_dir_name = series_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let clean_show_nfo_title = show_nfo
+            .as_ref()
+            .and_then(|n| n.title.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !nfo::is_filename_like_title(t, show_dir_name))
+            .map(str::to_string);
+        let show_nfo_is_stub = show_nfo
+            .as_ref()
+            .map(|n| n.overview.is_none() && n.people.is_empty() && n.genres.is_empty())
+            .unwrap_or(false);
+        let has_authoritative_show_nfo_title = clean_show_nfo_title
+            .as_deref()
+            .map(|t| !(show_nfo_is_stub && t.eq_ignore_ascii_case(parsed.series_title.trim())))
+            .unwrap_or(false);
         let mut s_images = nfo::discover_series_images(&series_dir);
         let mut s_title = pm_hints
             .title
             .clone()
-            .or_else(|| show_nfo.as_ref().and_then(|n| n.title.clone()))
+            .or_else(|| clean_show_nfo_title.clone())
             .unwrap_or_else(|| parsed.series_title.clone());
         let mut s_orig = show_nfo.as_ref().and_then(|n| n.original_title.clone());
         let mut s_year = pm_hints
@@ -153,7 +171,8 @@ pub(super) async fn process_episode(
                         s_imdb = tm.imdb_id;
                     }
                     if pm_hints.title.is_none()
-                        && show_nfo.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                        && !has_authoritative_show_nfo_title
+                        && !tm.title.trim().is_empty()
                     {
                         s_title = tm.title;
                     }
@@ -233,7 +252,8 @@ pub(super) async fn process_episode(
                         s_imdb = tm.imdb_id;
                     }
                     if pm_hints.title.is_none()
-                        && show_nfo.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                        && !has_authoritative_show_nfo_title
+                        && !tm.title.trim().is_empty()
                     {
                         s_title = tm.title;
                     }
@@ -316,7 +336,8 @@ pub(super) async fn process_episode(
                         s_imdb = tm.imdb_id;
                     }
                     if pm_hints.title.is_none()
-                        && show_nfo.as_ref().and_then(|n| n.title.as_ref()).is_none()
+                        && !has_authoritative_show_nfo_title
+                        && !tm.title.trim().is_empty()
                     {
                         s_title = tm.title;
                     }

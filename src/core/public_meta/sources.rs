@@ -505,15 +505,15 @@ impl PublicMetadataClient {
 
     // ---------- Bangumi 官方开放 API（免 Key，补全动画/华语演职员高清头像） ----------
 
-    pub(super) async fn fetch_bangumi_credits(
+    pub(super) async fn fetch_bangumi_enrichment(
         &self,
         title: &str,
         original_title: Option<&str>,
         year: Option<i32>,
-    ) -> Vec<PersonEntry> {
+    ) -> (Option<String>, Vec<PersonEntry>) {
         let base = self.bangumi_base.trim();
         if base.is_empty() || title.trim().is_empty() {
-            return Vec::new();
+            return (None, Vec::new());
         }
         let search_url = format!("{base}/v0/search/subjects?limit=8");
         let payload = serde_json::json!({
@@ -528,21 +528,28 @@ impl PublicMetadataClient {
             .send()
             .await
         else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         if !resp.status().is_success() {
-            return Vec::new();
+            return (None, Vec::new());
         }
         let Ok(search_json) = resp.json::<Value>().await else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         let Some(data) = search_json.get("data").and_then(Value::as_array) else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         let Some(subject_id) = pick_exact_bangumi_subject_id(data, title, original_title, year)
         else {
-            return Vec::new();
+            return (None, Vec::new());
         };
+        let zh_title = data
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_i64) == Some(subject_id))
+            .and_then(|item| item.get("name_cn").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().any(super::is_cjk))
+            .map(str::to_string);
 
         let mut out: Vec<PersonEntry> = Vec::new();
         let chars_url = format!("{base}/v0/subjects/{subject_id}/characters");
@@ -629,7 +636,7 @@ impl PublicMetadataClient {
             }
         }
 
-        out
+        (zh_title, out)
     }
 
     // ---------- IMDb Suggest 国际演员精准头像兜底 ----------
