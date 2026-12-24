@@ -529,6 +529,11 @@
       api('/api/admin/updater/status'),
     ]);
     let st = status0;
+    let logOpen = false;
+    let logContent = '';
+    let logLoading = false;
+    let releaseNotesOpen = null;
+    const EMPTY_LOG_HINT = '（暂无执行日志：完成检查更新或一键升级后会在此记录运行过程）';
 
     const phaseLabel = (p) => ({
       idle: '空闲',
@@ -572,7 +577,7 @@
                 ${data.qts && data.qts.is_qts ? '一键下载并安装' : '下载并校验更新包'}
               </button>
               ${hasFile ? `<button type="button" class="btn small" id="btn-upd-download">下载 .qpkg 文件</button>` : ''}
-              <button type="button" class="btn small" id="btn-upd-log">查看升级日志</button>
+              <button type="button" class="btn small" id="btn-upd-log">${logOpen ? '收起执行日志' : '查看执行日志'}</button>
             </div>
           </div>
 
@@ -604,11 +609,14 @@
             ${data.downloaded_sha256 ? `<div style="grid-column:1 / -1"><span class="muted">已校验 SHA-256</span><code style="word-break:break-all">${escapeHtml(data.downloaded_sha256)}</code></div>` : ''}
           </div>
 
-          ${rel && rel.body ? `
-            <details style="margin-top:8px">
-              <summary class="small" style="cursor:pointer;color:var(--accent)">查看版本说明（Release Notes）</summary>
+          ${rel && rel.body ? (() => {
+            const notesOpen = releaseNotesOpen === null ? Boolean(data.update_available) : releaseNotesOpen;
+            return `
+            <details id="upd-release-notes" ${notesOpen ? 'open' : ''} style="margin-top:8px">
+              <summary class="small" style="cursor:pointer;color:var(--accent)">版本更新说明（Release Notes）</summary>
               <pre style="white-space:pre-wrap;font-size:12px;line-height:1.5;margin-top:8px;padding:10px;border-radius:8px;background:rgba(0,0,0,0.25);max-height:240px;overflow:auto">${escapeHtml(rel.body)}</pre>
-            </details>` : ''}
+            </details>`;
+          })() : ''}
 
           ${lastInst ? `
             <div class="muted small" style="margin-top:10px;border-top:1px solid rgba(255,255,255,0.06);padding-top:8px">
@@ -616,11 +624,37 @@
               ${lastInst.finished_at ? `（${escapeHtml(fmtTime(lastInst.finished_at))}）` : ''}
             </div>` : ''}
 
-          <div id="upd-log-box" class="hidden" style="margin-top:12px">
-            <div class="muted small" style="margin-bottom:6px">升级日志（<code>data/logs/updater.log</code>）</div>
-            <pre id="upd-log-content" style="white-space:pre-wrap;font-size:12px;line-height:1.45;padding:10px;border-radius:8px;background:rgba(0,0,0,0.3);max-height:260px;overflow:auto"></pre>
+          <div id="upd-log-box" class="${logOpen ? '' : 'hidden'}" style="margin-top:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <div class="muted small">升级执行日志（<code>data/logs/updater.log</code>）</div>
+              <button type="button" class="btn small ghost" id="btn-upd-log-refresh">刷新</button>
+            </div>
+            <pre id="upd-log-content" style="white-space:pre-wrap;font-size:12px;line-height:1.45;padding:10px;border-radius:8px;background:rgba(0,0,0,0.3);max-height:260px;overflow:auto">${escapeHtml(logLoading ? '正在加载日志…' : (logContent || EMPTY_LOG_HINT))}</pre>
           </div>
         </div>`;
+    };
+
+    const fetchUpdaterLog = async ({ showLoading = false } = {}) => {
+      if (showLoading) {
+        logLoading = true;
+        const preLoading = $('#upd-log-content', root);
+        if (preLoading) preLoading.textContent = '正在加载日志…';
+      }
+      try {
+        const r = await api('/api/admin/updater/log?lines=200');
+        logContent = r.log || '';
+      } catch (e) {
+        logContent = `加载日志失败：${e.message}`;
+      } finally {
+        logLoading = false;
+      }
+      if (root.isConnected && location.hash === '#!/settings/server/updates') {
+        const pre = $('#upd-log-content', root);
+        if (pre) {
+          pre.textContent = logContent || EMPTY_LOG_HINT;
+          pre.scrollTop = pre.scrollHeight;
+        }
+      }
     };
 
     const startPollingIfNeeded = (data) => {
@@ -634,6 +668,11 @@
           }
           try {
             st = await api('/api/admin/updater/status');
+            if (logOpen) await fetchUpdaterLog();
+            if (!root.isConnected || location.hash !== '#!/settings/server/updates') {
+              clearUpdateTimers();
+              return;
+            }
             refreshStatusCard();
           } catch (_) { /* ignore transient */ }
         }, 1200);
@@ -665,6 +704,12 @@
     };
 
     const bindStatusActions = () => {
+      const notesEl = $('#upd-release-notes', root);
+      if (notesEl) {
+        notesEl.ontoggle = () => {
+          releaseNotesOpen = notesEl.open;
+        };
+      }
       const btnCheck = $('#btn-upd-check', root);
       if (btnCheck) {
         btnCheck.onclick = async () => {
@@ -677,6 +722,7 @@
             st = await api('/api/admin/updater/status').catch(() => st);
           }
           refreshStatusCard();
+          if (logOpen) fetchUpdaterLog();
         };
       }
       const btnInst = $('#btn-upd-install', root);
@@ -727,16 +773,19 @@
       if (btnLog) {
         btnLog.onclick = async () => {
           const box = $('#upd-log-box', root);
-          const pre = $('#upd-log-content', root);
-          if (!box || !pre) return;
-          box.classList.remove('hidden');
-          pre.textContent = '正在加载日志…';
-          try {
-            const r = await api('/api/admin/updater/log?lines=200');
-            pre.textContent = r.log || '（暂无升级日志）';
-          } catch (e) {
-            pre.textContent = `加载日志失败：${e.message}`;
+          if (!box) return;
+          logOpen = !logOpen;
+          box.classList.toggle('hidden', !logOpen);
+          btnLog.textContent = logOpen ? '收起执行日志' : '查看执行日志';
+          if (logOpen) {
+            await fetchUpdaterLog({ showLoading: !logContent });
           }
+        };
+      }
+      const btnLogRefresh = $('#btn-upd-log-refresh', root);
+      if (btnLogRefresh) {
+        btnLogRefresh.onclick = async () => {
+          await fetchUpdaterLog({ showLoading: false });
         };
       }
     };
@@ -745,6 +794,10 @@
       const slot = $('#updater-status-slot', root);
       if (!slot) return;
       slot.innerHTML = renderStatusCard(st);
+      if (logOpen) {
+        const pre = $('#upd-log-content', root);
+        if (pre) pre.scrollTop = pre.scrollHeight;
+      }
       bindStatusActions();
       startPollingIfNeeded(st);
     };

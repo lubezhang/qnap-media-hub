@@ -738,6 +738,13 @@ impl UpdaterManager {
                     rt.last_error = None;
                 });
                 if is_newer {
+                    append_updater_log(
+                        paths,
+                        &format!(
+                            "Checked updates ({repo}, channel={channel}): new version {} available (current {cur})",
+                            info.version
+                        ),
+                    );
                     if let Some(bus) = events {
                         bus.emit_alert(
                             db,
@@ -747,10 +754,24 @@ impl UpdaterManager {
                             Some(&format!("当前版本：{cur}，渠道：{channel}")),
                         );
                     }
+                } else {
+                    append_updater_log(
+                        paths,
+                        &format!(
+                            "Checked updates ({repo}, channel={channel}): up to date (current {cur}, latest {})",
+                            info.version
+                        ),
+                    );
                 }
                 Ok(self.get_status(db, paths))
             }
             Ok(None) => {
+                append_updater_log(
+                    paths,
+                    &format!(
+                        "Checked updates ({repo}, channel={channel}): no matching ARM64 QPKG release found"
+                    ),
+                );
                 let msg = if channel == "prerelease" {
                     "尚未找到包含 ARM64 .qpkg 的 Release 版本".to_string()
                 } else {
@@ -768,6 +789,10 @@ impl UpdaterManager {
                 Ok(self.get_status(db, paths))
             }
             Err(e) => {
+                append_updater_log(
+                    paths,
+                    &format!("Check updates failed ({repo}, channel={channel}): {e}"),
+                );
                 self.update_runtime(|rt| {
                     if !self.busy.load(AtomicOrdering::SeqCst) {
                         rt.phase = "failed".to_string();

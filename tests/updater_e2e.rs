@@ -215,6 +215,23 @@ async fn updater_check_download_verify_and_auth() {
     assert_eq!(val["latest_release"]["version"], "9.9.9");
     assert_eq!(val["latest_release"]["asset_name"], asset_name);
 
+    // 2.1 检查更新后应写入 updater.log
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/admin/updater/log?lines=50")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let log_val: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    let log_text = log_val["log"].as_str().unwrap_or("");
+    assert!(log_text.contains("Checked updates"), "expected check log entry, got: {log_text}");
+    assert!(log_text.contains("9.9.9"), "expected version in check log entry, got: {log_text}");
+
     // 3. 同步下载并执行 4 重校验
     let resp = app
         .clone()
@@ -234,6 +251,23 @@ async fn updater_check_download_verify_and_auth() {
     assert_eq!(val["phase"], "ready");
     assert_eq!(val["downloaded_file"], asset_name);
     assert_eq!(val["downloaded_sha256"], sha);
+
+    // 3.1 下载并校验后 updater.log 应包含 Verified 记录
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/admin/updater/log?lines=50")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let log_val: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    let log_text = log_val["log"].as_str().unwrap_or("");
+    assert!(log_text.contains("Verified"), "expected Verified log entry, got: {log_text}");
+    assert!(log_text.contains(asset_name), "expected asset name in Verified log entry, got: {log_text}");
 
     // 4. 下载接口返回完全一致的字节
     let resp = app
