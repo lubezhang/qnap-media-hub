@@ -92,7 +92,6 @@
           ${item('#!/settings/manage/libraries', 'library', '媒体库管理')}
           ${item('#!/settings/manage/troubleshooting', 'wrench', '故障排除')}
           ${item('#!/settings/manage/console', 'terminal', '控制台')}
-          ${item('#!/settings/manage/extensions', 'puzzle', '扩展能力说明')}
         ` : ''}
       `;
     }
@@ -153,7 +152,6 @@
       if (currentHash === '#!/settings/manage/libraries') return await window.QnapManage.renderManageLibraries(root);
       if (currentHash === '#!/settings/manage/troubleshooting') return await window.QnapManage.renderTroubleshooting(root);
       if (currentHash === '#!/settings/manage/console') return await window.QnapManage.renderConsole(root);
-      if (currentHash === '#!/settings/manage/extensions') return window.QnapManage.renderExtensionsInfo(root);
 
       await window.QnapMedia.renderHome(root);
     } catch (e) {

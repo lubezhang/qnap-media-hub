@@ -256,33 +256,5 @@
     };
   }
 
-  function renderExtensionsInfo(root) {
-    root.innerHTML = `
-      <div class="page-head">
-        <div>
-          <h2>扩展能力说明</h2>
-          <div class="page-subtitle">与 Plex Media Server 可选/历史模块的对应关系</div>
-        </div>
-      </div>
-      <div class="two-col">
-        <div class="card">
-          <h3>优化版本 (Optimized Versions)</h3>
-          <p class="muted small" style="line-height:1.6">当前为纯 Direct Play 架构，不提供后台预转码任务。如同一电影有 4K Remux 与 1080p 两个文件，扫描器会自动聚合为多版本，客户端可直接切换版本播放。</p>
-        </div>
-        <div class="card">
-          <h3>Live TV & DVR</h3>
-          <p class="muted small" style="line-height:1.6">面向 QNAP 无电视卡硬件环境已精简移除，避免常驻 Tuner 服务与数据库表膨胀。</p>
-        </div>
-        <div class="card">
-          <h3>旧版插件 (Python 2.7 Agents)</h3>
-          <p class="muted small" style="line-height:1.6">Plex 官方已废弃旧版 Python 插件框架；本项目以 Rust 原生高速刮削与 Plex 默认元数据提供端替代，零外部运行库依赖。</p>
-        </div>
-        <div class="card">
-          <h3>现代扩展方式</h3>
-          <p class="muted small" style="line-height:1.6">推荐使用 <strong>Webhooks</strong> 对接 Telegram / 企业微信 / 飞书 / Home Assistant，或使用原生 Jellyfin / Plex API 对接外部自动化工具。</p>
-        </div>
-      </div>`;
-  }
-
-  window.QnapManage = { renderManageLibraries, renderTroubleshooting, renderConsole, renderExtensionsInfo };
+  window.QnapManage = { renderManageLibraries, renderTroubleshooting, renderConsole };
 })();
