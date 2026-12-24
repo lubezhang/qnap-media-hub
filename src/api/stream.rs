@@ -82,10 +82,60 @@ fn video_content_type(path: &Path) -> &'static str {
 
 fn subtitle_content_type(format: &str) -> &'static str {
     match format.to_ascii_lowercase().as_str() {
-        "srt" => "application/x-subrip; charset=utf-8",
+        "srt" | "subrip" => "application/x-subrip; charset=utf-8",
         "ass" | "ssa" => "text/x-ssa; charset=utf-8",
-        "vtt" => "text/vtt; charset=utf-8",
+        "vtt" | "webvtt" => "text/vtt; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubtitleStreamTail {
+    Stream { format: String },
+    HlsPlaylist,
+}
+
+/// 解析 Jellyfin 字幕流路径尾段，支持 `Stream.{format}`、`{startPositionTicks}/Stream.{format}` 与 `subtitles.m3u8`（忽略大小写）。
+fn parse_subtitle_stream_tail(tail: &str) -> Option<SubtitleStreamTail> {
+    let trimmed = tail.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("subtitles.m3u8") {
+        return Some(SubtitleStreamTail::HlsPlaylist);
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    let last = match parts.as_slice() {
+        [last] => *last,
+        [ticks, last] if ticks.parse::<i64>().is_ok() => *last,
+        _ => return None,
+    };
+    if last.len() <= 7 || !last[..7].eq_ignore_ascii_case("stream.") {
+        return None;
+    }
+    let fmt = &last[7..];
+    if fmt.is_empty() || !fmt.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(SubtitleStreamTail::Stream {
+        format: fmt.to_ascii_lowercase(),
+    })
+}
+
+fn ensure_vtt_timestamp_map(vtt: String) -> String {
+    if vtt.contains("X-TIMESTAMP-MAP=") {
+        return vtt;
+    }
+    const TIME_MAP: &str = "X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n";
+    let clean = vtt.trim_start_matches('\u{feff}');
+    if let Some(rest) = clean.strip_prefix("WEBVTT\r\n") {
+        format!("WEBVTT\n{TIME_MAP}{rest}")
+    } else if let Some(rest) = clean.strip_prefix("WEBVTT\n") {
+        format!("WEBVTT\n{TIME_MAP}{rest}")
+    } else if let Some(rest) = clean.strip_prefix("WEBVTT") {
+        format!("WEBVTT\n{TIME_MAP}\n{}", rest.trim_start())
+    } else {
+        format!("WEBVTT\n{TIME_MAP}\n{clean}")
     }
 }
 
@@ -238,27 +288,182 @@ pub async fn stream_video(
 
 pub async fn stream_subtitle(
     State(state): State<AppState>,
-    AxumPath((item_id, media_source_id, index_str, format)): AxumPath<(String, String, String, String)>,
+    AxumPath((item_id, media_source_id, index_str, tail)): AxumPath<(String, String, String, String)>,
     method: Method,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let user = match require_user(&state, &headers, &query) {
-        Ok(u) => u,
-        Err(resp) => return resp,
+    let Some(parsed_tail) = parse_subtitle_stream_tail(&tail) else {
+        return json_error(StatusCode::NOT_FOUND, "无效的字幕流路径");
     };
-    if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
-        return json_error(StatusCode::FORBIDDEN, "无权访问该字幕");
+    // 兼容 Infuse/外部播放器直拉 DeliveryUrl（无认证头），同时若请求携带 Token 则严格校验有效性及 ACL
+    let auth_info = crate::auth::extract_client_auth(&headers, &query);
+    if auth_info.token.is_some() {
+        let user = match require_user(&state, &headers, &query) {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+        if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
+            return json_error(StatusCode::FORBIDDEN, "无权访问该字幕");
+        }
+    } else if !matches!(state.db.get_media_item(&item_id), Ok(Some(_))) {
+        return json_error(StatusCode::NOT_FOUND, "未找到媒体条目");
     }
+
     let Ok(sub_index) = index_str.parse::<i32>() else {
         return json_error(StatusCode::BAD_REQUEST, "无效字幕索引");
     };
-    let Some(sub) = state.db.get_subtitle(&media_source_id, sub_index).ok().flatten() else {
+
+    // 严格校验 media_source_id 归属当前 item_id；仅当客户端传入 item_id 自身（含去连字符形式）时才按条目回退查找
+    let found = match state.db.get_media_file_by_id(&media_source_id) {
+        Ok(Some(file)) if file.item_id == item_id => state
+            .db
+            .get_subtitle(&file.id, sub_index)
+            .ok()
+            .flatten()
+            .map(|sub| (file, sub)),
+        Ok(Some(_)) => return json_error(StatusCode::NOT_FOUND, "未找到外挂字幕"),
+        _ => {
+            let item_id_compact = item_id.replace('-', "");
+            if media_source_id == item_id || media_source_id == item_id_compact {
+                state
+                    .db
+                    .list_media_files_for_item(&item_id)
+                    .ok()
+                    .and_then(|files| {
+                        files.into_iter().find_map(|f| {
+                            state
+                                .db
+                                .get_subtitle(&f.id, sub_index)
+                                .ok()
+                                .flatten()
+                                .map(|sub| (f, sub))
+                        })
+                    })
+            } else {
+                None
+            }
+        }
+    };
+    let Some((file, sub)) = found else {
         return json_error(StatusCode::NOT_FOUND, "未找到外挂字幕");
     };
+
+    if matches!(parsed_tail, SubtitleStreamTail::HlsPlaylist) {
+        let secs = file
+            .duration_ms
+            .filter(|d| *d > 0)
+            .map(|d| ((d + 999) / 1000).max(1))
+            .unwrap_or(3600);
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-ALLOW-CACHE:NO\n#EXT-X-TARGETDURATION:{secs}\n#EXTINF:{secs}.000,\n0/Stream.vtt?addVttTimeMap=true\n#EXT-X-ENDLIST\n"
+        );
+        let body_bytes = playlist.into_bytes();
+        let len = body_bytes.len();
+        let body = if method == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(body_bytes)
+        };
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                "application/vnd.apple.mpegurl; charset=utf-8",
+            )
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let SubtitleStreamTail::Stream { format: path_fmt } = parsed_tail else {
+        unreachable!()
+    };
+    let req_format = query
+        .get("format")
+        .or_else(|| query.get("Format"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or(path_fmt);
+    let add_vtt_time_map = query
+        .get("addVttTimeMap")
+        .or_else(|| query.get("AddVttTimeMap"))
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+
     let path = Path::new(&sub.path);
-    let ct = subtitle_content_type(&format);
-    let etag = format!("\"{}-{}\"", sub.size, sub.mtime_ms);
+    let src_fmt = sub.format.to_ascii_lowercase();
+    let etag = format!("\"{}-{}-{}\"", sub.size, sub.mtime_ms, req_format);
+
+    if matches!(req_format.as_str(), "vtt" | "webvtt")
+        && (matches!(src_fmt.as_str(), "srt" | "ass" | "ssa")
+            || (matches!(src_fmt.as_str(), "vtt" | "webvtt") && add_vtt_time_map))
+    {
+        let bytes = match tokio::fs::read(path).await {
+            Ok(b) => b,
+            Err(_) => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut body_str = if matches!(src_fmt.as_str(), "vtt" | "webvtt") {
+            text.into_owned()
+        } else if src_fmt == "srt" {
+            probe::srt_to_webvtt(&text)
+        } else {
+            probe::ass_to_webvtt(&text)
+        };
+        if add_vtt_time_map {
+            body_str = ensure_vtt_timestamp_map(body_str);
+        }
+        let body_bytes = body_str.into_bytes();
+        let len = body_bytes.len();
+        let builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "public, max-age=3600");
+        let body = if method == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(body_bytes)
+        };
+        return builder
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    if matches!(req_format.as_str(), "srt" | "subrip") && matches!(src_fmt.as_str(), "ass" | "ssa") {
+        let bytes = match tokio::fs::read(path).await {
+            Ok(b) => b,
+            Err(_) => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let body_bytes = probe::ass_to_srt(&text).into_bytes();
+        let len = body_bytes.len();
+        let builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/x-subrip; charset=utf-8")
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "public, max-age=3600");
+        let body = if method == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(body_bytes)
+        };
+        return builder
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let ct = {
+        let c = subtitle_content_type(&req_format);
+        if c == "application/octet-stream" {
+            subtitle_content_type(&src_fmt)
+        } else {
+            c
+        }
+    };
     serve_file_with_range(path, &method, &headers, ct, etag, Some("public, max-age=3600"))
         .await
         .0
@@ -489,5 +694,46 @@ mod tests {
             Some(Ok(ByteRange { start: 90, end: 99 }))
         );
         assert_eq!(parse_single_range("bytes=100-120", 100), Some(Err(())));
+    }
+
+    #[test]
+    fn parses_subtitle_stream_tails() {
+        assert_eq!(
+            parse_subtitle_stream_tail("Stream.ssa"),
+            Some(SubtitleStreamTail::Stream {
+                format: "ssa".into()
+            })
+        );
+        assert_eq!(
+            parse_subtitle_stream_tail("0/Stream.ssa"),
+            Some(SubtitleStreamTail::Stream {
+                format: "ssa".into()
+            })
+        );
+        assert_eq!(
+            parse_subtitle_stream_tail("123456/stream.SRT"),
+            Some(SubtitleStreamTail::Stream {
+                format: "srt".into()
+            })
+        );
+        assert_eq!(
+            parse_subtitle_stream_tail("Stream.vtt"),
+            Some(SubtitleStreamTail::Stream {
+                format: "vtt".into()
+            })
+        );
+        assert_eq!(
+            parse_subtitle_stream_tail("subtitles.m3u8"),
+            Some(SubtitleStreamTail::HlsPlaylist)
+        );
+        assert_eq!(
+            parse_subtitle_stream_tail("Subtitles.M3U8"),
+            Some(SubtitleStreamTail::HlsPlaylist)
+        );
+        assert_eq!(parse_subtitle_stream_tail("abc/Stream.ssa"), None);
+        assert_eq!(parse_subtitle_stream_tail("0/1/Stream.ssa"), None);
+        assert_eq!(parse_subtitle_stream_tail("other.ssa"), None);
+        assert_eq!(parse_subtitle_stream_tail("0/Stream."), None);
+        assert_eq!(parse_subtitle_stream_tail("0/Stream.ssa?bad"), None);
     }
 }

@@ -149,6 +149,10 @@ fn jellyfin_router() -> Router<AppState> {
             "/Items/{item_id}/PlaybackInfo",
             get(jellyfin::get_playback_info).post(jellyfin::get_playback_info),
         )
+        .route(
+            "/Users/{user_id}/Items/{item_id}/PlaybackInfo",
+            get(jellyfin::get_playback_info_for_user).post(jellyfin::get_playback_info_for_user),
+        )
         // 图片资源
         .route(
             "/Items/{item_id}/Images/{image_type}",
@@ -176,8 +180,8 @@ fn jellyfin_router() -> Router<AppState> {
             get(stream::stream_video).head(stream::stream_video),
         )
         .route(
-            "/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
-            get(stream::stream_subtitle),
+            "/Videos/{item_id}/{media_source_id}/Subtitles/{index}/{*tail}",
+            get(stream::stream_subtitle).head(stream::stream_subtitle),
         )
         // 播放进度、会话、已看、收藏
         .route("/Sessions/Playing", post(jellyfin::sessions_playing))

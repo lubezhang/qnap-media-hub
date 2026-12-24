@@ -55,6 +55,114 @@ fn image_tags_for(item: &MediaItemRecord) -> Value {
     Value::Object(map)
 }
 
+fn jellyfin_video_range_pair(raw: Option<&str>) -> (&'static str, &'static str) {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ("Unknown", "Unknown");
+    };
+    match v.to_ascii_uppercase().as_str() {
+        "SDR" => ("SDR", "SDR"),
+        "HDR10" | "HDR" => ("HDR", "HDR10"),
+        "HDR10PLUS" | "HDR10+" => ("HDR", "HDR10Plus"),
+        "HLG" => ("HDR", "HLG"),
+        "DOVI" | "DV" => ("HDR", "DOVI"),
+        _ => ("Unknown", "Unknown"),
+    }
+}
+
+fn jellyfin_subtitle_codec(format: &str) -> String {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "srt" | "subrip" => "subrip".to_string(),
+        "ass" => "ass".to_string(),
+        "ssa" => "ssa".to_string(),
+        "vtt" | "webvtt" => "vtt".to_string(),
+        "sup" | "pgssub" => "pgssub".to_string(),
+        "sub" | "dvdsub" => "dvdsub".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn jellyfin_iso639_2_lang(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = trimmed.to_ascii_lowercase().replace('_', "-");
+    let mapped = match norm.as_str() {
+        "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "zh-tw" | "zh-hk" | "zh-hant" | "chs" | "cht"
+        | "sc" | "tc" | "chi" | "zho" => "zho",
+        "en" | "en-us" | "en-gb" | "eng" => "eng",
+        "ja" | "jp" | "ja-jp" | "jpn" => "jpn",
+        "ko" | "kr" | "ko-kr" | "kor" => "kor",
+        "fr" | "fr-fr" | "fra" | "fre" => "fra",
+        "de" | "de-de" | "deu" | "ger" => "deu",
+        "es" | "es-es" | "spa" => "spa",
+        "ru" | "ru-ru" | "rus" => "rus",
+        "it" | "it-it" | "ita" => "ita",
+        "pt" | "pt-br" | "por" => "por",
+        "th" | "th-th" | "tha" => "tha",
+        "vi" | "vi-vn" | "vie" => "vie",
+        "und" => "und",
+        _ => return Some(trimmed.to_string()),
+    };
+    Some(mapped.to_string())
+}
+
+fn jellyfin_lang_display_label(raw: Option<&str>) -> Option<&'static str> {
+    let s = raw?.trim().to_ascii_lowercase().replace('_', "-");
+    if s.is_empty() {
+        return None;
+    }
+    let label = match s.as_str() {
+        "zh-cn" | "zh-hans" | "zh-sg" | "chs" | "sc" => "简体中文",
+        "zh-tw" | "zh-hk" | "zh-hant" | "cht" | "tc" => "繁体中文",
+        "zh" | "zho" | "chi" => "中文",
+        "en" | "en-us" | "en-gb" | "eng" => "English",
+        "ja" | "jp" | "ja-jp" | "jpn" => "日本語",
+        "ko" | "kr" | "ko-kr" | "kor" => "한국어",
+        "fr" | "fr-fr" | "fra" | "fre" => "Français",
+        "de" | "de-de" | "deu" | "ger" => "Deutsch",
+        "es" | "es-es" | "spa" => "Español",
+        "ru" | "ru-ru" | "rus" => "Русский",
+        "it" | "it-it" | "ita" => "Italiano",
+        "pt" | "pt-br" | "por" => "Português",
+        "th" | "th-th" | "tha" => "ไทย",
+        "vi" | "vi-vn" | "vie" => "Tiếng Việt",
+        _ => return None,
+    };
+    Some(label)
+}
+
+fn jellyfin_subtitle_display_title(sub: &crate::db::ExternalSubtitleRecord) -> String {
+    let lang_label = jellyfin_lang_display_label(sub.language.as_deref());
+    let title = sub.title.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match (title, lang_label) {
+        (Some(t), Some(lbl)) => {
+            let tl = t.to_ascii_lowercase();
+            let has_lang_hint = t.contains("中文")
+                || t.contains('简')
+                || t.contains('繁')
+                || t.contains("漢")
+                || t.contains("日本")
+                || t.contains("한국")
+                || tl.contains("english")
+                || tl.contains("chinese")
+                || tl.contains("japanese")
+                || tl.contains("korean")
+                || tl.contains("français")
+                || tl.contains("deutsch")
+                || tl.contains("español");
+            if has_lang_hint {
+                t.to_string()
+            } else {
+                format!("{lbl} - {t}")
+            }
+        }
+        (Some(t), None) => t.to_string(),
+        (None, Some(lbl)) => lbl.to_string(),
+        (None, None) => "Subtitle".to_string(),
+    }
+}
+
 fn media_sources_from_ctx(item: &MediaItemRecord, ctx: &crate::db::MediaBatchContext) -> Vec<Value> {
     let files = ctx
         .files_by_item
@@ -64,15 +172,53 @@ fn media_sources_from_ctx(item: &MediaItemRecord, ctx: &crate::db::MediaBatchCon
     let mut sources = Vec::new();
     for f in files {
         let mut media_streams = Vec::new();
+        let mut default_audio_stream_index: Option<i32> = None;
+        let mut first_audio_stream_index: Option<i32> = None;
+        let mut default_embedded_sub_index: Option<i32> = None;
+        let mut default_external_sub_index: Option<i32> = None;
+
         if let Some(streams) = ctx.streams_by_file.get(&f.id) {
             for s in streams {
-                media_streams.push(json!({
+                if s.stream_type == "Audio" {
+                    if first_audio_stream_index.is_none() {
+                        first_audio_stream_index = Some(s.stream_index);
+                    }
+                    if s.is_default && default_audio_stream_index.is_none() {
+                        default_audio_stream_index = Some(s.stream_index);
+                    }
+                } else if s.stream_type == "Subtitle"
+                    && s.is_default
+                    && default_embedded_sub_index.is_none()
+                {
+                    default_embedded_sub_index = Some(s.stream_index);
+                }
+                let (video_range, video_range_type) = if s.stream_type == "Video" {
+                    jellyfin_video_range_pair(s.video_range.as_deref())
+                } else {
+                    ("Unknown", "Unknown")
+                };
+                let is_text_sub = s.stream_type == "Subtitle"
+                    && !matches!(
+                        s.codec
+                            .as_deref()
+                            .map(|c| c.to_ascii_lowercase())
+                            .as_deref(),
+                        Some(
+                            "pgssub"
+                                | "hdmv_pgs_subtitle"
+                                | "dvdsub"
+                                | "dvd_subtitle"
+                                | "sup"
+                                | "sub"
+                        )
+                    );
+                let mut stream_obj = json!({
                     "Index": s.stream_index,
                     "Type": s.stream_type,
                     "Codec": s.codec,
                     "CodecLongName": s.codec_long_name,
                     "Profile": s.profile,
-                    "Language": s.language,
+                    "Language": jellyfin_iso639_2_lang(s.language.as_deref()),
                     "DisplayTitle": s.title.clone().or_else(|| {
                         if s.stream_type == "Video" {
                             match (s.height, s.codec.as_deref(), s.video_range.as_deref()) {
@@ -88,41 +234,83 @@ fn media_sources_from_ctx(item: &MediaItemRecord, ctx: &crate::db::MediaBatchCon
                     "Width": s.width,
                     "Height": s.height,
                     "BitDepth": s.bit_depth,
-                    "VideoRange": s.video_range,
+                    "VideoRange": video_range,
+                    "VideoRangeType": video_range_type,
                     "ColorTransfer": s.color_transfer,
                     "ColorPrimaries": s.color_primaries,
                     "Channels": s.channels,
                     "ChannelLayout": s.channel_layout,
                     "IsDefault": s.is_default,
                     "IsForced": s.is_forced,
+                    "IsHearingImpaired": false,
+                    "IsInterlaced": false,
+                    "IsTextSubtitleStream": is_text_sub,
+                    "SupportsExternalStream": false,
                     "IsExternal": s.is_external
-                }));
+                });
+                if s.stream_type == "Subtitle" {
+                    stream_obj["DeliveryMethod"] = json!("Embed");
+                }
+                media_streams.push(stream_obj);
             }
         }
+        let mut etag_seed = format!("{}:{}", f.size, f.mtime_ms);
         if let Some(subs) = ctx.subtitles_by_file.get(&f.id) {
             for sub in subs {
+                if sub.is_default && default_external_sub_index.is_none() {
+                    default_external_sub_index = Some(sub.sub_index);
+                }
+                let fmt_lower = sub.format.to_ascii_lowercase();
                 let delivery_url = format!(
-                    "/Videos/{}/{}/Subtitles/{}/Stream.{}",
-                    item.id, f.id, sub.sub_index, sub.format
+                    "/Videos/{}/{}/Subtitles/{}/0/Stream.{}",
+                    item.id, f.id, sub.sub_index, fmt_lower
                 );
+                let display_title = jellyfin_subtitle_display_title(sub);
+                let title = sub
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&display_title);
+                etag_seed.push_str(&format!("|s{}:{}:{}", sub.sub_index, sub.size, sub.mtime_ms));
                 media_streams.push(json!({
                     "Index": sub.sub_index,
                     "Type": "Subtitle",
-                    "Codec": sub.format,
-                    "Language": sub.language,
-                    "Title": sub.title,
-                    "DisplayTitle": sub.title,
+                    "Codec": jellyfin_subtitle_codec(&fmt_lower),
+                    "Language": jellyfin_iso639_2_lang(sub.language.as_deref()),
+                    "Title": title,
+                    "DisplayTitle": display_title,
                     "IsDefault": sub.is_default,
                     "IsForced": sub.is_forced,
+                    "IsHearingImpaired": false,
+                    "IsInterlaced": false,
                     "IsExternal": true,
-                    "IsTextSubtitleStream": !matches!(sub.format.as_str(), "sup" | "sub"),
+                    "IsExternalUrl": false,
+                    "IsTextSubtitleStream": !matches!(fmt_lower.as_str(), "sup" | "sub" | "pgssub" | "dvdsub"),
                     "SupportsExternalStream": true,
                     "DeliveryMethod": "External",
                     "DeliveryUrl": delivery_url,
+                    "VideoRange": "Unknown",
+                    "VideoRangeType": "Unknown",
+                    "LocalizedDefault": "Default",
+                    "LocalizedExternal": "External",
+                    "LocalizedForced": "Forced",
+                    "LocalizedHearingImpaired": "Hearing Impaired",
+                    "LocalizedUndefined": "Undefined",
+                    "LocalizedLanguage": jellyfin_lang_display_label(sub.language.as_deref()),
                     "Path": sub.path
                 }));
             }
         }
+
+        let etag = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            etag_seed.hash(&mut h);
+            format!("{:016x}", h.finish())
+        };
+        let default_audio_idx = default_audio_stream_index.or(first_audio_stream_index);
+        let default_sub_idx = default_external_sub_index.or(default_embedded_sub_index);
 
         let name = f
             .version_label
@@ -141,14 +329,26 @@ fn media_sources_from_ctx(item: &MediaItemRecord, ctx: &crate::db::MediaBatchCon
             "Size": f.size,
             "Bitrate": f.bitrate,
             "Name": name,
+            "ETag": etag,
             "IsRemote": false,
             "RunTimeTicks": f.duration_ms.map(|d| d * 10_000).or(item.runtime_ticks),
             "SupportsTranscoding": false,
             "SupportsDirectStream": true,
             "SupportsDirectPlay": true,
+            "SupportsProbing": true,
+            "IgnoreDts": false,
+            "IgnoreIndex": false,
+            "GenPtsInput": false,
+            "ReadAtNativeFramerate": false,
             "IsInfiniteStream": false,
             "RequiresOpening": false,
             "RequiresClosing": false,
+            "RequiresLooping": false,
+            "UseMostCompatibleTranscodingProfile": false,
+            "HasSegments": false,
+            "MediaAttachments": [],
+            "DefaultAudioStreamIndex": default_audio_idx,
+            "DefaultSubtitleStreamIndex": default_sub_idx,
             "DirectStreamUrl": direct_url,
             "MediaStreams": media_streams,
             "Formats": [],
@@ -351,6 +551,14 @@ fn item_dto_with_ctx(
         obj["VideoType"] = json!("VideoFile");
         // 无论客户端是否显式传 Fields=MediaSources，均附带直连媒体源，确保 Infuse 始终可识别视频文件
         let sources = media_sources_from_ctx(item, ctx);
+        let has_subtitles = sources.iter().any(|src| {
+            src.get("MediaStreams")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|s| s.get("Type") == Some(&json!("Subtitle"))))
+        });
+        obj["HasSubtitles"] = json!(has_subtitles);
+        obj["MediaSourceCount"] = json!(sources.len());
+        obj["EnableMediaSourceDisplay"] = json!(true);
         if let Some(first) = sources.first() {
             if let Some(p) = first.get("Path") {
                 obj["Path"] = p.clone();
@@ -358,6 +566,23 @@ fn item_dto_with_ctx(
             if let Some(c) = first.get("Container") {
                 obj["Container"] = c.clone();
             }
+            if let Some(ms) = first.get("MediaStreams") {
+                obj["MediaStreams"] = ms.clone();
+            } else {
+                obj["MediaStreams"] = json!([]);
+            }
+            if let Some(etag) = first.get("ETag") {
+                obj["Etag"] = etag.clone();
+            }
+        } else {
+            obj["MediaStreams"] = json!([]);
+            let tag = item
+                .updated_at
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(12)
+                .collect::<String>();
+            obj["Etag"] = json!(tag);
         }
         obj["MediaSources"] = json!(sources);
     }
@@ -1087,11 +1312,32 @@ pub async fn get_next_up(
 
 // ---------- PlaybackInfo ----------
 
+#[derive(Deserialize, Default)]
+struct PlaybackInfoDto {
+    #[serde(rename = "MediaSourceId", alias = "mediaSourceId")]
+    media_source_id: Option<String>,
+    #[serde(rename = "AudioStreamIndex", alias = "audioStreamIndex")]
+    audio_stream_index: Option<i32>,
+    #[serde(rename = "SubtitleStreamIndex", alias = "subtitleStreamIndex")]
+    subtitle_stream_index: Option<i32>,
+}
+
+pub async fn get_playback_info_for_user(
+    state: State<AppState>,
+    AxumPath((_user_id, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    query: Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    get_playback_info(state, AxumPath(item_id), headers, query, body).await
+}
+
 pub async fn get_playback_info(
     State(state): State<AppState>,
     AxumPath(item_id): AxumPath<String>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
 ) -> Response {
     let user = match require_user(&state, &headers, &query) {
         Ok(u) => u,
@@ -1103,7 +1349,82 @@ pub async fn get_playback_info(
     if !acl::can_access_library(&state.db, &user, &item.library_id).unwrap_or(false) {
         return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
     }
-    let sources = media_sources_for(&state, &item);
+    let dto: PlaybackInfoDto = if body.is_empty() {
+        PlaybackInfoDto::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let mut sources = media_sources_for(&state, &item);
+    let preferred_ms_id = query
+        .get("MediaSourceId")
+        .or_else(|| query.get("mediaSourceId"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            dto.media_source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    if let Some(preferred_id) = preferred_ms_id.as_deref() {
+        if let Some(pos) = sources
+            .iter()
+            .position(|s| s.get("Id").and_then(|v| v.as_str()) == Some(preferred_id))
+        {
+            if pos > 0 {
+                let picked = sources.remove(pos);
+                sources.insert(0, picked);
+            }
+        }
+    }
+
+    let requested_audio_idx = query
+        .get("AudioStreamIndex")
+        .or_else(|| query.get("audioStreamIndex"))
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .or(dto.audio_stream_index);
+    let requested_sub_idx = query
+        .get("SubtitleStreamIndex")
+        .or_else(|| query.get("subtitleStreamIndex"))
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .or(dto.subtitle_stream_index);
+
+    if let Some(first) = sources.first_mut() {
+        if let Some(audio_idx) = requested_audio_idx {
+            let exists = first
+                .get("MediaStreams")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|s| {
+                        s.get("Type").and_then(|v| v.as_str()) == Some("Audio")
+                            && s.get("Index").and_then(|v| v.as_i64()) == Some(audio_idx as i64)
+                    })
+                });
+            if exists {
+                first["DefaultAudioStreamIndex"] = json!(audio_idx);
+            }
+        }
+        if let Some(sub_idx) = requested_sub_idx {
+            if sub_idx == -1 {
+                first["DefaultSubtitleStreamIndex"] = Value::Null;
+            } else if sub_idx >= 0 {
+                let exists = first
+                    .get("MediaStreams")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|s| {
+                            s.get("Type").and_then(|v| v.as_str()) == Some("Subtitle")
+                                && s.get("Index").and_then(|v| v.as_i64()) == Some(sub_idx as i64)
+                        })
+                    });
+                if exists {
+                    first["DefaultSubtitleStreamIndex"] = json!(sub_idx);
+                }
+            }
+        }
+    }
+
     let play_session_id = uuid::Uuid::new_v4().simple().to_string();
     Json(json!({
         "MediaSources": sources,

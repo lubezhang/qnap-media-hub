@@ -371,19 +371,16 @@ pub fn srt_to_webvtt(srt: &str) -> String {
     out
 }
 
-/// 纯 Rust 将 `.ass`/`.ssa` 字幕内容转换为 WebVTT（剥离 `{\...}` 特效标签，零外部进程依赖）。
-pub fn ass_to_webvtt(ass: &str) -> String {
+/// 解析 ASS/SSA `[Events]` 中的 `Dialogue` 字幕条，返回 `(start_vtt_time, end_vtt_time, cleaned_text)`。
+fn parse_ass_dialogue_cues(ass: &str) -> Vec<(String, String, String)> {
     let normalized = ass
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
 
-    let mut out = String::with_capacity(normalized.len() / 2 + 32);
-    out.push_str("WEBVTT\n\n");
-
+    let mut cues = Vec::new();
     let mut in_events = false;
     let mut format_cols: Vec<String> = Vec::new();
-    let mut cue_idx = 0usize;
 
     for raw_line in normalized.lines() {
         let line = raw_line.trim();
@@ -435,11 +432,36 @@ pub fn ass_to_webvtt(ass: &str) -> String {
             if cleaned.is_empty() {
                 continue;
             }
-            cue_idx += 1;
-            out.push_str(&format!("{cue_idx}\n{start} --> {end}\n{cleaned}\n\n"));
+            cues.push((start, end, cleaned.to_string()));
         }
     }
 
+    cues
+}
+
+/// 纯 Rust 将 `.ass`/`.ssa` 字幕内容转换为 WebVTT（剥离 `{\...}` 特效标签，零外部进程依赖）。
+pub fn ass_to_webvtt(ass: &str) -> String {
+    let cues = parse_ass_dialogue_cues(ass);
+    let mut out = String::with_capacity(ass.len() / 2 + 32);
+    out.push_str("WEBVTT\n\n");
+    for (idx, (start, end, cleaned)) in cues.into_iter().enumerate() {
+        out.push_str(&format!("{}\n{start} --> {end}\n{cleaned}\n\n", idx + 1));
+    }
+    out
+}
+
+/// 纯 Rust 将 `.ass`/`.ssa` 字幕内容转换为 SubRip (`.srt`)（剥离 `{\...}` 特效标签，零外部进程依赖）。
+pub fn ass_to_srt(ass: &str) -> String {
+    let cues = parse_ass_dialogue_cues(ass);
+    let mut out = String::with_capacity(ass.len() / 2 + 32);
+    for (idx, (start, end, cleaned)) in cues.into_iter().enumerate() {
+        let start_srt = start.replace('.', ",");
+        let end_srt = end.replace('.', ",");
+        out.push_str(&format!(
+            "{}\n{start_srt} --> {end_srt}\n{cleaned}\n\n",
+            idx + 1
+        ));
+    }
     out
 }
 
@@ -575,6 +597,17 @@ mod tests {
         assert!(vtt.contains("00:00:02.500 --> 00:00:05.750"));
         assert!(vtt.contains("第一行\n第二行"));
         assert!(!vtt.contains("\\an8"));
+    }
+
+    #[test]
+    fn converts_ass_to_srt() {
+        let ssa = "\u{feff}[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:02.50,0:00:05.75,Default,,0,0,0,,{\\an8\\pos(10,20)}惊人的强殖装甲\\N第二行\n";
+        let srt = ass_to_srt(ssa);
+        assert!(srt.starts_with("1\n00:00:02,500 --> 00:00:05,750\n"));
+        assert!(srt.contains("惊人的强殖装甲\n第二行"));
+        assert!(!srt.contains("\\an8"));
+        assert!(!srt.contains("\\pos"));
+        assert!(!srt.contains("00:00:02.500"));
     }
 
     #[test]

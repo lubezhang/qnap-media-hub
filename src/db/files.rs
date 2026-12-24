@@ -479,6 +479,14 @@ impl Database {
         })
     }
 
+    fn touch_media_item_for_file(conn: &rusqlite::Connection, file_id: &str) {
+        let now = crate::db::now_iso();
+        let _ = conn.execute(
+            "UPDATE media_items SET updated_at = ?1 WHERE id = (SELECT item_id FROM media_files WHERE id = ?2)",
+            params![now, file_id],
+        );
+    }
+
     pub fn insert_external_subtitle(
         &self,
         file_id: &str,
@@ -520,6 +528,7 @@ impl Database {
         .map_err(|e| e.to_string())?;
         let mut created = sub.clone();
         created.sub_index = idx;
+        Self::touch_media_item_for_file(&conn, file_id);
         Ok(created)
     }
 
@@ -570,6 +579,7 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        Self::touch_media_item_for_file(&conn, file_id);
         Ok(Some(sub))
     }
 
@@ -604,6 +614,7 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         }
+        Self::touch_media_item_for_file(&conn, file_id);
         Ok(())
     }
 
@@ -621,6 +632,7 @@ impl Database {
             params![file_id, sub_index],
         )
         .map_err(|e| e.to_string())?;
+        Self::touch_media_item_for_file(&conn, file_id);
         Ok(Some(sub))
     }
 

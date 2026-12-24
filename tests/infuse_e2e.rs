@@ -1945,3 +1945,418 @@ async fn tv_incremental_scan_skips_unchanged_episodes_and_deduplicates_concurren
 
     qnap_media_hub::core::plex_agent::PlexAgentClient::reset_provider_state(&mock_url);
 }
+
+#[tokio::test]
+async fn jellyfin_downloaded_external_subtitles_work_for_infuse_direct() {
+    let tmp = TempDir::new().unwrap();
+    let anime_dir = tmp.path().join("media").join("Anime");
+    let season_dir = anime_dir.join("强殖装甲凯普").join("Season 01");
+    fs::create_dir_all(&season_dir).unwrap();
+
+    let ep_video = season_dir.join("Guyver.S01E01.mp4");
+    fs::write(&ep_video, b"MOCK_MP4_DATA_GUYVER_EP01").unwrap();
+
+    // 另一部条目用于跨条目隔离校验
+    let other_dir = anime_dir.join("其他动漫").join("Season 01");
+    fs::create_dir_all(&other_dir).unwrap();
+    fs::write(other_dir.join("Other.S01E01.mp4"), b"MOCK_MP4_OTHER").unwrap();
+
+    let paths = Arc::new(AppPaths::from_data_dir(tmp.path().join("data")));
+    let cfg = Arc::new(paths.load_or_create_config().unwrap());
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(cfg, paths.clone(), db.clone());
+    let app = build_app(state);
+
+    let (st, _, jf_auth) = send_json(
+        &app,
+        Request::post("/Users/AuthenticateByName")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "Username": "admin", "Pw": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = jf_auth["AccessToken"].as_str().unwrap().to_string();
+    let user_id = jf_auth["User"]["Id"].as_str().unwrap().to_string();
+
+    let (st, _, lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "动漫",
+                    "collection_type": "tvshows",
+                    "paths": [anime_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let lib_id = lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, scan_res) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scan_res["status"], "completed");
+
+    // 定位目标剧集与单集，以及另一个单集用于隔离测试
+    let (series_id, ep_id, file_id, other_ep_id) = {
+        let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+        let (ep_id, series_id, file_id): (String, String, String) = conn
+            .query_row(
+                "SELECT mi.id, mi.series_id, mf.id
+                 FROM media_items mi
+                 JOIN media_files mf ON mf.item_id = mi.id
+                 WHERE mf.path LIKE '%Guyver.S01E01.mp4%' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let other_ep_id: String = conn
+            .query_row(
+                "SELECT mi.id
+                 FROM media_items mi
+                 JOIN media_files mf ON mf.item_id = mi.id
+                 WHERE mf.path LIKE '%Other.S01E01.mp4%' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (series_id, ep_id, file_id, other_ep_id)
+    };
+
+    let updated_before: String = db.get_media_item(&ep_id).unwrap().unwrap().updated_at;
+    let ssa_content = "\u{feff}[Script Info]\nTitle: Guyver\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:01.20,0:00:04.80,Default,,0,0,0,,{\\an8\\b1}惊人的强殖装甲\\N凯普降临\n";
+    let ssa_path = season_dir.join("Guyver.S01E01.zh-CN.ssa");
+    fs::write(&ssa_path, ssa_content).unwrap();
+
+    // 模拟在线下载入库（language 存 "zh-CN"，sub_index=0 自动分配 >=100）
+    let created = db
+        .insert_external_subtitle(
+            &file_id,
+            &qnap_media_hub::db::ExternalSubtitleRecord {
+                sub_index: 0,
+                path: ssa_path.to_string_lossy().to_string(),
+                format: "ssa".into(),
+                language: Some("zh-CN".into()),
+                title: Some("射手精确匹配字幕 #1".into()),
+                is_forced: false,
+                is_default: true,
+                size: ssa_content.len() as i64,
+                mtime_ms: 1700000000000,
+            },
+        )
+        .unwrap();
+    assert_eq!(created.sub_index, 100);
+
+    let updated_after: String = db.get_media_item(&ep_id).unwrap().unwrap().updated_at;
+    assert_ne!(
+        updated_after, updated_before,
+        "inserting external subtitle should refresh media_items.updated_at"
+    );
+
+    let expected_url = format!("/Videos/{ep_id}/{file_id}/Subtitles/100/0/Stream.ssa");
+
+    // 校验 4 个 Jellyfin 元数据/播放信息入口
+    let check_sub_dto = |streams: &[Value], ctx: &str| {
+        let sub = streams
+            .iter()
+            .find(|s| s["Type"] == "Subtitle")
+            .unwrap_or_else(|| panic!("{ctx}: missing Subtitle stream"));
+        assert_eq!(sub["Codec"], "ssa", "{ctx}: codec");
+        assert_eq!(sub["Language"], "zho", "{ctx}: language ISO-639-2");
+        assert_eq!(sub["IsExternal"], true, "{ctx}: IsExternal");
+        assert_eq!(sub["IsExternalUrl"], false, "{ctx}: IsExternalUrl");
+        assert_eq!(sub["IsHearingImpaired"], false, "{ctx}: IsHearingImpaired");
+        assert_eq!(sub["DeliveryMethod"], "External", "{ctx}: DeliveryMethod");
+        assert_eq!(sub["DeliveryUrl"], expected_url, "{ctx}: DeliveryUrl");
+        assert_eq!(sub["IsDefault"], true, "{ctx}: IsDefault");
+        assert!(
+            sub["DisplayTitle"]
+                .as_str()
+                .is_some_and(|t| t.contains("简体中文") && t.contains("射手精确匹配字幕")),
+            "{ctx}: DisplayTitle={}",
+            sub["DisplayTitle"]
+        );
+    };
+
+    let (st, _, detail) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Items/{ep_id}"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["HasSubtitles"], true);
+    check_sub_dto(detail["MediaStreams"].as_array().unwrap(), "item detail top-level");
+    check_sub_dto(
+        detail["MediaSources"][0]["MediaStreams"].as_array().unwrap(),
+        "item detail media source",
+    );
+    assert_eq!(detail["MediaSources"][0]["DefaultSubtitleStreamIndex"], 100);
+    assert!(detail["MediaSources"][0]["ETag"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let (st, _, eps) = send_json(
+        &app,
+        Request::get(format!("/Shows/{series_id}/Episodes"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ep_dto = eps["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["Id"] == ep_id)
+        .unwrap();
+    assert_eq!(ep_dto["HasSubtitles"], true);
+    check_sub_dto(ep_dto["MediaStreams"].as_array().unwrap(), "episodes list");
+
+    for pb_path in [
+        format!("/Items/{ep_id}/PlaybackInfo"),
+        format!("/Users/{user_id}/Items/{ep_id}/PlaybackInfo"),
+    ] {
+        let (st, _, pb) = send_json(
+            &app,
+            Request::post(&pb_path)
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "PlaybackInfo path={pb_path}");
+        assert_eq!(pb["MediaSources"][0]["DefaultSubtitleStreamIndex"], 100);
+        assert!(pb["MediaSources"][0]["ETag"].as_str().is_some_and(|s| !s.is_empty()));
+        check_sub_dto(
+            pb["MediaSources"][0]["MediaStreams"].as_array().unwrap(),
+            &pb_path,
+        );
+    }
+
+    // 1) 无认证头 GET
+    let resp = app
+        .clone()
+        .oneshot(Request::get(&expected_url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/x-ssa"));
+    assert_eq!(
+        String::from_utf8(collect_bytes(resp.into_body()).await).unwrap(),
+        ssa_content
+    );
+
+    // 2) 无认证头 HEAD
+    let head_resp = app
+        .clone()
+        .oneshot(Request::head(&expected_url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert!(head_resp.headers().contains_key(header::CONTENT_LENGTH));
+    assert!(collect_bytes(head_resp.into_body()).await.is_empty());
+
+    // 3) 有效 api_key -> 200；无效 api_key -> 401
+    let ok_tok = app
+        .clone()
+        .oneshot(
+            Request::get(format!("{expected_url}?api_key={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_tok.status(), StatusCode::OK);
+
+    let bad_tok = app
+        .clone()
+        .oneshot(
+            Request::get(format!("{expected_url}?api_key=invalid-token"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+    // 4) 路由变体：无 ticks、小写 stream、/emby 前缀、item_id 作为 media_source_id
+    for variant in [
+        format!("/Videos/{ep_id}/{file_id}/Subtitles/100/Stream.ssa"),
+        format!("/Videos/{ep_id}/{file_id}/Subtitles/100/0/stream.ssa"),
+        format!("/emby{expected_url}"),
+        format!("/Videos/{ep_id}/{ep_id}/Subtitles/100/0/Stream.ssa"),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(Request::get(&variant).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "variant={variant}");
+    }
+
+    // 5) 按需格式转换：SSA -> SRT & SSA -> VTT
+    let srt_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Videos/{ep_id}/{file_id}/Subtitles/100/0/Stream.srt"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(srt_resp.status(), StatusCode::OK);
+    let srt_body = String::from_utf8(collect_bytes(srt_resp.into_body()).await).unwrap();
+    assert!(srt_body.contains("00:00:01,200 --> 00:00:04,800"));
+    assert!(srt_body.contains("惊人的强殖装甲\n凯普降临"));
+    assert!(!srt_body.contains("\\an8"));
+
+    let vtt_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Videos/{ep_id}/{file_id}/Subtitles/100/0/Stream.vtt"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vtt_resp.status(), StatusCode::OK);
+    let vtt_body = String::from_utf8(collect_bytes(vtt_resp.into_body()).await).unwrap();
+    assert!(vtt_body.starts_with("WEBVTT\n\n"));
+    assert!(vtt_body.contains("00:00:01.200 --> 00:00:04.800"));
+
+    // 6) 跨条目隔离：用其他 item_id 访问该 file_id 的字幕 -> 404
+    let cross_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/Videos/{other_ep_id}/{file_id}/Subtitles/100/0/Stream.ssa"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_resp.status(), StatusCode::NOT_FOUND);
+
+    // 7) 对齐官方 OpenAPI Stable 12.4.0 Schema 字段校验
+    assert_eq!(detail["MediaSourceCount"], 1);
+    assert_eq!(detail["EnableMediaSourceDisplay"], true);
+    let ms0 = &detail["MediaSources"][0];
+    assert_eq!(ms0["RequiresLooping"], false);
+    assert_eq!(ms0["UseMostCompatibleTranscodingProfile"], false);
+    assert_eq!(ms0["HasSegments"], false);
+    assert_eq!(ms0["MediaAttachments"], json!([]));
+    for s in ms0["MediaStreams"].as_array().unwrap() {
+        let vr = s["VideoRange"].as_str().unwrap_or("");
+        assert!(
+            matches!(vr, "Unknown" | "SDR" | "HDR"),
+            "VideoRange must match OpenAPI enum, got: {vr}"
+        );
+        assert!(s["VideoRangeType"].is_string(), "missing VideoRangeType");
+        assert!(s["IsInterlaced"].is_boolean(), "missing IsInterlaced");
+        assert!(
+            s["IsHearingImpaired"].is_boolean(),
+            "missing IsHearingImpaired"
+        );
+        assert!(
+            s["SupportsExternalStream"].is_boolean(),
+            "missing SupportsExternalStream"
+        );
+    }
+
+    // 8) PlaybackInfo POST JSON PlaybackInfoDto 轨道选择与关闭字幕 (-1)
+    let (st, _, pb_pick) = send_json(
+        &app,
+        Request::post(format!("/Items/{ep_id}/PlaybackInfo"))
+            .header("x-emby-token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "MediaSourceId": file_id,
+                    "SubtitleStreamIndex": 100
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pb_pick["MediaSources"][0]["DefaultSubtitleStreamIndex"], 100);
+
+    let (st, _, pb_off) = send_json(
+        &app,
+        Request::post(format!("/Items/{ep_id}/PlaybackInfo"))
+            .header("x-emby-token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "SubtitleStreamIndex": -1 }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(pb_off["MediaSources"][0]["DefaultSubtitleStreamIndex"].is_null());
+
+    // 9) 官方 HLS subtitles.m3u8 播放列表与 addVttTimeMap=true 参数支持
+    let m3u8_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/Videos/{ep_id}/{file_id}/Subtitles/100/subtitles.m3u8"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m3u8_resp.status(), StatusCode::OK);
+    assert!(m3u8_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("application/vnd.apple.mpegurl"));
+    let m3u8_body = String::from_utf8(collect_bytes(m3u8_resp.into_body()).await).unwrap();
+    assert!(m3u8_body.contains("#EXTM3U"));
+    assert!(m3u8_body.contains("0/Stream.vtt?addVttTimeMap=true"));
+
+    let vtt_map_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/Videos/{ep_id}/{file_id}/Subtitles/100/0/Stream.vtt?addVttTimeMap=true"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vtt_map_resp.status(), StatusCode::OK);
+    let vtt_map_body = String::from_utf8(collect_bytes(vtt_map_resp.into_body()).await).unwrap();
+    assert!(vtt_map_body.contains("X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000"));
+}
