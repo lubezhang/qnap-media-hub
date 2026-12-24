@@ -157,11 +157,11 @@
       </div>`;
 
     $('#ts-dl-logs', root).onclick = async () => {
-      try { await downloadFile('/api/admin/diagnostics/logs/download', 'qnap-infuse-logs.txt'); toast('开始下载日志'); }
+      try { await downloadFile('/api/admin/diagnostics/logs/download', 'qnap-media-hub-logs.txt'); toast('开始下载日志'); }
       catch (e) { toast(e.message, false); }
     };
     $('#ts-dl-db', root).onclick = async () => {
-      try { await downloadFile('/api/admin/diagnostics/database/download', 'qnap-infuse-backup.db'); toast('开始下载数据库快照'); }
+      try { await downloadFile('/api/admin/diagnostics/database/download', 'qnap-media-hub-backup.db'); toast('开始下载数据库快照'); }
       catch (e) { toast(e.message, false); }
     };
     $('#ts-bak-db', root).onclick = async () => {

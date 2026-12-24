@@ -9,7 +9,7 @@
 
   function getWebPrefs() {
     try {
-      return JSON.parse(localStorage.getItem('qnap_infuse_web_prefs') || '{}') || {};
+      return JSON.parse(localStorage.getItem('qnap_media_hub_web_prefs') || '{}') || {};
     } catch {
       return {};
     }

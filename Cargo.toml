@@ -1,5 +1,5 @@
 [package]
-name = "qnap-infuse"
+name = "qnap-media-hub"
 version = "1.0.0"
 edition = "2021"
 description = "Lightweight ARM64 QNAP media server for pure Direct Play (Jellyfin/Emby + Plex)"

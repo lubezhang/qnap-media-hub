@@ -17,7 +17,7 @@ pub struct MediaTools {
 
 impl MediaTools {
     pub fn discover() -> Self {
-        let ffprobe_path = discover_binary("QNAP_INFUSE_FFPROBE", "ffprobe");
+        let ffprobe_path = discover_binary("QNAP_MEDIA_HUB_FFPROBE", "ffprobe");
         if let Some(p) = &ffprobe_path {
             tracing::info!(path = %p.display(), "检测到 ffprobe，将启用精确媒体轨道探测");
         } else {

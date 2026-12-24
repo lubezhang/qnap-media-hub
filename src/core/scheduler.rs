@@ -303,7 +303,7 @@ pub fn create_database_backup(
         .join("backups");
     fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
     let fname = format!(
-        "qnap-infuse-{}.db",
+        "qnap-media-hub-{}.db",
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
     );
     let dest = backup_dir.join(&fname);

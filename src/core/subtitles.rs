@@ -18,7 +18,7 @@ const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const CACHE_MAX_ENTRIES: usize = 500;
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36";
-const OPENSUBTITLES_UA: &str = "QnapInfuse v1.0.0";
+const OPENSUBTITLES_UA: &str = "QnapMediaHub v1.0.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleSearchRequest {

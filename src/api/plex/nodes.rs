@@ -43,7 +43,7 @@ pub(super) fn section_node(lib: &LibraryRecord) -> PlexNode {
             "agent",
             crate::core::dict::resolved_plex_agent(&lib.agent, &lib.collection_type),
         )
-        .str("scanner", "QnapInfuse")
+        .str("scanner", "QnapMediaHub")
         .str(
             "language",
             lib.language

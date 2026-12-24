@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate unified QnapInfuse brand icons (favicon.ico + QPKG GIF89a set).
+"""Generate unified QnapMediaHub brand icons (favicon.ico + QPKG GIF89a set).
 
 Pure Python stdlib (zero third-party deps) with 4x4 supersampling antialiasing,
 visually aligned with web/favicon.svg:
@@ -316,9 +316,9 @@ def main() -> None:
 
         # 2. QPKG transparent GIF89a icons
         targets = [
-            ("QnapInfuse.gif", 64, False),
-            ("QnapInfuse_80.gif", 80, False),
-            ("QnapInfuse_gray.gif", 64, True),
+            ("QnapMediaHub.gif", 64, False),
+            ("QnapMediaHub_80.gif", 80, False),
+            ("QnapMediaHub_gray.gif", 64, True),
         ]
         for fname, size, gray in targets:
             out_p = os.path.join(icons_dir, fname)

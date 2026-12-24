@@ -1,11 +1,11 @@
-# QnapInfuse
+# QnapMediaHub
 
 面向 **QNAP ARM64 NAS** 的极致轻量级影视数据源插件（Rust 全静态单二进制，零宿主机 glibc 依赖，**纯 Direct Play 零转码**），同时支持 **Infuse Direct Mode（Jellyfin/Emby 协议）** 与 **原生 Plex API（XML/JSON + WS + GDM）**。
 
 ## 目录结构
 
 ```text
-qnap-infuse/
+qnap-media-hub/
 ├── src/                    # Rust 服务端核心（api/、auth/、core/、db/、config.rs、web.rs）
 ├── web/                    # 内嵌 Web 管理控制台（rust-embed 编译进单二进制）
 ├── tests/                  # 端到端集成测试（infuse_e2e.rs、plex_e2e.rs、scraper_e2e.rs、plex_scraper_e2e.rs）
@@ -20,7 +20,7 @@ qnap-infuse/
 
 ```bash
 # 1. 本机快速启动联调（macOS / Linux，默认端口 8620）
-./target/release/qnap-infuse --data-dir ./data --port 8620
+./target/release/qnap-media-hub --data-dir ./data --port 8620
 # 或源码运行：
 cargo run --release -- --data-dir ./data --port 8620
 
@@ -28,7 +28,7 @@ cargo run --release -- --data-dir ./data --port 8620
 cargo test
 
 # 3. 校验 QPKG Shell 脚本语法
-sh -n qpkg/shared/QnapInfuse.sh && sh -n qpkg/package_routines && bash -n scripts/build-qpkg.sh
+sh -n qpkg/shared/QnapMediaHub.sh && sh -n qpkg/package_routines && bash -n scripts/build-qpkg.sh
 
 # 4. 容器化交叉编译并构建 ARM64 .qpkg（需先启动 OrbStack / Docker）
 ./scripts/build-qpkg.sh

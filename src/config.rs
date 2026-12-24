@@ -18,7 +18,7 @@ impl Default for AppConfig {
         Self {
             host: "0.0.0.0".to_string(),
             port: 8620,
-            server_name: "QnapInfuse".to_string(),
+            server_name: "QnapMediaHub".to_string(),
             server_id: Uuid::new_v4().simple().to_string(),
             log_level: "info".to_string(),
         }
@@ -39,7 +39,7 @@ impl AppPaths {
     pub fn from_data_dir(data_dir: impl AsRef<Path>) -> Self {
         let data_dir = data_dir.as_ref().to_path_buf();
         Self {
-            db_path: data_dir.join("db").join("qnap-infuse.db"),
+            db_path: data_dir.join("db").join("qnap-media-hub.db"),
             images_dir: data_dir.join("cache").join("images"),
             logs_dir: data_dir.join("logs"),
             tmp_dir: data_dir.join("tmp"),

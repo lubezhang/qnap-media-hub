@@ -50,7 +50,7 @@ impl PublicMetadataClient {
     pub fn from_settings(s: &AppSettings) -> Self {
         let mut builder = Client::builder()
             .timeout(Duration::from_secs(12))
-            .user_agent("QnapInfuse/1.0 (https://github.com/qnap-infuse)");
+            .user_agent("QnapMediaHub/1.0 (https://github.com/qnap-media-hub)");
         let proxy = s.http_proxy.trim();
         if !proxy.is_empty() {
             if let Ok(p) = reqwest::Proxy::all(proxy) {
@@ -87,7 +87,7 @@ impl PublicMetadataClient {
     ) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(12))
-            .user_agent("QnapInfuse/1.0 (test)")
+            .user_agent("QnapMediaHub/1.0 (test)")
             .build()
             .unwrap_or_else(|_| Client::new());
         let wikidata_clean = wikidata_base.trim_end_matches('/').to_string();

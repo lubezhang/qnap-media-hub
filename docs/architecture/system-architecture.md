@@ -1,4 +1,4 @@
-# `QnapInfuse` 系统架构设计文档
+# `QnapMediaHub` 系统架构设计文档
 
 > **项目定位**：面向 QNAP ARM64 NAS 的极致轻量级影视数据源插件（专为 Apple 生态 Infuse Direct Mode 优化）  
 > **架构模式**：**Rust 全静态单二进制（`aarch64-unknown-linux-musl`）+ SQLite WAL + 内嵌 Web 管理端（`rust-embed`）**  
@@ -22,7 +22,7 @@ ARM 架构 QNAP NAS 通常配备 **2–4 GB 内存**、弱 CPU 与有限的硬�
 
 ### 1.2 与现有方案对比
 
-| 维度 | Plex Media Server | Jellyfin (.NET) | 纯 SMB / WebDAV | **QnapInfuse (v0.1)** |
+| 维度 | Plex Media Server | Jellyfin (.NET) | 纯 SMB / WebDAV | **QnapMediaHub (v0.1)** |
 | :--- | :--- | :--- | :--- | :--- |
 | 闲置常驻内存 | ~150–400 MB | ~250–600 MB | ~5–15 MB | **~7.7 MB 实测** |
 | 安装包体积 | ~95 MB（2,699 文件） | ~100–200 MB | 系统内置 | **~7–10 MB**（lite） |
@@ -86,7 +86,7 @@ flowchart TD
     end
 
     subgraph Storage["存储与 NAS 系统层"]
-        SQLite[("SQLite (WAL)\n${DATA_DIR}/db/qnap-infuse.db")]
+        SQLite[("SQLite (WAL)\n${DATA_DIR}/db/qnap-media-hub.db")]
         Cache[("图片/日志/tmp\n${DATA_DIR}/")]
         MediaShares[("NAS 共享媒体目录\n/share/Media 等 (只读)")]
         TMDB["TMDB API v3\n(支持镜像 / 代理)"]
@@ -119,7 +119,7 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant I as Infuse (Direct Mode)
-    participant S as QnapInfuse (:8620)
+    participant S as QnapMediaHub (:8620)
     participant DB as SQLite (WAL)
     participant FS as /share/... 媒体文件
 
@@ -209,12 +209,12 @@ sequenceDiagram
 ${DATA_DIR}/
 ├── config.toml            # 监听地址、端口、server_name、server_id、日志级别
 ├── db/
-│   └── qnap-infuse.db     # SQLite WAL 主数据库（含 -wal / -shm）
+│   └── qnap-media-hub.db     # SQLite WAL 主数据库（含 -wal / -shm）
 ├── cache/
 │   └── images/            # TMDB 海报/背景图缓存
 ├── logs/                  # 引导与业务轮转日志
 ├── tmp/                   # 专用 TMPDIR（严禁写 QTS ~64MB /tmp 内存盘）
-└── qnap-infuse.pid        # 进程 PID 文件
+└── qnap-media-hub.pid        # 进程 PID 文件
 ```
 
 ### 5.2 SQLite PRAGMA 与核心表
@@ -239,7 +239,7 @@ PRAGMA temp_store = MEMORY;
 | :--- | :--- | :--- |
 | **破坏 NAS 硬盘休眠** | `inotify` 或高频扫盘唤醒机械硬盘 | 默认手动/低频定时扫描；实时监听按库显式开启 |
 | **QNAP 缩略图污染** | `.@__thumb` / `@Recycle` 文件被误入库 | 扫描器内置黑名单过滤 |
-| **QTS `/tmp` 爆满** | 约 64MB 内存盘写入大图或转码分片引发系统异常 | `QnapInfuse.sh` 强制导出 `TMPDIR="${DATA_DIR}/tmp"` |
+| **QTS `/tmp` 爆满** | 约 64MB 内存盘写入大图或转码分片引发系统异常 | `QnapMediaHub.sh` 强制导出 `TMPDIR="${DATA_DIR}/tmp"` |
 | **4K Range 句柄耗尽** | 频繁拖拽 seek 触发 `Too many open files` | 启动脚本设置 `ulimit -n 8192` |
 | **国内 TMDB 访问受限** | 刮削超时、海报裂图 | 支持自定义 API 镜像、图片 CDN 与 HTTP/SOCKS5 代理，且本地 NFO 优先 |
 | **2GB ARM 设备 OOM** | 并发解码大图/拉起多个 `ffprobe`/`ffmpeg` | 探测并发 `1`、转码并发默认 `1–2`、流式固定 `256 KiB` 缓冲 |

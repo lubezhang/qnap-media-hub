@@ -709,7 +709,7 @@ pub(super) fn resolve_local_image_path(state: &AppState, id: &str, kind: &str) -
 pub async fn video_transcode_disabled() -> Response {
     json_error(
         StatusCode::NOT_IMPLEMENTED,
-        "QnapInfuse 当前为纯 Direct Play 零转码模式，请直接播放原文件",
+        "QnapMediaHub 当前为纯 Direct Play 零转码模式，请直接播放原文件",
     )
 }
 

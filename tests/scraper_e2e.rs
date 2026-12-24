@@ -14,11 +14,11 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-use qnap_infuse::api::AppState;
-use qnap_infuse::build_app;
-use qnap_infuse::config::{AppConfig, AppPaths};
-use qnap_infuse::core::probe::{MediaTools, ProbeManager};
-use qnap_infuse::db::Database;
+use qnap_media_hub::api::AppState;
+use qnap_media_hub::build_app;
+use qnap_media_hub::config::{AppConfig, AppPaths};
+use qnap_media_hub::core::probe::{MediaTools, ProbeManager};
+use qnap_media_hub::db::Database;
 
 const IMG_POSTER_ZH: &[u8] = b"FAKE_JPEG_POSTER_ZH_WINNER";
 const IMG_POSTER_EN: &[u8] = b"FAKE_JPEG_POSTER_EN_LOSER";
@@ -402,7 +402,7 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
     fs::create_dir_all(&daily_dir).unwrap();
     fs::write(daily_dir.join("Daily.Show.2024-02-10.1080p.mkv"), b"daily").unwrap();
 
-    // 启动 QnapInfuse 服务
+    // 启动 QnapMediaHub 服务
     let paths = AppPaths::from_data_dir(&data_dir);
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
@@ -521,7 +521,7 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
     let (movies, _) = db_check
         .query_items(
             "",
-            &qnap_infuse::db::ItemQuery {
+            &qnap_media_hub::db::ItemQuery {
                 library_id: Some(movie_lib_id.clone()),
                 item_types: vec!["Movie".to_string()],
                 limit: 50,
@@ -600,7 +600,7 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
     let (series, _) = db_check
         .query_items(
             "",
-            &qnap_infuse::db::ItemQuery {
+            &qnap_media_hub::db::ItemQuery {
                 library_id: Some(tv_lib_id.clone()),
                 item_types: vec!["Series".to_string()],
                 limit: 50,
@@ -618,7 +618,7 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
     let (bb_seasons, _) = db_check
         .query_items(
             "",
-            &qnap_infuse::db::ItemQuery {
+            &qnap_media_hub::db::ItemQuery {
                 series_id: Some(bb.id.clone()),
                 item_types: vec!["Season".to_string()],
                 limit: 20,
@@ -635,7 +635,7 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
     let (bb_eps, _) = db_check
         .query_items(
             "",
-            &qnap_infuse::db::ItemQuery {
+            &qnap_media_hub::db::ItemQuery {
                 series_id: Some(bb.id.clone()),
                 item_types: vec!["Episode".to_string()],
                 limit: 50,
@@ -655,7 +655,7 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
     let (daily_eps, _) = db_check
         .query_items(
             "",
-            &qnap_infuse::db::ItemQuery {
+            &qnap_media_hub::db::ItemQuery {
                 series_id: Some(daily.id.clone()),
                 item_types: vec!["Episode".to_string()],
                 limit: 10,
@@ -787,7 +787,7 @@ async fn tmdb_bilingual_search_e2e() {
     });
     let up_base = format!("http://{up_addr}");
 
-    // 2. 启动 QnapInfuse 实例，放入中英混排电影文件
+    // 2. 启动 QnapMediaHub 实例，放入中英混排电影文件
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let movies_dir = tmp.path().join("media").join("Movies");
@@ -890,7 +890,7 @@ async fn tmdb_bilingual_search_e2e() {
     let (movies, _) = db_check
         .query_items(
             "",
-            &qnap_infuse::db::ItemQuery {
+            &qnap_media_hub::db::ItemQuery {
                 library_id: Some(lib_id),
                 item_types: vec!["Movie".to_string()],
                 limit: 10,
@@ -930,7 +930,7 @@ async fn tmdb_bilingual_search_e2e() {
 
 #[tokio::test]
 async fn public_keyless_scraper_e2e_with_mock_apis() {
-    use qnap_infuse::core::public_meta::PublicMetadataClient;
+    use qnap_media_hub::core::public_meta::PublicMetadataClient;
 
     let mock_pub = Router::new()
         .route(
@@ -1177,8 +1177,8 @@ async fn public_keyless_scraper_e2e_with_mock_apis() {
 
 #[tokio::test]
 async fn refresh_single_item_fetches_public_metadata_when_only_imdb_id_and_locked() {
-    use qnap_infuse::core::scanner::refresh_single_item;
-    use qnap_infuse::db::MediaItemRecord;
+    use qnap_media_hub::core::scanner::refresh_single_item;
+    use qnap_media_hub::db::MediaItemRecord;
 
     let tmp = TempDir::new().unwrap();
     let paths = AppPaths::from_data_dir(&tmp.path().join("data"));
@@ -1245,7 +1245,7 @@ async fn refresh_single_item_fetches_public_metadata_when_only_imdb_id_and_locke
 #[tokio::test]
 async fn public_bangumi_backfills_actor_avatars_e2e() {
     use axum::routing::post;
-    use qnap_infuse::core::public_meta::PublicMetadataClient;
+    use qnap_media_hub::core::public_meta::PublicMetadataClient;
 
     let mock_server = Router::new()
         .route(

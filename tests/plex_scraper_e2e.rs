@@ -16,11 +16,11 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-use qnap_infuse::api::AppState;
-use qnap_infuse::build_app;
-use qnap_infuse::config::{AppConfig, AppPaths};
-use qnap_infuse::core::probe::{MediaTools, ProbeManager};
-use qnap_infuse::db::Database;
+use qnap_media_hub::api::AppState;
+use qnap_media_hub::build_app;
+use qnap_media_hub::config::{AppConfig, AppPaths};
+use qnap_media_hub::core::probe::{MediaTools, ProbeManager};
+use qnap_media_hub::db::Database;
 
 /// 最小合法 1x1 透明 PNG
 const PNG_1X1: &[u8] = &[
@@ -381,7 +381,7 @@ fn schema_migrates_v5_database_to_v6_idempotently() {
     let db_path = tmp.path().join("legacy_v5.db");
     {
         let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(qnap_infuse::db::schema::INIT_SQL).unwrap();
+        conn.execute_batch(qnap_media_hub::db::schema::INIT_SQL).unwrap();
         conn.execute_batch(
             r#"
             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);

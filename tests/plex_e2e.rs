@@ -10,12 +10,12 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use qnap_infuse::api::AppState;
-use qnap_infuse::build_app;
-use qnap_infuse::config::{AppConfig, AppPaths};
-use qnap_infuse::core::probe::{MediaTools, ProbeManager};
-use qnap_infuse::db::schema::INIT_SQL;
-use qnap_infuse::db::Database;
+use qnap_media_hub::api::AppState;
+use qnap_media_hub::build_app;
+use qnap_media_hub::config::{AppConfig, AppPaths};
+use qnap_media_hub::core::probe::{MediaTools, ProbeManager};
+use qnap_media_hub::db::schema::INIT_SQL;
+use qnap_media_hub::db::Database;
 
 async fn collect_bytes(body: Body) -> Vec<u8> {
     let mut out = Vec::new();
@@ -285,7 +285,7 @@ async fn plex_interop_acl_collections_probe_and_web_flow() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(hdrs.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("text/html"));
-    assert!(String::from_utf8_lossy(&body).contains("QnapInfuse"));
+    assert!(String::from_utf8_lossy(&body).contains("QnapMediaHub"));
 
     let (st, hdrs, body) = send_bytes(
         &app,

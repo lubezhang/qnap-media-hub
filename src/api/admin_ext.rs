@@ -469,8 +469,8 @@ pub async fn get_dashboard(
         "uptime_sec": uptime_sec,
         "lan_ip": detect_lan_ip(),
         "port": state.config.port,
-        "device_model": std::env::var("QNAP_INFUSE_DEVICE_MODEL").ok(),
-        "platform_version": std::env::var("QNAP_INFUSE_PLATFORM_VERSION").ok(),
+        "device_model": std::env::var("QNAP_MEDIA_HUB_DEVICE_MODEL").ok(),
+        "platform_version": std::env::var("QNAP_MEDIA_HUB_PLATFORM_VERSION").ok(),
         "gdm_enabled": settings.gdm_enabled,
         "remote_access_enabled": settings.remote_access_enabled,
         "stats": counts,
@@ -1028,10 +1028,10 @@ pub async fn download_logs(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
-    let log_file = state.paths.logs_dir.join("qnap-infuse.log");
+    let log_file = state.paths.logs_dir.join("qnap-media-hub.log");
     let mut body = String::new();
     body.push_str(&format!(
-        "=== QnapInfuse 诊断日志 ({}) ===\n版本: {}\nSchema: v{}\nffprobe: {}\n导出时间: {}\n\n",
+        "=== QnapMediaHub 诊断日志 ({}) ===\n版本: {}\nSchema: v{}\nffprobe: {}\n导出时间: {}\n\n",
         state.effective_server_name(),
         SERVER_VERSION,
         state.db.schema_version(),
@@ -1055,7 +1055,7 @@ pub async fn download_logs(
         )
         .header(
             header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment; filename=\"qnap-infuse-logs.txt\""),
+            HeaderValue::from_static("attachment; filename=\"qnap-media-hub-logs.txt\""),
         )
         .body(axum::body::Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -1094,7 +1094,7 @@ pub async fn download_database(
         )
         .header(
             header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment; filename=\"qnap-infuse-backup.db\""),
+            HeaderValue::from_static("attachment; filename=\"qnap-media-hub-backup.db\""),
         )
         .body(axum::body::Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())

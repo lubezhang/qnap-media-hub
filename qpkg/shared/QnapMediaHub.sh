@@ -1,26 +1,26 @@
 #!/bin/sh
 #########################################################################
-# QnapInfuse init-script (aligned with Plex QPKG best practices)
+# QnapMediaHub init-script (aligned with Plex QPKG best practices)
 #########################################################################
 
 CONF=/etc/config/qpkg.conf
-QPKG_NAME="QnapInfuse"
+QPKG_NAME="QnapMediaHub"
 QPKG_DIR=$(/sbin/getcfg -f "$CONF" "$QPKG_NAME" Install_Path)
-BIN_NAME="qnap-infuse"
+BIN_NAME="qnap-media-hub"
 DATA_DIR="${QPKG_DIR}/data"
 LOG_DIR="${DATA_DIR}/logs"
 TMP_DIR="${DATA_DIR}/tmp"
-PID_FILE="${DATA_DIR}/qnap-infuse.pid"
+PID_FILE="${DATA_DIR}/qnap-media-hub.pid"
 BOOT_LOG="${LOG_DIR}/bootstrap.log"
 
 log_info() {
-  echo "[QnapInfuse] $1"
-  /sbin/log_tool -t 0 -a "[QnapInfuse] $1" 2>/dev/null || true
+  echo "[QnapMediaHub] $1"
+  /sbin/log_tool -t 0 -a "[QnapMediaHub] $1" 2>/dev/null || true
 }
 
 log_err() {
-  echo "[QnapInfuse] ERROR: $1"
-  /sbin/log_tool -t 2 -a "[QnapInfuse] $1" 2>/dev/null || true
+  echo "[QnapMediaHub] ERROR: $1"
+  /sbin/log_tool -t 2 -a "[QnapMediaHub] $1" 2>/dev/null || true
 }
 
 is_running() {
@@ -30,6 +30,9 @@ is_running() {
       if /bin/grep -q "$BIN_NAME" "/proc/$PID/comm" 2>/dev/null; then
         return 0
       fi
+      if tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | /bin/grep -q "$BIN_NAME"; then
+        return 0
+      fi
     fi
   fi
   return 1
@@ -37,32 +40,33 @@ is_running() {
 
 rotate_log_if_large() {
   if [ -f "$BOOT_LOG" ]; then
-    SIZE=$(/usr/bin/wc -c < "$BOOT_LOG" 2>/dev/null || echo 0)
+    SIZE=$(wc -c < "$BOOT_LOG" 2>/dev/null | tr -dc '0-9')
     # 超过 10MB 轮转一次
-    if [ "$SIZE" -gt 10485760 ]; then
+    if [ -n "$SIZE" ] && [ "$SIZE" -gt 10485760 ]; then
       /bin/mv -f "$BOOT_LOG" "${BOOT_LOG}.1" 2>/dev/null || true
     fi
   fi
 }
 
 mount_optional_data_share() {
-  # 参考 PlexData 设计：若用户自行创建了 QnapInfuseData 共享目录，自动 bind mount 方便备份与看日志
-  if [ -e "/share/QnapInfuseData" ] && [ ! -e "${DATA_DIR}/.disableDataBind" ]; then
-    REAL_SHARE="/share/$(/usr/bin/readlink /share/QnapInfuseData 2>/dev/null)"
-    if [ -d "$REAL_SHARE" ]; then
-      if /bin/mount | /bin/grep -q "/share/QnapInfuseData/data"; then
-        /bin/umount -f "/share/QnapInfuseData/data" 2>/dev/null || true
+  # 参考 PlexData 设计：若用户自行创建了 QnapMediaHubData 共享目录，自动 bind mount 方便备份与看日志
+  if [ -e "/share/QnapMediaHubData" ] && [ ! -e "${DATA_DIR}/.disableDataBind" ]; then
+    LINK_TARGET=$(readlink /share/QnapMediaHubData 2>/dev/null || true)
+    REAL_SHARE="${LINK_TARGET:+/share/${LINK_TARGET}}"
+    if [ -n "$REAL_SHARE" ] && [ -d "$REAL_SHARE" ]; then
+      if /bin/mount | /bin/grep -q "/share/QnapMediaHubData/data"; then
+        /bin/umount -f "/share/QnapMediaHubData/data" 2>/dev/null || true
       fi
-      /bin/mkdir -p "/share/QnapInfuseData/data"
-      /bin/mount --bind "$DATA_DIR" "/share/QnapInfuseData/data" 2>/dev/null || \
-        log_err "Failed to bind-mount QnapInfuseData"
+      /bin/mkdir -p "/share/QnapMediaHubData/data"
+      /bin/mount --bind "$DATA_DIR" "/share/QnapMediaHubData/data" 2>/dev/null || \
+        log_err "Failed to bind-mount QnapMediaHubData"
     fi
   fi
 }
 
 unmount_optional_data_share() {
-  if /bin/mount | /bin/grep -q "/share/QnapInfuseData/data"; then
-    /bin/umount -f "/share/QnapInfuseData/data" 2>/dev/null || true
+  if /bin/mount | /bin/grep -q "/share/QnapMediaHubData/data"; then
+    /bin/umount -f "/share/QnapMediaHubData/data" 2>/dev/null || true
   fi
 }
 
@@ -100,13 +104,13 @@ case "$1" in
 
     # 参考 plex.sh 采集 QNAP 设备型号与 QTS 版本供管理仪表盘展示
     if [ -x /sbin/getsysinfo ]; then
-      export QNAP_INFUSE_DEVICE_MODEL="$(/sbin/getsysinfo model 2>/dev/null || true)"
+      export QNAP_MEDIA_HUB_DEVICE_MODEL="$(/sbin/getsysinfo model 2>/dev/null || true)"
     fi
     if [ -x /sbin/getcfg ]; then
       QTS_VER="$(/sbin/getcfg system version 2>/dev/null || true)"
       QTS_NUM="$(/sbin/getcfg system Number 2>/dev/null || true)"
       if [ -n "$QTS_VER" ]; then
-        export QNAP_INFUSE_PLATFORM_VERSION="QTS ${QTS_VER}${QTS_NUM:+.${QTS_NUM}}"
+        export QNAP_MEDIA_HUB_PLATFORM_VERSION="QTS ${QTS_VER}${QTS_NUM:+.${QTS_NUM}}"
       fi
     fi
 
@@ -114,14 +118,22 @@ case "$1" in
     ulimit -n 8192 2>/dev/null || true
 
     cd "$QPKG_DIR" || exit 1
-    log_info "Starting QnapInfuse..."
-    nohup "${QPKG_DIR}/${BIN_NAME}" --data-dir "$DATA_DIR" >> "$BOOT_LOG" 2>&1 < /dev/null &
+    log_info "Starting QnapMediaHub..."
+    (
+      trap '' HUP
+      exec "${QPKG_DIR}/${BIN_NAME}" --data-dir "$DATA_DIR" >> "$BOOT_LOG" 2>&1 < /dev/null
+    ) &
     echo $! > "$PID_FILE"
-    /bin/sleep 1
+    /bin/sleep 2
     if is_running; then
       log_info "Started successfully (PID $(/bin/cat "$PID_FILE"))."
     else
-      log_err "Failed to start. Check $BOOT_LOG"
+      TAIL_ERR="$(tail -n 3 "$BOOT_LOG" 2>/dev/null | tr '\r\n' ' ' | cut -c 1-240)"
+      if [ -n "$TAIL_ERR" ]; then
+        log_err "Failed to start: $TAIL_ERR (see $BOOT_LOG)"
+      else
+        log_err "Failed to start (empty log). Check $BOOT_LOG"
+      fi
       exit 1
     fi
     ;;
@@ -129,7 +141,7 @@ case "$1" in
   stop)
     if is_running; then
       PID=$(/bin/cat "$PID_FILE")
-      log_info "Stopping QnapInfuse (PID $PID)..."
+      log_info "Stopping QnapMediaHub (PID $PID)..."
       kill -15 "$PID" 2>/dev/null || true
       COUNT=15
       while [ "$COUNT" -gt 0 ] && [ -d "/proc/$PID" ]; do
@@ -144,7 +156,7 @@ case "$1" in
     fi
 
     # 兜底清理同名残留进程
-    STRAY_PIDS=$(/bin/ps -ef | /bin/grep "${QPKG_DIR}/${BIN_NAME}" | /bin/grep -v grep | /bin/awk '{print $1}')
+    STRAY_PIDS=$(ps -ef 2>/dev/null | grep "${QPKG_DIR}/${BIN_NAME}" | grep -v grep | awk '{print $1}' || true)
     if [ -n "$STRAY_PIDS" ]; then
       kill -9 $STRAY_PIDS 2>/dev/null || true
     fi

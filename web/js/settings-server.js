@@ -10,7 +10,7 @@
     if (b) {
       b.onclick = () => {
         state.showAdvanced = !state.showAdvanced;
-        localStorage.setItem('qnap_infuse_adv', state.showAdvanced ? '1' : '0');
+        localStorage.setItem('qnap_media_hub_adv', state.showAdvanced ? '1' : '0');
         b.classList.toggle('primary', state.showAdvanced);
         b.textContent = state.showAdvanced ? '隐藏高级' : '显示高级';
         root.querySelectorAll('.card').forEach((card) => {
@@ -474,7 +474,7 @@
       <div class="page-head">
         <div>
           <h2>转码器与 DLNA（架构说明）</h2>
-          <div class="page-subtitle">为何 QnapInfuse 坚持纯 Direct Play 零转码设计</div>
+          <div class="page-subtitle">为何 QnapMediaHub 坚持纯 Direct Play 零转码设计</div>
         </div>
       </div>
       <div class="card">

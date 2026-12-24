@@ -7,22 +7,22 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-use qnap_infuse::api::AppState;
-use qnap_infuse::build_app;
-use qnap_infuse::config::AppPaths;
-use qnap_infuse::core::log_capture::LogBuffer;
-use qnap_infuse::core::probe::ProbeManager;
-use qnap_infuse::core::webhook::spawn_webhook_dispatcher;
-use qnap_infuse::db::Database;
+use qnap_media_hub::api::AppState;
+use qnap_media_hub::build_app;
+use qnap_media_hub::config::AppPaths;
+use qnap_media_hub::core::log_capture::LogBuffer;
+use qnap_media_hub::core::probe::ProbeManager;
+use qnap_media_hub::core::webhook::spawn_webhook_dispatcher;
+use qnap_media_hub::db::Database;
 
 #[derive(Parser, Debug)]
-#[command(name = "qnap-infuse", version, about = "Lightweight ARM64 media server for Infuse Direct Mode")]
+#[command(name = "qnap-media-hub", version, about = "Lightweight ARM64 media server for Infuse Direct Mode")]
 struct Cli {
-    #[arg(long, env = "QNAP_INFUSE_DATA_DIR", default_value = "./data")]
+    #[arg(long, env = "QNAP_MEDIA_HUB_DATA_DIR", default_value = "./data")]
     data_dir: PathBuf,
-    #[arg(long, env = "QNAP_INFUSE_HOST")]
+    #[arg(long, env = "QNAP_MEDIA_HUB_HOST")]
     host: Option<String>,
-    #[arg(long, env = "QNAP_INFUSE_PORT")]
+    #[arg(long, env = "QNAP_MEDIA_HUB_PORT")]
     port: Option<u16>,
 }
 
@@ -48,7 +48,7 @@ async fn main() {
         .get_settings()
         .map(|s| s.log_max_files)
         .unwrap_or(5);
-    let log_buffer = LogBuffer::new(Some(paths.logs_dir.join("qnap-infuse.log")), max_files);
+    let log_buffer = LogBuffer::new(Some(paths.logs_dir.join("qnap-media-hub.log")), max_files);
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(&cfg.log_level));
@@ -89,7 +89,7 @@ async fn main() {
         state.events.clone(),
         state.effective_server_name(),
     );
-    qnap_infuse::core::gdm::spawn_gdm_responder(cfg_arc, db);
+    qnap_media_hub::core::gdm::spawn_gdm_responder(cfg_arc, db);
 
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(addr)
@@ -97,7 +97,7 @@ async fn main() {
         .expect("绑定监听端口失败");
 
     tracing::info!(
-        "QnapInfuse v{} 启动成功: http://{} (纯 Direct Play: Jellyfin/Emby + Plex 兼容)",
+        "QnapMediaHub v{} 启动成功: http://{} (纯 Direct Play: Jellyfin/Emby + Plex 兼容)",
         env!("CARGO_PKG_VERSION"),
         addr
     );
@@ -109,7 +109,7 @@ async fn main() {
 
     tracing::info!("正在执行 SQLite WAL checkpoint 并退出...");
     db_for_shutdown.checkpoint();
-    tracing::info!("QnapInfuse 已安全退出");
+    tracing::info!("QnapMediaHub 已安全退出");
 }
 
 async fn shutdown_signal() {

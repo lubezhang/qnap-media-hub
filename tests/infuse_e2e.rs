@@ -8,10 +8,10 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use qnap_infuse::api::AppState;
-use qnap_infuse::build_app;
-use qnap_infuse::config::{AppConfig, AppPaths};
-use qnap_infuse::db::Database;
+use qnap_media_hub::api::AppState;
+use qnap_media_hub::build_app;
+use qnap_media_hub::config::{AppConfig, AppPaths};
+use qnap_media_hub::db::Database;
 
 mod http_body_util_stub {
     use axum::body::Body;
@@ -116,7 +116,7 @@ async fn infuse_direct_mode_full_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(pub_info["ServerName"], "QnapInfuse");
+    assert_eq!(pub_info["ServerName"], "QnapMediaHub");
     assert_eq!(pub_info["StartupWizardCompleted"], true);
 
     // 2. Infuse 登录获取 Token

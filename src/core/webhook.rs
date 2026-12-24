@@ -90,7 +90,7 @@ pub async fn send_test_webhook(
         "owner": true,
         "Server": { "title": server_name },
         "timestamp": now_iso(),
-        "message": "来自 QnapInfuse 的 Webhook 连通性测试消息"
+        "message": "来自 QnapMediaHub 的 Webhook 连通性测试消息"
     });
     match deliver(&client, &hook.url, &payload).await {
         Ok(code) => {

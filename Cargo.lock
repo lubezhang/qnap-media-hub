@@ -1281,7 +1281,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
-name = "qnap-infuse"
+name = "qnap-media-hub"
 version = "1.0.0"
 dependencies = [
  "axum",

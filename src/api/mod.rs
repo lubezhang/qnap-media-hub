@@ -50,7 +50,7 @@ impl AppState {
         db: Database,
         probe: ProbeManager,
     ) -> Self {
-        let log_file = paths.logs_dir.join("qnap-infuse.log");
+        let log_file = paths.logs_dir.join("qnap-media-hub.log");
         Self::with_components(config, paths, db, probe, LogBuffer::new(Some(log_file), 5))
     }
 

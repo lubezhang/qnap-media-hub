@@ -6,12 +6,14 @@ COPY Cargo.toml Cargo.lock* ./
 COPY web ./web
 COPY src ./src
 RUN cargo build --release --target aarch64-unknown-linux-musl && \
-    file target/aarch64-unknown-linux-musl/release/qnap-infuse
+    file target/aarch64-unknown-linux-musl/release/qnap-media-hub
 
 FROM alpine:3.20 AS packager
-RUN apk add --no-cache bash git tar gzip coreutils findutils rsync sed gawk openssl python3 util-linux-misc
+RUN apk add --no-cache bash git tar gzip coreutils findutils rsync sed gawk openssl python3 util-linux-misc build-base
 # 安装官方 QNAP QDK2（按官方 InstallToUbuntu.sh 布局）
 RUN git clone --depth 1 https://github.com/qnap-dev/QDK.git /opt/QDK && \
+    make -C /opt/QDK/src CC=gcc && \
+    install -m 755 /opt/QDK/src/bin/qpkg_encrypt /usr/local/bin/qpkg_encrypt && \
     cp -rf /opt/QDK/shared /usr/share/QDK && \
     mkdir -p /etc/config && \
     printf 'QDK_VERSION=2.5.4\nQDK_PATH_P=/usr/share\nQDK_PATH="${QDK_PATH_P}/QDK"\n' > /etc/config/qdk.conf && \
@@ -19,10 +21,11 @@ RUN git clone --depth 1 https://github.com/qnap-dev/QDK.git /opt/QDK && \
     chmod +x /usr/share/QDK/bin/qbuild
 WORKDIR /work
 COPY qpkg ./qpkg
-COPY --from=builder /src/target/aarch64-unknown-linux-musl/release/qnap-infuse ./qpkg/arm_64/qnap-infuse
-RUN chmod 755 ./qpkg/arm_64/qnap-infuse ./qpkg/shared/QnapInfuse.sh ./qpkg/package_routines && \
+COPY --from=builder /src/target/aarch64-unknown-linux-musl/release/qnap-media-hub ./qpkg/arm_64/qnap-media-hub
+RUN chmod 755 ./qpkg/arm_64/qnap-media-hub ./qpkg/shared/QnapMediaHub.sh ./qpkg/package_routines && \
     mkdir -p /out && \
     qbuild --root /work/qpkg --build-arch arm_64 --build-dir /out && \
+    python3 -c 'import glob, os, sys; files = glob.glob("/out/*.qpkg"); assert files, "No .qpkg generated"; p = files[0]; size = os.path.getsize(p); tail = open(p, "rb").read()[-100:]; expected = str(size * 3589 + 1000000000)[:10].encode("ascii"); assert tail[-10:] == b"QNAPQPKG  ", f"Bad QPKG flag: {tail[-10:]!r}"; assert tail[-60:-50] == expected, f"Bad QPKG encrypt checksum: got {tail[-60:-50]!r}, expected {expected!r}"; print(f"QPKG tail verified: size={size}, checksum={expected.decode()}")' && \
     ls -lh /out/*.qpkg
 
 FROM scratch AS artifact

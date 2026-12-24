@@ -314,7 +314,7 @@ impl PlexAgentClient {
         let base_host = extract_host(&base_url);
         let prefs = EffectivePlexPrefs::resolve(settings, lib, item_prefs);
         let cid = if client_id.trim().is_empty() {
-            "qnap-infuse".to_string()
+            "qnap-media-hub".to_string()
         } else {
             client_id.trim().to_string()
         };
@@ -347,7 +347,7 @@ impl PlexAgentClient {
         if let Ok(v) = HeaderValue::from_str(&self.client_id) {
             h.insert("x-plex-client-identifier", v);
         }
-        h.insert("x-plex-product", HeaderValue::from_static("QnapInfuse"));
+        h.insert("x-plex-product", HeaderValue::from_static("QnapMediaHub"));
         if let Ok(v) = HeaderValue::from_str(env!("CARGO_PKG_VERSION")) {
             h.insert("x-plex-version", v);
         }

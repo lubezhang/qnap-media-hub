@@ -50,7 +50,7 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<AdminLoginReq>
         &user.id,
         Some("admin-web"),
         Some("Browser"),
-        Some("QnapInfuse-Web"),
+        Some("QnapMediaHub-Web"),
         "web",
     ) {
         Ok(t) => t,

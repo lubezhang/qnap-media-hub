@@ -1,4 +1,4 @@
-# 开发规范与作业指南（`QnapInfuse`）
+# 开发规范与作业指南（`QnapMediaHub`）
 
 > **目标读者**：在本仓库中执行研发、重构、排错与审查的工程师及 AI Coding Agent。  
 > **使用原则**：修改代码前必须遵守本文红线与验证门禁；系统架构与打包规范见 [系统架构设计](../architecture/system-architecture.md) 与 [QPKG 打包与发布](../architecture/qpkg-release.md)。  
@@ -45,7 +45,7 @@
 
 ### Playbook B：数据库 Schema 演进（v1 → v3 迁移规范）
 
-1. 所有变更必须通过 `schema_migrations` 版本表做**幂等增量迁移**，确保老版本 `./data/db/qnap-infuse.db` 无损升级；
+1. 所有变更必须通过 `schema_migrations` 版本表做**幂等增量迁移**，确保老版本 `./data/db/qnap-media-hub.db` 无损升级；
 2. 禁止在已有字段上做破坏性删除或重建丢表；
 3. 为新增查询路径配套索引，并在单元测试中验证「旧库升级 + 新库直建」两条路径一致。
 
@@ -75,7 +75,7 @@ cargo test
 cargo build --release
 
 # 3. QPKG Shell 脚本语法校验通过
-sh -n qpkg/shared/QnapInfuse.sh && sh -n qpkg/package_routines && bash -n scripts/build-qpkg.sh
+sh -n qpkg/shared/QnapMediaHub.sh && sh -n qpkg/package_routines && bash -n scripts/build-qpkg.sh
 
 # 4. （改动 Dockerfile / QPKG 模板时）执行容器打包验证
 ./scripts/build-qpkg.sh

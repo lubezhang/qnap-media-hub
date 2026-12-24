@@ -3,8 +3,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use qnap_infuse::core::scheduler::enforce_dir_size_limit;
-use qnap_infuse::db::{
+use qnap_media_hub::core::scheduler::enforce_dir_size_limit;
+use qnap_media_hub::db::{
     now_iso, BatchLoadOpts, Database, ImagePaths, ItemQuery, MediaItemRecord, PersonEntry,
 };
 use rusqlite::params;

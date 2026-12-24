@@ -64,7 +64,7 @@
         ${item('#!/settings/webhooks', 'webhook', 'Webhooks')}
         ${isAdmin ? item('#!/settings/manage-library-access', 'users', '管理媒体库访问') : ''}
 
-        <div class="nav-group-label">QnapInfuse Web</div>
+        <div class="nav-group-label">QnapMediaHub Web</div>
         ${item('#!/settings/web/general', 'sliders', '常规')}
         ${item('#!/settings/web/quality', 'zap', '画质与直连')}
         ${item('#!/settings/web/player', 'play-circle', '播放器')}
@@ -206,7 +206,7 @@
     $('#topbar-avatar').textContent = uname.charAt(0).toUpperCase();
     $('#menu-user-name').textContent = uname;
     $('#menu-user-role').textContent = isAdmin ? '管理员' : '普通用户';
-    $('#topbar-server-name').textContent = state.serverName || 'QnapInfuse';
+    $('#topbar-server-name').textContent = state.serverName || 'QnapMediaHub';
   }
 
   function logout() {
@@ -393,7 +393,7 @@
     const dd = $('#activity-menu-dropdown');
     if (!dd) return;
 
-    const serverName = (data && data.server_name) || state.serverName || 'QnapInfuse';
+    const serverName = (data && data.server_name) || state.serverName || 'QnapMediaHub';
     const sessions = (data && data.active_sessions) || [];
     const runningJobs = (data && data.running_jobs) || [];
     const recentJobs = (data && data.recent_jobs) || [];
@@ -713,7 +713,7 @@
       dict.fillSelect($('#rematch-search-agent'), 'rematch_agents', $('#rematch-search-agent')?.value || 'auto');
       state.user = acc.user;
       state.libraries = acc.libraries || [];
-      state.serverName = acc.server_name || 'QnapInfuse';
+      state.serverName = acc.server_name || 'QnapMediaHub';
       showApp();
       connectWs();
       if (state.user?.is_admin) {

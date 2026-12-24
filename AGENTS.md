@@ -1,4 +1,4 @@
-# QnapInfuse Agent 执行规范
+# QnapMediaHub Agent 执行规范
 
 本文件面向在本项目中执行任务的 Agent 及项目组成员，只维护长期有效的执行规则与操作权限边界。具体开发规范、架构设计、模块契约、打包步骤和业务方案通过相关文档按需读取，以当前源码、配置和已确认契约为准：
 - **系统架构与发布**：见 [系统架构设计](docs/architecture/system-architecture.md) · [QNAP QPKG 打包与发布](docs/architecture/qpkg-release.md)

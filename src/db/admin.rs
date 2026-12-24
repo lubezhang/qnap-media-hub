@@ -32,7 +32,7 @@ impl Database {
             );
             return new_id;
         }
-        "qnap-infuse".to_string()
+        "qnap-media-hub".to_string()
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, String> {

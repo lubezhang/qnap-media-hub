@@ -5,5 +5,5 @@
 *.db-wal
 *.db-shm
 .DS_Store
-/qpkg/arm_64/qnap-infuse
+/qpkg/arm_64/qnap-media-hub
 /data

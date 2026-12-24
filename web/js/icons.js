@@ -85,7 +85,7 @@
   }
 
   function brandLogo(size = 28) {
-    return `<img class="brand-svg" src="/assets/favicon.svg" width="${size}" height="${size}" alt="QnapInfuse">`;
+    return `<img class="brand-svg" src="/assets/favicon.svg" width="${size}" height="${size}" alt="QnapMediaHub">`;
   }
 
   window.QnapIcons = { icon, brandLogo, PATHS };

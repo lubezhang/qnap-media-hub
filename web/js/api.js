@@ -1,14 +1,14 @@
 (() => {
-  const TOKEN_KEY = 'qnap_infuse_admin_token';
-  const WEB_PREFS_KEY = 'qnap_infuse_web_prefs';
+  const TOKEN_KEY = 'qnap_media_hub_admin_token';
+  const WEB_PREFS_KEY = 'qnap_media_hub_web_prefs';
 
   const state = {
     token: localStorage.getItem(TOKEN_KEY) || '',
     user: null,
     libraries: [],
-    serverName: 'QnapInfuse',
+    serverName: 'QnapMediaHub',
     version: '1.0.0',
-    showAdvanced: localStorage.getItem('qnap_infuse_adv') === '1',
+    showAdvanced: localStorage.getItem('qnap_media_hub_adv') === '1',
     ws: null,
     logListeners: [],
     alertListeners: [],
