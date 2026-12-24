@@ -1426,3 +1426,110 @@ async fn scattered_folders_unify_series_and_movies_and_deduplicate_legacy_rows()
         "手动拆分 (split_apart) 后的条目重扫后应保持独立，不被自动重新合并"
     );
 }
+
+#[tokio::test]
+async fn seasons_are_named_and_ordered_in_chinese_with_specials_last() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tv_dir = tmp.path().join("tv");
+    let show_dir = tv_dir.join("Demon Slayer (2019)");
+    fs::create_dir_all(&show_dir).unwrap();
+    fs::write(show_dir.join("Demon.Slayer.S00E01.mp4"), b"sp1").unwrap();
+    fs::write(show_dir.join("Demon.Slayer.S01E01.mp4"), b"s1e1").unwrap();
+    fs::write(show_dir.join("Demon.Slayer.S02E01.mp4"), b"s2e1").unwrap();
+    fs::write(show_dir.join("Demon.Slayer.S10E01.mp4"), b"s10e1").unwrap();
+
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(cfg), Arc::new(paths), db);
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (st, _, tv_lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "动漫",
+                    "collection_type": "tvshows",
+                    "paths": [tv_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tv_lib_id = tv_lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{tv_lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, series_list) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={tv_lib_id}&types=Series"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let series_id = series_list["items"][0]["id"].as_str().unwrap().to_string();
+
+    let (st, _, detail) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media/{series_id}"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_titles: Vec<&str> = detail["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["season"]["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(admin_titles, vec!["第一季", "第二季", "第十季", "特别篇"]);
+
+    let (st, _, jf_seasons) = send_json(
+        &app,
+        Request::get(format!("/Shows/{series_id}/Seasons"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let jf_titles: Vec<&str> = jf_seasons["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["Name"].as_str().unwrap())
+        .collect();
+    assert_eq!(jf_titles, vec!["第一季", "第二季", "第十季", "特别篇"]);
+}

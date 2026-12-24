@@ -108,6 +108,7 @@ impl Database {
         conn.execute_batch(schema::INIT_SQL)
             .map_err(|e| format!("初始化数据库 schema 失败: {e}"))?;
         migrations::run_migrations(&conn)?;
+        normalize_existing_season_items(&conn)?;
 
         let read_pool = if path.to_str() == Some(":memory:") {
             None
@@ -338,4 +339,220 @@ pub(crate) fn row_to_playlist(r: &Row) -> rusqlite::Result<PlaylistRecord> {
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
     })
+}
+
+/// 幂等规范化存量未锁定季条目的显示名与排序键（尊重显式开启 `use_season_titles: true` 的媒体库）。
+fn normalize_existing_season_items(conn: &Connection) -> Result<(), String> {
+    let mut updates: Vec<(String, Option<String>, String, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.title, m.original_title, m.sort_title, m.season_number, l.agent_prefs_json
+                 FROM media_items m
+                 LEFT JOIN libraries l ON l.id = m.library_id
+                 WHERE m.item_type = 'Season'
+                   AND m.metadata_locked = 0
+                   AND instr(m.locked_fields_json, '\"title\"') = 0",
+            )
+            .map_err(|e| format!("查询存量季条目失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i32>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|e| format!("读取存量季条目失败: {e}"))?;
+        for row in rows.flatten() {
+            let (id, title, original_title, sort_title, season_number, prefs_json) = row;
+            let Some(sn) = season_number else { continue };
+            let use_season_titles = prefs_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<LibraryAgentPrefs>(s).ok())
+                .and_then(|p| p.use_season_titles)
+                .unwrap_or(false);
+            if use_season_titles {
+                continue;
+            }
+            let target_title = format_season_title(sn);
+            let target_sort = format_season_sort_title(sn);
+            if title == target_title && sort_title == target_sort {
+                continue;
+            }
+            let next_orig = if original_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && !is_generic_season_title(&title)
+            {
+                Some(title)
+            } else {
+                original_title
+            };
+            updates.push((target_title, next_orig, target_sort, id));
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let now = now_iso();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启季条目规范化事务失败: {e}"))?;
+    {
+        let mut up = tx
+            .prepare(
+                "UPDATE media_items SET title = ?1, original_title = ?2, sort_title = ?3, updated_at = ?4 WHERE id = ?5",
+            )
+            .map_err(|e| format!("准备季条目更新语句失败: {e}"))?;
+        for (title, orig, sort, id) in updates {
+            up.execute(params![title, orig, sort, now, id])
+                .map_err(|e| format!("规范化季条目失败: {e}"))?;
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("提交季条目规范化事务失败: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod season_normalize_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_existing_seasons_and_orders_specials_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("season_norm.db");
+        let db = Database::open(&db_path).unwrap();
+        let lib_default = db
+            .create_library("动漫", "tvshows", &["/anime".to_string()], false)
+            .unwrap();
+        let lib_custom = db
+            .create_library("自定义季名", "tvshows", &["/custom".to_string()], false)
+            .unwrap();
+        db.update_library_full(
+            &lib_custom.id,
+            &lib_custom.name,
+            &lib_custom.paths,
+            false,
+            false,
+            None,
+            true,
+            false,
+            "auto",
+            &LibraryAgentPrefs {
+                use_season_titles: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let now = now_iso();
+        let make_season = |id: &str, lib_id: &str, parent_id: &str, sn: i32, title: &str, locked: bool| MediaItemRecord {
+            id: id.to_string(),
+            library_id: lib_id.to_string(),
+            parent_id: Some(parent_id.to_string()),
+            series_id: Some(parent_id.to_string()),
+            item_type: "Season".to_string(),
+            title: title.to_string(),
+            original_title: None,
+            sort_title: format!("{sn:04}"),
+            year: None,
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: Some(sn),
+            episode_number: None,
+            tmdb_id: None,
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: locked,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: ImagePaths::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        };
+        let make_series = |id: &str, lib_id: &str, title: &str| MediaItemRecord {
+            id: id.to_string(),
+            library_id: lib_id.to_string(),
+            parent_id: None,
+            series_id: None,
+            item_type: "Series".to_string(),
+            title: title.to_string(),
+            original_title: None,
+            sort_title: title.to_string(),
+            year: Some(2019),
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: None,
+            episode_number: None,
+            tmdb_id: None,
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: false,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: ImagePaths::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        };
+
+        db.upsert_media_item(&make_series("ser1", &lib_default.id, "鬼灭之刃")).unwrap();
+        db.upsert_media_item(&make_season("s0", &lib_default.id, "ser1", 0, "Specials", false)).unwrap();
+        db.upsert_media_item(&make_season("s1", &lib_default.id, "ser1", 1, "立志篇", false)).unwrap();
+        db.upsert_media_item(&make_season("s2", &lib_default.id, "ser1", 2, "无限列车篇", false)).unwrap();
+        db.upsert_media_item(&make_season("s10", &lib_default.id, "ser1", 10, "终章篇", false)).unwrap();
+        db.upsert_media_item(&make_season("s3_locked", &lib_default.id, "ser1", 3, "手动锁定季名", true)).unwrap();
+
+        db.upsert_media_item(&make_series("ser2", &lib_custom.id, "自定义")).unwrap();
+        db.upsert_media_item(&make_season("sc1", &lib_custom.id, "ser2", 1, "黎明前", false)).unwrap();
+        drop(db);
+
+        let reopened = Database::open(&db_path).unwrap();
+        let (seasons, _) = reopened
+            .query_items(
+                "",
+                &ItemQuery {
+                    series_id: Some("ser1".to_string()),
+                    item_types: vec!["Season".to_string()],
+                    sort_by: Some("IndexNumber".to_string()),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let titles: Vec<&str> = seasons.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, vec!["第一季", "第二季", "手动锁定季名", "第十季", "特别篇"]);
+        assert_eq!(seasons[0].original_title.as_deref(), Some("立志篇"));
+        assert_eq!(seasons[1].original_title.as_deref(), Some("无限列车篇"));
+        assert_eq!(seasons[3].original_title.as_deref(), Some("终章篇"));
+        assert_eq!(seasons[4].original_title, None);
+        assert_eq!(seasons[4].sort_title, "9999");
+
+        let custom_s1 = reopened.get_media_item("sc1").unwrap().unwrap();
+        assert_eq!(custom_s1.title, "黎明前");
+    }
 }

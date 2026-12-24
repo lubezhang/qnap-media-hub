@@ -890,7 +890,13 @@ impl Database {
             Some("DateCreated") | Some("DateAdded") => "m.date_added",
             Some("PremiereDate") | Some("ProductionYear") => "COALESCE(m.premiere_date, CAST(m.year AS TEXT))",
             Some("CommunityRating") => "COALESCE(m.rating, 0)",
-            Some("IndexNumber") => "COALESCE(m.season_number, 0), COALESCE(m.episode_number, 0)",
+            Some("IndexNumber") => {
+                if q.item_types.len() == 1 && q.item_types[0] == "Season" {
+                    "CASE WHEN COALESCE(m.season_number, 0) <= 0 THEN 1 ELSE 0 END, COALESCE(m.season_number, 0)"
+                } else {
+                    "COALESCE(m.season_number, 0), COALESCE(m.episode_number, 0)"
+                }
+            }
             _ => "m.sort_title",
         };
         let dir = if q.sort_desc { "DESC" } else { "ASC" };

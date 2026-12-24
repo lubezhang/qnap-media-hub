@@ -765,3 +765,100 @@ impl Default for AppSettings {
         }
     }
 }
+
+/// 将季号格式化为标准中文季名：`<= 0 -> "特别篇"`，`1..=99 -> "第一季".."第九十九季"`，`>= 100 -> "第{n}季"`。
+pub fn format_season_title(season_num: i32) -> String {
+    if season_num <= 0 {
+        return "特别篇".to_string();
+    }
+    if season_num >= 100 {
+        return format!("第{season_num}季");
+    }
+    const DIGITS: [&str; 10] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    let tens = (season_num / 10) as usize;
+    let ones = (season_num % 10) as usize;
+    let cn = match (tens, ones) {
+        (0, o) => DIGITS[o].to_string(),
+        (1, 0) => "十".to_string(),
+        (1, o) => format!("十{}", DIGITS[o]),
+        (t, 0) => format!("{}十", DIGITS[t]),
+        (t, o) => format!("{}十{}", DIGITS[t], DIGITS[o]),
+    };
+    format!("第{cn}季")
+}
+
+/// 生成季排序键：正片季按 4 位数字升序（`0001`, `0002`, ..., `0010`），特别篇（`<= 0`）置尾（`9999`）。
+pub fn format_season_sort_title(season_num: i32) -> String {
+    if season_num <= 0 {
+        "9999".to_string()
+    } else {
+        format!("{season_num:04}")
+    }
+}
+
+/// 判断季标题是否为通用占位名（为空、`特别篇`/`Specials`、`Season N`、`第N季`/`第X季`）。
+pub fn is_generic_season_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if t == "特别篇" || lower == "specials" || lower == "special" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("season") {
+        let num = rest.trim();
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Some(inner) = t.strip_prefix('第').and_then(|s| s.strip_suffix('季')) {
+        let inner = inner.trim();
+        if !inner.is_empty()
+            && inner.chars().all(|c| {
+                c.is_ascii_digit()
+                    || c.is_whitespace()
+                    || matches!(c, '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百')
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod season_title_tests {
+    use super::*;
+
+    #[test]
+    fn formats_and_detects_season_titles() {
+        assert_eq!(format_season_title(0), "特别篇");
+        assert_eq!(format_season_title(1), "第一季");
+        assert_eq!(format_season_title(2), "第二季");
+        assert_eq!(format_season_title(9), "第九季");
+        assert_eq!(format_season_title(10), "第十季");
+        assert_eq!(format_season_title(11), "第十一季");
+        assert_eq!(format_season_title(19), "第十九季");
+        assert_eq!(format_season_title(20), "第二十季");
+        assert_eq!(format_season_title(25), "第二十五季");
+        assert_eq!(format_season_title(99), "第九十九季");
+        assert_eq!(format_season_title(100), "第100季");
+
+        assert_eq!(format_season_sort_title(0), "9999");
+        assert_eq!(format_season_sort_title(1), "0001");
+        assert_eq!(format_season_sort_title(10), "0010");
+
+        assert!(is_generic_season_title(""));
+        assert!(is_generic_season_title("特别篇"));
+        assert!(is_generic_season_title("Specials"));
+        assert!(is_generic_season_title("Season 1"));
+        assert!(is_generic_season_title("season 12"));
+        assert!(is_generic_season_title("第 1 季"));
+        assert!(is_generic_season_title("第一季"));
+        assert!(is_generic_season_title("第二十五季"));
+        assert!(!is_generic_season_title("立志篇"));
+        assert!(!is_generic_season_title("无限列车篇"));
+        assert!(!is_generic_season_title("第一季：黎明前"));
+    }
+}

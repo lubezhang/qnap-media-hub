@@ -302,7 +302,7 @@
     $('#lib-pref-col-threshold').value = prefs.auto_collection_threshold ?? 0;
     dict.fillSelect($('#lib-pref-orig-title'), 'tri_state_bool', boolToTri(prefs.use_original_title), { emptyLabel: '跟随全局' });
     dict.fillSelect($('#lib-pref-loc-art'), 'tri_state_bool', boolToTri(prefs.localized_artwork), { emptyLabel: '跟随全局' });
-    dict.fillSelect($('#lib-pref-season-titles'), 'tri_state_bool', boolToTri(prefs.use_season_titles), { emptyLabel: '跟随默认（开启）' });
+    dict.fillSelect($('#lib-pref-season-titles'), 'tri_state_bool', boolToTri(prefs.use_season_titles), { emptyLabel: '跟随默认（关闭，按第一季/第二季命名）' });
     dict.fillSelect($('#lib-pref-adult'), 'tri_state_bool', boolToTri(prefs.include_adult), { emptyLabel: '跟随全局' });
     $('#lib-agent-adv').open = Boolean(
       prefs.country || prefs.ratings_source || prefs.show_ordering

@@ -562,9 +562,28 @@ pub async fn rematch_item_by_tmdb(
                 } else {
                     continue;
                 };
-                if let Some(ref name) = sm.name {
-                    s.title = name.clone();
+                let use_season_titles = lib_opt
+                    .as_ref()
+                    .and_then(|l| l.agent_prefs.use_season_titles)
+                    .unwrap_or(false);
+                let default_title = crate::db::format_season_title(sn);
+                let scraped_name = sm
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string);
+                if use_season_titles {
+                    s.title = scraped_name.unwrap_or(default_title);
+                } else {
+                    s.title = default_title;
+                    if let Some(name) = scraped_name {
+                        if !crate::db::is_generic_season_title(&name) {
+                            s.original_title = Some(name);
+                        }
+                    }
                 }
+                s.sort_title = crate::db::format_season_sort_title(sn);
                 if sm.overview.is_some() {
                     s.overview = sm.overview.clone();
                 }

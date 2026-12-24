@@ -690,7 +690,7 @@ impl EffectivePlexPrefs {
             .and_then(|p| p.localized_artwork)
             .unwrap_or(settings.plex_localized_artwork);
 
-        let use_season_titles = lp.and_then(|p| p.use_season_titles).unwrap_or(true);
+        let use_season_titles = lp.and_then(|p| p.use_season_titles).unwrap_or(false);
 
         let include_adult = lp
             .and_then(|p| p.include_adult)
@@ -1589,16 +1589,12 @@ impl PlexAgentClient {
             .filter(|s| is_safe_rating_key(s))
             .ok_or_else(|| "季节点缺少 ratingKey".to_string())?;
 
-        let season_name = if self.prefs.use_season_titles {
-            season_node
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        } else {
-            None
-        };
+        let season_name = season_node
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let season_overview = season_node
             .get("summary")
             .and_then(|v| v.as_str())

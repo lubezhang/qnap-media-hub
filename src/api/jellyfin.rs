@@ -343,7 +343,7 @@ fn item_dto_with_ctx(
             }
         }
         if let Some(sn) = item.season_number {
-            obj["SeasonName"] = json!(if sn == 0 { "特别篇".to_string() } else { format!("第 {sn} 季") });
+            obj["SeasonName"] = json!(crate::db::format_season_title(sn));
         }
     }
 

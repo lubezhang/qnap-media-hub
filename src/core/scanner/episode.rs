@@ -641,17 +641,30 @@ pub(super) async fn process_episode(
             .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
             .await;
     }
+    let use_season_titles = lib.agent_prefs.use_season_titles.unwrap_or(false);
+    let default_season_title = crate::db::format_season_title(season_num);
+    let scraped_season_name = season_name_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let season_title = season_nfo
         .as_ref()
         .and_then(|n| n.title.clone())
-        .or(season_name_opt)
-        .unwrap_or_else(|| {
-            if season_num == 0 {
-                "特别篇".to_string()
+        .or_else(|| {
+            if use_season_titles {
+                scraped_season_name.clone()
             } else {
-                format!("第 {season_num} 季")
+                None
             }
-        });
+        })
+        .unwrap_or(default_season_title);
+    let season_original_title = if !use_season_titles {
+        scraped_season_name
+            .filter(|n| n != &season_title && !crate::db::is_generic_season_title(n))
+    } else {
+        None
+    };
     let season_overview = season_nfo
         .as_ref()
         .and_then(|n| n.overview.clone())
@@ -664,8 +677,8 @@ pub(super) async fn process_episode(
         series_id: Some(series_id.clone()),
         item_type: "Season".to_string(),
         title: season_title,
-        original_title: None,
-        sort_title: format!("{season_num:04}"),
+        original_title: season_original_title,
+        sort_title: crate::db::format_season_sort_title(season_num),
         year: None,
         overview: season_overview,
         premiere_date: None,
