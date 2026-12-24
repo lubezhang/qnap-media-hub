@@ -633,6 +633,12 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route("/api/admin/network/test-agent", post(admin_ext::test_agent))
         .route("/api/admin/network/test-remote", post(admin_ext::test_remote))
+        // GitHub 自动更新
+        .route("/api/admin/updater/status", get(admin_ext::updater_status))
+        .route("/api/admin/updater/check", post(admin_ext::updater_check))
+        .route("/api/admin/updater/install", post(admin_ext::updater_install))
+        .route("/api/admin/updater/download", get(admin_ext::updater_download))
+        .route("/api/admin/updater/log", get(admin_ext::updater_log))
         // 原生 Plex API（XML/JSON + WS）
         .merge(plex_router())
         // Jellyfin / Emby Direct Mode API（根路径 + /emby + /jellyfin 前缀）

@@ -1323,6 +1323,7 @@ pub async fn run_task(
             &state.probe,
             &state.events,
             &state.sessions,
+            &state.updater,
         )
         .await
     {
@@ -1401,6 +1402,27 @@ pub async fn save_settings(
         norm_sub
     };
     s.default_subtitle_mode = s.default_subtitle_mode.min(2);
+    s.update_channel = crate::core::updater::normalize_channel(&s.update_channel).to_string();
+    let repo_trimmed = s.update_github_repo.trim().to_string();
+    if repo_trimmed.is_empty() {
+        s.update_github_repo = crate::core::updater::DEFAULT_GITHUB_REPO.to_string();
+    } else if !crate::core::updater::is_valid_github_repo(&repo_trimmed) {
+        return json_error(StatusCode::BAD_REQUEST, "GitHub 仓库格式无效（应为 owner/repo）");
+    } else {
+        s.update_github_repo = repo_trimmed;
+    }
+    let proxy_trimmed = s.update_github_proxy.trim().to_string();
+    if !proxy_trimmed.is_empty()
+        && !proxy_trimmed.starts_with("http://")
+        && !proxy_trimmed.starts_with("https://")
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "GitHub 下载加速镜像地址必须以 http:// 或 https:// 开头",
+        );
+    }
+    s.update_github_proxy = proxy_trimmed;
+    s.update_check_interval_hours = s.update_check_interval_hours.clamp(1, 168);
     match state.db.save_settings(&s) {
         Ok(()) => {
             state.logs.set_max_files(s.log_max_files);

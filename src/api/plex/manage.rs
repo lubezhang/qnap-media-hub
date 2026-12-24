@@ -178,6 +178,7 @@ pub async fn butler_run_task(
             &state.probe,
             &state.events,
             &state.sessions,
+            &state.updater,
         )
         .await
     {

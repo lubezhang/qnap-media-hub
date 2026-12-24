@@ -125,6 +125,20 @@ impl Database {
             auto_collections_enabled: get_bool(&mut map, "auto_collections_enabled", d.auto_collections_enabled),
             min_collection_size: get_u32(&mut map, "min_collection_size", d.min_collection_size).clamp(1, 20),
             detect_local_extras: get_bool(&mut map, "detect_local_extras", d.detect_local_extras),
+            auto_update_enabled: get_bool(&mut map, "auto_update_enabled", d.auto_update_enabled),
+            auto_update_install: get_bool(&mut map, "auto_update_install", d.auto_update_install),
+            update_channel: match get_non_empty(&mut map, "update_channel", d.update_channel).as_str() {
+                "stable" => "stable".to_string(),
+                _ => "main".to_string(),
+            },
+            update_github_repo: get_non_empty(&mut map, "update_github_repo", d.update_github_repo),
+            update_github_proxy: get_str(&mut map, "update_github_proxy", d.update_github_proxy),
+            update_check_interval_hours: get_u32(
+                &mut map,
+                "update_check_interval_hours",
+                d.update_check_interval_hours,
+            )
+            .clamp(1, 168),
         })
     }
 
@@ -188,6 +202,22 @@ impl Database {
             ("auto_collections_enabled", b(s.auto_collections_enabled).to_string()),
             ("min_collection_size", s.min_collection_size.clamp(1, 20).to_string()),
             ("detect_local_extras", b(s.detect_local_extras).to_string()),
+            ("auto_update_enabled", b(s.auto_update_enabled).to_string()),
+            ("auto_update_install", b(s.auto_update_install).to_string()),
+            (
+                "update_channel",
+                if s.update_channel == "stable" {
+                    "stable".to_string()
+                } else {
+                    "main".to_string()
+                },
+            ),
+            ("update_github_repo", s.update_github_repo.clone()),
+            ("update_github_proxy", s.update_github_proxy.clone()),
+            (
+                "update_check_interval_hours",
+                s.update_check_interval_hours.clamp(1, 168).to_string(),
+            ),
         ];
         for (k, v) in entries {
             conn.execute(

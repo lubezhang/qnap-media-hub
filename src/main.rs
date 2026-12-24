@@ -83,6 +83,7 @@ async fn main() {
         state.probe.clone(),
         state.events.clone(),
         state.sessions.clone(),
+        state.updater.clone(),
     );
     spawn_webhook_dispatcher(
         db.clone(),

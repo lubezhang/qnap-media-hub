@@ -51,8 +51,20 @@
   }
 
   async function renderGeneral(root) {
-    const s = await api('/api/admin/settings');
+    const [s, upd] = await Promise.all([
+      api('/api/admin/settings'),
+      api('/api/admin/updater/status').catch(() => null),
+    ]);
+    const verBanner = upd ? `
+      <div class="notice ${upd.update_available ? 'ok' : 'info'}" style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px">
+        <div>
+          当前版本：<code>v${escapeHtml(upd.current_version)}</code>${upd.git_sha ? ` <span class="muted small">(${escapeHtml(upd.git_sha)})</span>` : ''}
+          ${upd.update_available && upd.latest_release ? ` · <span class="badge ok">发现新版本 v${escapeHtml(upd.latest_release.version)}</span>` : ' · <span class="muted small">可前往系统更新页检查 GitHub 新版本</span>'}
+        </div>
+        <button type="button" class="btn small ${upd.update_available ? 'primary' : ''}" id="btn-goto-updates">前往系统更新</button>
+      </div>` : '';
     settingShell(root, '常规', '服务器显示名称、日志级别与诊断轮转设置', `
+      ${verBanner}
       <div class="setting-row">
         <div class="setting-info"><strong>友好名称</strong><div class="muted small">在 Infuse、Plex 客户端、GDM 发现与顶栏中显示的名称（留空使用 config.toml 默认值）</div></div>
         <div class="setting-control"><input id="s-friendly" value="${escapeHtml(s.friendly_name || '')}" placeholder="例如：客厅 QNAP 影院"></div>
@@ -74,6 +86,8 @@
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-ffprobe" ${s.enable_ffprobe !== false ? 'checked' : ''}> 开启</label></div>
       </div>`);
     bindAdvToggle(root, () => renderGeneral(root));
+    const gotoUpd = $('#btn-goto-updates', root);
+    if (gotoUpd) gotoUpd.onclick = () => { location.hash = '#!/settings/server/updates'; };
     $('#srv-set-form', root).onsubmit = async (e) => {
       e.preventDefault();
       await savePatch(s, {
@@ -500,8 +514,312 @@
       </div>`;
   }
 
+  let updatePollTimer = null;
+  let reconnectTimer = null;
+
+  function clearUpdateTimers() {
+    if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
+    if (reconnectTimer) { clearInterval(reconnectTimer); reconnectTimer = null; }
+  }
+
+  async function renderUpdates(root) {
+    clearUpdateTimers();
+    const [s, status0] = await Promise.all([
+      api('/api/admin/settings'),
+      api('/api/admin/updater/status'),
+    ]);
+    let st = status0;
+
+    const phaseLabel = (p) => ({
+      idle: '空闲',
+      checking: '检查中',
+      downloading: '下载中',
+      verifying: '校验中',
+      backing_up: '备份数据库',
+      installing: '安装重启中',
+      ready: '已就绪',
+      failed: '失败',
+    }[p] || p || '空闲');
+
+    const renderStatusCard = (data) => {
+      const rel = data.latest_release;
+      const isBusy = ['checking', 'downloading', 'verifying', 'backing_up'].includes(data.phase);
+      const isInstalling = data.phase === 'installing';
+      const hasFile = Boolean(data.downloaded_file);
+      const pct = Math.min(100, Math.max(0, Number(data.progress_percent || 0)));
+      const qtsBadge = data.qts && data.qts.is_qts
+        ? `<span class="badge ok">QNAP QTS</span>`
+        : `<span class="badge">独立部署（非 QTS）</span>`;
+      const updateBadge = data.update_available
+        ? `<span class="badge ok">有可用更新</span>`
+        : `<span class="badge">${escapeHtml(phaseLabel(data.phase))}</span>`;
+      const lastInst = data.last_install_state;
+      const fmtBytes = window.QI.formatBytes || ((n) => `${n} B`);
+      const fmtTime = window.QI.formatTime || ((t) => t || '-');
+
+      return `
+        <div class="card" id="updater-status-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong>当前版本：<code>v${escapeHtml(data.current_version)}</code></strong>
+              ${data.git_sha ? `<span class="muted small">(${escapeHtml(data.git_sha)})</span>` : ''}
+              ${qtsBadge}
+              ${updateBadge}
+            </div>
+            <div class="inline-controls">
+              <button type="button" class="btn small" id="btn-upd-check" ${isBusy || isInstalling ? 'disabled' : ''}>立即检查更新</button>
+              <button type="button" class="btn small primary" id="btn-upd-install" ${!rel || isBusy || isInstalling ? 'disabled' : ''}>
+                ${data.qts && data.qts.is_qts ? '一键下载并安装' : '下载并校验更新包'}
+              </button>
+              ${hasFile ? `<button type="button" class="btn small" id="btn-upd-download">下载 .qpkg 文件</button>` : ''}
+              <button type="button" class="btn small" id="btn-upd-log">查看升级日志</button>
+            </div>
+          </div>
+
+          ${data.message ? `<div class="notice ${data.phase === 'failed' ? 'err' : (data.update_available || data.phase === 'ready' || isInstalling ? 'ok' : 'info')}" style="margin-bottom:12px">${escapeHtml(data.message)}</div>` : ''}
+
+          ${isBusy ? `
+            <div style="margin-bottom:12px">
+              <div style="height:8px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden">
+                <div style="height:100%;width:${pct}%;background:var(--accent);transition:width .25s ease"></div>
+              </div>
+              <div class="muted small" style="margin-top:6px">
+                ${escapeHtml(phaseLabel(data.phase))} · ${pct}%
+                ${data.total_bytes > 0 ? ` (${escapeHtml(fmtBytes(data.downloaded_bytes))} / ${escapeHtml(fmtBytes(data.total_bytes))})` : ''}
+              </div>
+            </div>` : ''}
+
+          ${isInstalling ? `
+            <div class="notice info" id="upd-reconnect-tip" style="margin-bottom:12px">
+              服务正在重启完成升级，页面将每 3 秒自动探测恢复状态…
+            </div>` : ''}
+
+          <div class="kv-grid small" style="margin-bottom:12px">
+            <div><span class="muted">更新渠道</span><strong>${data.channel === 'stable' ? '正式发行版 (stable)' : '主分支滚动构建 (main-latest)'}</strong></div>
+            <div><span class="muted">GitHub 仓库</span><code>${escapeHtml(data.github_repo || 'lubezhang/qnap-media-hub')}</code></div>
+            <div><span class="muted">上次检查时间</span><span>${escapeHtml(data.last_checked_at ? fmtTime(data.last_checked_at) : '尚未检查')}</span></div>
+            <div><span class="muted">GitHub 最新版本</span><span>${rel ? `<code>v${escapeHtml(rel.version)}</code> (${escapeHtml(rel.tag_name)})` : '未知'}</span></div>
+            ${rel && rel.published_at ? `<div><span class="muted">发布时间</span><span>${escapeHtml(fmtTime(rel.published_at))}</span></div>` : ''}
+            ${rel ? `<div><span class="muted">更新包</span><code>${escapeHtml(rel.asset_name)}</code> (${escapeHtml(fmtBytes(rel.asset_size))})</div>` : ''}
+            ${data.downloaded_sha256 ? `<div style="grid-column:1 / -1"><span class="muted">已校验 SHA-256</span><code style="word-break:break-all">${escapeHtml(data.downloaded_sha256)}</code></div>` : ''}
+          </div>
+
+          ${rel && rel.body ? `
+            <details style="margin-top:8px">
+              <summary class="small" style="cursor:pointer;color:var(--accent)">查看版本说明（Release Notes）</summary>
+              <pre style="white-space:pre-wrap;font-size:12px;line-height:1.5;margin-top:8px;padding:10px;border-radius:8px;background:rgba(0,0,0,0.25);max-height:240px;overflow:auto">${escapeHtml(rel.body)}</pre>
+            </details>` : ''}
+
+          ${lastInst ? `
+            <div class="muted small" style="margin-top:10px;border-top:1px solid rgba(255,255,255,0.06);padding-top:8px">
+              上次安装记录：<code>${escapeHtml(lastInst.status)}</code> · 目标版本 <code>${escapeHtml(lastInst.target_version)}</code> · ${escapeHtml(lastInst.message || '')}
+              ${lastInst.finished_at ? `（${escapeHtml(fmtTime(lastInst.finished_at))}）` : ''}
+            </div>` : ''}
+
+          <div id="upd-log-box" class="hidden" style="margin-top:12px">
+            <div class="muted small" style="margin-bottom:6px">升级日志（<code>data/logs/updater.log</code>）</div>
+            <pre id="upd-log-content" style="white-space:pre-wrap;font-size:12px;line-height:1.45;padding:10px;border-radius:8px;background:rgba(0,0,0,0.3);max-height:260px;overflow:auto"></pre>
+          </div>
+        </div>`;
+    };
+
+    const startPollingIfNeeded = (data) => {
+      clearUpdateTimers();
+      if (!root.isConnected || location.hash !== '#!/settings/server/updates') return;
+      if (['checking', 'downloading', 'verifying', 'backing_up'].includes(data.phase)) {
+        updatePollTimer = setInterval(async () => {
+          if (!root.isConnected || location.hash !== '#!/settings/server/updates') {
+            clearUpdateTimers();
+            return;
+          }
+          try {
+            st = await api('/api/admin/updater/status');
+            refreshStatusCard();
+          } catch (_) { /* ignore transient */ }
+        }, 1200);
+      } else if (data.phase === 'installing') {
+        const oldVer = data.current_version;
+        let sawDown = false;
+        reconnectTimer = setInterval(async () => {
+          if (!root.isConnected || location.hash !== '#!/settings/server/updates') {
+            clearUpdateTimers();
+            return;
+          }
+          try {
+            const resp = await fetch('/healthz', { cache: 'no-store' });
+            if (resp.ok) {
+              const info = await resp.json();
+              if (sawDown || (info.build_version && info.build_version !== oldVer)) {
+                clearUpdateTimers();
+                toast(`服务已恢复（当前版本 v${info.build_version || info.version}）`);
+                renderUpdates(root);
+              }
+            } else {
+              sawDown = true;
+            }
+          } catch (_) {
+            sawDown = true;
+          }
+        }, 3000);
+      }
+    };
+
+    const bindStatusActions = () => {
+      const btnCheck = $('#btn-upd-check', root);
+      if (btnCheck) {
+        btnCheck.onclick = async () => {
+          btnCheck.disabled = true;
+          try {
+            st = await api('/api/admin/updater/check', { method: 'POST' });
+            toast(st.update_available ? `发现新版本 v${st.latest_release?.version}` : '当前已是最新版本');
+          } catch (e) {
+            toast(e.message, false);
+            st = await api('/api/admin/updater/status').catch(() => st);
+          }
+          refreshStatusCard();
+        };
+      }
+      const btnInst = $('#btn-upd-install', root);
+      if (btnInst) {
+        btnInst.onclick = async () => {
+          const isQts = Boolean(st.qts && st.qts.is_qts);
+          const promptMsg = isQts
+            ? `确认下载并升级到 v${st.latest_release?.version || ''}？升级前会自动热备份数据库，完成后服务会自动重启。`
+            : `当前非 QNAP QTS 环境，将下载更新包 v${st.latest_release?.version || ''} 并执行 4 重完整性校验（不执行安装）。是否继续？`;
+          if (!confirm(promptMsg)) return;
+          btnInst.disabled = true;
+          try {
+            st = await api('/api/admin/updater/install', {
+              method: 'POST',
+              body: JSON.stringify({ download_only: !isQts }),
+            });
+            toast(isQts ? '已开始下载与升级任务' : '已开始下载与校验任务');
+          } catch (e) {
+            toast(e.message, false);
+            st = await api('/api/admin/updater/status').catch(() => st);
+          }
+          refreshStatusCard();
+        };
+      }
+      const btnDl = $('#btn-upd-download', root);
+      if (btnDl) {
+        btnDl.onclick = async () => {
+          try {
+            const resp = await fetch('/api/admin/updater/download', {
+              headers: { 'X-Emby-Token': state.token },
+            });
+            if (!resp.ok) throw new Error(`下载失败 (HTTP ${resp.status})`);
+            const blob = await resp.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = st.downloaded_file || 'QnapMediaHub.qpkg';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+          } catch (e) {
+            toast(e.message, false);
+          }
+        };
+      }
+      const btnLog = $('#btn-upd-log', root);
+      if (btnLog) {
+        btnLog.onclick = async () => {
+          const box = $('#upd-log-box', root);
+          const pre = $('#upd-log-content', root);
+          if (!box || !pre) return;
+          box.classList.remove('hidden');
+          pre.textContent = '正在加载日志…';
+          try {
+            const r = await api('/api/admin/updater/log?lines=200');
+            pre.textContent = r.log || '（暂无升级日志）';
+          } catch (e) {
+            pre.textContent = `加载日志失败：${e.message}`;
+          }
+        };
+      }
+    };
+
+    const refreshStatusCard = () => {
+      const slot = $('#updater-status-slot', root);
+      if (!slot) return;
+      slot.innerHTML = renderStatusCard(st);
+      bindStatusActions();
+      startPollingIfNeeded(st);
+    };
+
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h2>系统更新</h2>
+          <div class="page-subtitle">从 GitHub Releases 自动检查、4 重校验并更新 QNAP ARM64 插件包</div>
+        </div>
+        <div class="inline-controls">${advToggleHtml()}</div>
+      </div>
+      <div id="updater-status-slot">${renderStatusCard(st)}</div>
+      <div class="card ${state.showAdvanced ? 'show-advanced' : ''}">
+        <h3 style="margin-bottom:8px">自动更新策略</h3>
+        <form id="srv-upd-form">
+          <div class="setting-row">
+            <div class="setting-info"><strong>启用定时自动检查更新</strong><div class="muted small">按设定周期从 GitHub Releases 检测新版本并发送警报通知</div></div>
+            <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="u-auto-en" ${s.auto_update_enabled !== false ? 'checked' : ''}> 开启</label></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><strong>维护窗口无人观影时自动安装</strong><div class="muted small">仅在 QNAP QTS 环境、Butler 夜间维护窗口且无活跃播放会话时执行静默升级（自动热备数据库）</div></div>
+            <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="u-auto-inst" ${s.auto_update_install ? 'checked' : ''}> 开启</label></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><strong>更新频道</strong><div class="muted small"><code>main</code> 跟随主分支滚动构建，<code>stable</code> 仅接收正式 <code>v*</code> 发行版</div></div>
+            <div class="setting-control">
+              <select id="u-channel">
+                <option value="main" ${s.update_channel !== 'stable' ? 'selected' : ''}>main（主分支滚动构建 main-latest）</option>
+                <option value="stable" ${s.update_channel === 'stable' ? 'selected' : ''}>stable（正式发行版）</option>
+              </select>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info"><strong>自动检查间隔</strong></div>
+            <div class="setting-control narrow">
+              <select id="u-interval">
+                ${[6, 12, 24, 168].map((h) => `<option value="${h}" ${Number(s.update_check_interval_hours || 24) === h ? 'selected' : ''}>每 ${h === 168 ? '7 天' : `${h} 小时`}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div class="setting-row adv-only">
+            <div class="setting-info"><strong>GitHub 仓库</strong><div class="muted small">格式为 <code>owner/repo</code>，默认 <code>lubezhang/qnap-media-hub</code></div></div>
+            <div class="setting-control"><input id="u-repo" value="${escapeHtml(s.update_github_repo || 'lubezhang/qnap-media-hub')}" placeholder="lubezhang/qnap-media-hub"></div>
+          </div>
+          <div class="setting-row adv-only">
+            <div class="setting-info"><strong>GitHub 下载加速镜像前缀</strong><div class="muted small">可选，如 <code>https://ghproxy.example.com</code>，留空直连（同时支持系统设置中的 HTTP/SOCKS5 代理）</div></div>
+            <div class="setting-control"><input id="u-proxy" value="${escapeHtml(s.update_github_proxy || '')}" placeholder="https://mirror.example.com"></div>
+          </div>
+          <div class="actions end" style="margin-top:16px"><button type="submit" class="btn primary">保存更新策略</button></div>
+        </form>
+      </div>`;
+
+    bindAdvToggle(root);
+    bindStatusActions();
+    startPollingIfNeeded(st);
+
+    $('#srv-upd-form', root).onsubmit = async (e) => {
+      e.preventDefault();
+      await savePatch(s, {
+        auto_update_enabled: $('#u-auto-en', root).checked,
+        auto_update_install: $('#u-auto-inst', root).checked,
+        update_channel: $('#u-channel', root).value,
+        update_check_interval_hours: Number($('#u-interval', root).value || 24),
+        update_github_repo: $('#u-repo', root).value.trim() || 'lubezhang/qnap-media-hub',
+        update_github_proxy: $('#u-proxy', root).value.trim(),
+      });
+      st = await api('/api/admin/updater/status').catch(() => st);
+      refreshStatusCard();
+    };
+  }
+
   window.QnapServerSettings = {
     renderGeneral,
+    renderUpdates,
     renderRemoteAccess,
     renderAgents,
     renderLibrarySettings,

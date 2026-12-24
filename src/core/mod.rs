@@ -13,6 +13,7 @@ pub mod scanner;
 pub mod scheduler;
 pub mod subtitles;
 pub mod tmdb;
+pub mod updater;
 pub mod watcher;
 pub mod webhook;
 

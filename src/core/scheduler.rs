@@ -11,6 +11,7 @@ use crate::config::AppPaths;
 use crate::core::events::{EventBus, SessionTracker};
 use crate::core::probe::ProbeManager;
 use crate::core::scanner;
+use crate::core::updater::UpdaterManager;
 use crate::db::{now_iso, Database};
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +87,13 @@ impl SchedulerHandle {
                 last_run_at: None,
                 last_result: None,
             },
+            TaskStatus {
+                name: "check_update".to_string(),
+                label: "检查插件更新".to_string(),
+                description: "从 GitHub Releases 检查 QnapMediaHub 新版本并在维护窗口按策略自动更新".to_string(),
+                last_run_at: None,
+                last_result: None,
+            },
         ];
         Self {
             tasks: Arc::new(Mutex::new(tasks)),
@@ -113,6 +121,7 @@ impl SchedulerHandle {
         probe: &ProbeManager,
         events: &EventBus,
         sessions: &SessionTracker,
+        updater: &UpdaterManager,
     ) -> Result<String, String> {
         let msg = match name {
             "incremental_scan" => {
@@ -187,6 +196,10 @@ impl SchedulerHandle {
                 let removed = db.empty_trash(None)?;
                 format!("已清空回收站，移除 {removed} 条失效记录")
             }
+            "check_update" => {
+                let snap = updater.check_for_updates(db, paths, Some(events)).await?;
+                snap.message
+            }
             _ => return Err(format!("未知任务: {name}")),
         };
         self.record_result(name, msg.clone());
@@ -200,12 +213,15 @@ impl SchedulerHandle {
         probe: ProbeManager,
         events: EventBus,
         sessions: SessionTracker,
+        updater: UpdaterManager,
     ) {
         let handle = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             let mut last_scan = Instant::now();
             let mut last_session_cleanup = Instant::now();
+            let mut last_update_check: Option<Instant> = None;
+            let started_at = Instant::now();
             let mut last_butler_date: Option<String> = None;
 
             loop {
@@ -217,8 +233,24 @@ impl SchedulerHandle {
                 {
                     last_session_cleanup = Instant::now();
                     let _ = handle
-                        .run_task("cleanup_sessions", &db, &paths, &probe, &events, &sessions)
+                        .run_task("cleanup_sessions", &db, &paths, &probe, &events, &sessions, &updater)
                         .await;
+                }
+
+                // 定时从 GitHub 检查插件更新（启动 5 分钟后首次检查）
+                if settings.auto_update_enabled {
+                    let check_interval =
+                        Duration::from_secs(settings.update_check_interval_hours.clamp(1, 168) as u64 * 3600);
+                    let due = match last_update_check {
+                        None => started_at.elapsed() >= Duration::from_secs(300),
+                        Some(t) => t.elapsed() >= check_interval,
+                    };
+                    if due {
+                        last_update_check = Some(Instant::now());
+                        let _ = handle
+                            .run_task("check_update", &db, &paths, &probe, &events, &sessions, &updater)
+                            .await;
+                    }
                 }
 
                 // 定时全库增量扫描（独立于夜间窗口）
@@ -228,7 +260,7 @@ impl SchedulerHandle {
                 {
                     last_scan = Instant::now();
                     let _ = handle
-                        .run_task("incremental_scan", &db, &paths, &probe, &events, &sessions)
+                        .run_task("incremental_scan", &db, &paths, &probe, &events, &sessions, &updater)
                         .await;
                 }
 
@@ -245,28 +277,41 @@ impl SchedulerHandle {
                     last_butler_date = Some(today);
                     if settings.butler_backup_db {
                         let _ = handle
-                            .run_task("backup_database", &db, &paths, &probe, &events, &sessions)
+                            .run_task("backup_database", &db, &paths, &probe, &events, &sessions, &updater)
                             .await;
                     }
                     if settings.butler_empty_trash {
                         let _ = handle
-                            .run_task("empty_trash", &db, &paths, &probe, &events, &sessions)
+                            .run_task("empty_trash", &db, &paths, &probe, &events, &sessions, &updater)
                             .await;
                     }
                     if settings.butler_cleanup_thumbs {
                         let _ = handle
-                            .run_task("cleanup_thumbs", &db, &paths, &probe, &events, &sessions)
+                            .run_task("cleanup_thumbs", &db, &paths, &probe, &events, &sessions, &updater)
                             .await;
                     }
                     if settings.butler_optimize_db {
                         let _ = handle
-                            .run_task("db_optimize", &db, &paths, &probe, &events, &sessions)
+                            .run_task("db_optimize", &db, &paths, &probe, &events, &sessions, &updater)
                             .await;
                     }
                     if settings.butler_refresh_metadata {
                         let _ = handle
-                            .run_task("refresh_metadata", &db, &paths, &probe, &events, &sessions)
+                            .run_task("refresh_metadata", &db, &paths, &probe, &events, &sessions, &updater)
                             .await;
+                    }
+                    if settings.auto_update_enabled && settings.auto_update_install {
+                        if let Ok(snap) = updater.check_for_updates(&db, &paths, Some(&events)).await {
+                            if snap.update_available && snap.qts.is_qts {
+                                if sessions.list_active().is_empty() {
+                                    let _ = updater
+                                        .start_update(db.clone(), paths.clone(), events.clone(), false)
+                                        .await;
+                                } else {
+                                    tracing::info!("维护窗口发现新版本，但当前有活跃播放会话，跳过自动静默安装");
+                                }
+                            }
+                        }
                     }
                 }
             }

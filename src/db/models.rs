@@ -654,6 +654,32 @@ pub struct AppSettings {
     pub min_collection_size: u32,
     #[serde(default = "default_true")]
     pub detect_local_extras: bool,
+
+    // GitHub 自动更新
+    #[serde(default = "default_true")]
+    pub auto_update_enabled: bool,
+    #[serde(default)]
+    pub auto_update_install: bool,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    #[serde(default = "default_update_github_repo")]
+    pub update_github_repo: String,
+    #[serde(default)]
+    pub update_github_proxy: String,
+    #[serde(default = "default_update_check_interval_hours")]
+    pub update_check_interval_hours: u32,
+}
+
+fn default_update_channel() -> String {
+    "main".to_string()
+}
+
+fn default_update_github_repo() -> String {
+    "lubezhang/qnap-media-hub".to_string()
+}
+
+fn default_update_check_interval_hours() -> u32 {
+    24
 }
 
 fn default_tmdb_api_base() -> String {
@@ -730,6 +756,12 @@ impl Default for AppSettings {
             auto_collections_enabled: true,
             min_collection_size: default_min_collection_size(),
             detect_local_extras: true,
+            auto_update_enabled: true,
+            auto_update_install: false,
+            update_channel: default_update_channel(),
+            update_github_repo: default_update_github_repo(),
+            update_github_proxy: String::new(),
+            update_check_interval_hours: default_update_check_interval_hours(),
         }
     }
 }

@@ -1,0 +1,385 @@
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use qnap_media_hub::api::AppState;
+use qnap_media_hub::build_app;
+use qnap_media_hub::config::{AppConfig, AppPaths};
+use qnap_media_hub::core::updater::compute_qpkg_encrypt_checksum;
+use qnap_media_hub::db::Database;
+
+mod body_util {
+    use axum::body::Body;
+    use futures_util::StreamExt;
+    pub async fn collect(body: Body) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut s = body.into_data_stream();
+        while let Some(Ok(chunk)) = s.next().await {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+}
+
+#[derive(Clone)]
+struct MockGhState {
+    qpkg_bytes: Vec<u8>,
+    sha_text: String,
+    asset_name: String,
+    asset_size: u64,
+    base_url: Arc<Mutex<String>>,
+}
+
+fn build_mock_qpkg(size_body: usize) -> (Vec<u8>, String) {
+    let mut data = b"#!/bin/sh\necho Mock QNAP QPKG\nexit 10\n".to_vec();
+    data.resize(size_body.max(512), b'Q');
+    let total_size = (data.len() + 100) as u64;
+    let cs = compute_qpkg_encrypt_checksum(total_size);
+    let mut tail = vec![b' '; 100];
+    tail[40..50].copy_from_slice(cs.as_bytes());
+    tail[90..100].copy_from_slice(b"QNAPQPKG  ");
+    data.extend_from_slice(&tail);
+    let sha = hex::encode(Sha256::digest(&data));
+    (data, sha)
+}
+
+async fn mock_release_handler(State(ms): State<MockGhState>) -> impl IntoResponse {
+    let base = ms.base_url.lock().unwrap().clone();
+    axum::Json(json!({
+        "tag_name": "main-latest",
+        "name": "QnapMediaHub Main Build (9.9.9.1)",
+        "prerelease": true,
+        "draft": false,
+        "published_at": "2026-12-24T03:00:00Z",
+        "html_url": format!("{base}/releases/main-latest"),
+        "body": "Mock release notes for updater e2e test",
+        "assets": [
+            {
+                "name": ms.asset_name,
+                "size": ms.asset_size,
+                "browser_download_url": format!("{base}/download/{}", ms.asset_name)
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "size": ms.sha_text.len() as u64,
+                "browser_download_url": format!("{base}/download/SHA256SUMS.txt")
+            }
+        ]
+    }))
+}
+
+async fn mock_download_handler(
+    State(ms): State<MockGhState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if name == "SHA256SUMS.txt" {
+        return (StatusCode::OK, ms.sha_text.clone()).into_response();
+    }
+    if name == ms.asset_name {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, ms.qpkg_bytes.len())
+            .body(Body::from(ms.qpkg_bytes.clone()))
+            .unwrap();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn start_mock_github(
+    asset_name: &str,
+    qpkg_bytes: Vec<u8>,
+    sha_text: String,
+    declared_size: u64,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let state = MockGhState {
+        qpkg_bytes,
+        sha_text,
+        asset_name: asset_name.to_string(),
+        asset_size: declared_size,
+        base_url: base_holder.clone(),
+    };
+    let router = Router::new()
+        .route(
+            "/repos/{owner}/{repo}/releases/tags/main-latest",
+            get(mock_release_handler),
+        )
+        .route("/download/{name}", get(mock_download_handler))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (base_url, handle)
+}
+
+async fn login_admin(app: &Router) -> String {
+    let req = Request::post("/api/admin/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "admin", "password": "admin123" }).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = body_util::collect(resp.into_body()).await;
+    let val: Value = serde_json::from_slice(&bytes).unwrap();
+    val["token"].as_str().unwrap().to_string()
+}
+
+async fn create_regular_user_token(app: &Router, admin_tok: &str) -> String {
+    let req = Request::post("/api/admin/users")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Emby-Token", admin_tok)
+        .body(Body::from(
+            json!({ "username": "viewer", "password": "viewer123", "is_admin": false }).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let req = Request::post("/api/admin/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "viewer", "password": "viewer123" }).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = body_util::collect(resp.into_body()).await;
+    let val: Value = serde_json::from_slice(&bytes).unwrap();
+    val["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn updater_check_download_verify_and_auth() {
+    let asset_name = "QnapMediaHub_9.9.9.1_arm_64.qpkg";
+    let (qpkg_bytes, sha) = build_mock_qpkg(4096);
+    let sha_text = format!("{sha}  {asset_name}\n");
+    let (mock_url, mock_task) =
+        start_mock_github(asset_name, qpkg_bytes.clone(), sha_text, qpkg_bytes.len() as u64).await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(AppConfig { port: 8620, ..cfg }), Arc::new(paths.clone()), db);
+    state.updater.set_api_base_override(Some(mock_url));
+    let app = build_app(state);
+
+    let admin_tok = login_admin(&app).await;
+    let viewer_tok = create_regular_user_token(&app, &admin_tok).await;
+
+    // 1. 非管理员访问被拒绝 (403)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/check")
+                .header("X-Emby-Token", &viewer_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. 管理员检查更新并识别新版本
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/check")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let val: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    assert_eq!(val["update_available"], true);
+    assert_eq!(val["latest_release"]["version"], "9.9.9.1");
+    assert_eq!(val["latest_release"]["asset_name"], asset_name);
+
+    // 3. 同步下载并执行 4 重校验
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/install")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(
+                    json!({ "download_only": true, "sync": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let val: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    assert_eq!(val["phase"], "ready");
+    assert_eq!(val["downloaded_file"], asset_name);
+    assert_eq!(val["downloaded_sha256"], sha);
+
+    // 4. 下载接口返回完全一致的字节
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/admin/updater/download")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dl_bytes = body_util::collect(resp.into_body()).await;
+    assert_eq!(dl_bytes, qpkg_bytes);
+
+    // 5. 更新策略设置持久化
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/admin/settings")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut settings: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    settings["update_channel"] = json!("stable");
+    settings["auto_update_install"] = json!(true);
+    settings["update_check_interval_hours"] = json!(12);
+    settings["update_github_proxy"] = json!("https://mirror.example.com");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/admin/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(settings.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let saved: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    assert_eq!(saved["update_channel"], "stable");
+    assert_eq!(saved["auto_update_install"], true);
+    assert_eq!(saved["update_check_interval_hours"], 12);
+    assert_eq!(saved["update_github_proxy"], "https://mirror.example.com");
+
+    // 6. /healthz 暴露 build_version
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hz: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    assert!(hz["build_version"].as_str().is_some());
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn updater_rejects_bad_sha256_and_cleans_part_file() {
+    let asset_name = "QnapMediaHub_9.9.9.2_arm_64.qpkg";
+    let (qpkg_bytes, _real_sha) = build_mock_qpkg(2048);
+    let bad_sha_text = format!("{}  {asset_name}\n", "0".repeat(64));
+    let (mock_url, mock_task) =
+        start_mock_github(asset_name, qpkg_bytes.clone(), bad_sha_text, qpkg_bytes.len() as u64)
+            .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(AppConfig { port: 8620, ..cfg }), Arc::new(paths.clone()), db);
+    state.updater.set_api_base_override(Some(mock_url));
+    let app = build_app(state);
+
+    let admin_tok = login_admin(&app).await;
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/install")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(
+                    json!({ "download_only": true, "sync": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+    let part_file = paths.tmp_dir.join("updates").join(format!("{asset_name}.part"));
+    let final_file = paths.tmp_dir.join("updates").join(asset_name);
+    assert!(!part_file.exists(), ".part file must be deleted on checksum failure");
+    assert!(!final_file.exists(), "invalid package must not be promoted");
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn updater_rejects_corrupted_qpkg_tail() {
+    let asset_name = "QnapMediaHub_9.9.9.3_arm_64.qpkg";
+    let (mut qpkg_bytes, _sha) = build_mock_qpkg(2048);
+    // 故意篡改尾标并重新计算 SHA256，验证 QPKG 尾标校验独立生效
+    let last = qpkg_bytes.len() - 1;
+    qpkg_bytes[last] = b'!';
+    let sha_of_corrupt = hex::encode(Sha256::digest(&qpkg_bytes));
+    let sha_text = format!("{sha_of_corrupt}  {asset_name}\n");
+    let (mock_url, mock_task) =
+        start_mock_github(asset_name, qpkg_bytes.clone(), sha_text, qpkg_bytes.len() as u64).await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(AppConfig { port: 8620, ..cfg }), Arc::new(paths.clone()), db);
+    state.updater.set_api_base_override(Some(mock_url));
+    let app = build_app(state);
+
+    let admin_tok = login_admin(&app).await;
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/install")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(
+                    json!({ "download_only": true, "sync": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+    let body = String::from_utf8_lossy(&body_util::collect(resp.into_body()).await).to_string();
+    assert!(body.contains("尾标"), "expected tail check failure, got: {body}");
+
+    mock_task.abort();
+}

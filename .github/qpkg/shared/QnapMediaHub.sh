@@ -110,6 +110,10 @@ case "$1" in
       if [ -n "$QTS_VER" ]; then
         export QNAP_MEDIA_HUB_PLATFORM_VERSION="QTS ${QTS_VER}${QTS_NUM:+.${QTS_NUM}}"
       fi
+      QPKG_INST_VER="$(/sbin/getcfg -f "$CONF" "$QPKG_NAME" Version 2>/dev/null || true)"
+      if [ -n "$QPKG_INST_VER" ]; then
+        export QNAP_MEDIA_HUB_QPKG_VERSION="$QPKG_INST_VER"
+      fi
     fi
 
     ulimit -n 8192 2>/dev/null || true

@@ -1285,3 +1285,145 @@ pub async fn test_remote(
     }))
     .into_response()
 }
+
+// ---------- GitHub Auto-Updater ----------
+
+pub async fn updater_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    Json(state.updater.get_status(&state.db, &state.paths)).into_response()
+}
+
+pub async fn updater_check(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state
+        .updater
+        .check_for_updates(&state.db, &state.paths, Some(&state.events))
+        .await
+    {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct UpdaterInstallReq {
+    #[serde(default)]
+    pub download_only: bool,
+    #[serde(default)]
+    pub sync: bool,
+}
+
+pub async fn updater_install(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<UpdaterInstallReq>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if req.sync {
+        return match state
+            .updater
+            .execute_update_now(
+                state.db.clone(),
+                state.paths.clone(),
+                state.events.clone(),
+                req.download_only,
+            )
+            .await
+        {
+            Ok(snap) => Json(snap).into_response(),
+            Err(e) => json_error(StatusCode::BAD_GATEWAY, &e),
+        };
+    }
+    match state
+        .updater
+        .start_update(
+            state.db.clone(),
+            state.paths.clone(),
+            state.events.clone(),
+            req.download_only,
+        )
+        .await
+    {
+        Ok(snap) => (StatusCode::ACCEPTED, Json(snap)).into_response(),
+        Err(e) => json_error(StatusCode::CONFLICT, &e),
+    }
+}
+
+pub async fn updater_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some((full_path, filename)) = state.updater.get_downloaded_package_path(&state.paths) else {
+        return json_error(StatusCode::NOT_FOUND, "暂无已校验完成的可下载更新包");
+    };
+    let Ok(bytes) = fs::read(&full_path) else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取更新包失败");
+    };
+    let disp = format!("attachment; filename=\"{filename}\"");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        )
+        .header(header::CONTENT_DISPOSITION, disp)
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "响应构造失败"))
+}
+
+pub async fn updater_log(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let max_lines = query
+        .get("lines")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(10, 1000);
+    let log = state.updater.read_updater_log(&state.paths, max_lines);
+    Json(json!({ "log": log })).into_response()
+}

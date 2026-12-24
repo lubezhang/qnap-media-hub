@@ -135,6 +135,9 @@ jobs:
             arm64-musl-cargo-
 
       - name: Compile static ARM64 musl binary
+        env:
+          QPKG_VER: ${{ steps.meta.outputs.qpkg_ver }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
         run: |
           HOST_UID="$(id -u)"
           HOST_GID="$(id -g)"
@@ -146,6 +149,8 @@ jobs:
             -e CARGO_TARGET_DIR=/target \
             -e HOST_UID="${HOST_UID}" \
             -e HOST_GID="${HOST_GID}" \
+            -e QNAP_MEDIA_HUB_BUILD_VERSION="${QPKG_VER}" \
+            -e QNAP_MEDIA_HUB_GIT_SHA="${SHORT_SHA}" \
             -w /src \
             rust:1.92-alpine \
             sh -euxc '

@@ -78,6 +78,7 @@
 
           <div class="nav-group-label">设置</div>
           ${item('#!/settings/server/general', 'server', '常规')}
+          ${item('#!/settings/server/updates', 'download', '系统更新')}
           ${item('#!/settings/server/remote-access', 'globe', '远程访问')}
           ${item('#!/settings/server/agents', 'sparkles', '元数据代理')}
           ${item('#!/settings/server/library', 'library', '媒体库')}
@@ -138,6 +139,7 @@
 
       // Server Settings
       if (currentHash === '#!/settings/server/general') return await window.QnapServerSettings.renderGeneral(root);
+      if (currentHash === '#!/settings/server/updates') return await window.QnapServerSettings.renderUpdates(root);
       if (currentHash === '#!/settings/server/remote-access') return await window.QnapServerSettings.renderRemoteAccess(root);
       if (currentHash === '#!/settings/server/agents') return await window.QnapServerSettings.renderAgents(root);
       if (currentHash === '#!/settings/server/library') return await window.QnapServerSettings.renderLibrarySettings(root);

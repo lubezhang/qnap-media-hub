@@ -21,6 +21,7 @@ use crate::core::log_capture::LogBuffer;
 use crate::core::probe::ProbeManager;
 use crate::core::scheduler::SchedulerHandle;
 use crate::core::subtitles::SubtitleSearchCache;
+use crate::core::updater::UpdaterManager;
 use crate::core::watcher::LibraryWatcher;
 use crate::db::{Database, UserRecord};
 
@@ -36,6 +37,7 @@ pub struct AppState {
     pub scheduler: SchedulerHandle,
     pub logs: LogBuffer,
     pub subtitle_cache: SubtitleSearchCache,
+    pub updater: UpdaterManager,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -72,6 +74,7 @@ impl AppState {
             scheduler: SchedulerHandle::new(),
             logs,
             subtitle_cache: SubtitleSearchCache::new(),
+            updater: UpdaterManager::new(),
             started_at: chrono::Utc::now(),
         }
     }
@@ -114,6 +117,8 @@ pub async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
         "status": "ok",
         "name": state.config.server_name,
         "version": SERVER_VERSION,
+        "build_version": crate::core::updater::current_version(),
+        "git_sha": crate::core::updater::BUILD_GIT_SHA,
         "jellyfin_compat": JELLYFIN_COMPAT_VERSION,
         "direct_play_only": true,
         "ffprobe_available": state.probe.has_ffprobe()

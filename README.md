@@ -61,6 +61,10 @@ ARM64 QNAP packages (`.qpkg`) are built entirely on GitHub Actions using native 
 
 To install on QNAP QTS, enable **Allow installation of applications without a valid digital signature** in **App Center → Settings → General**, verify the download against `SHA256SUMS.txt`, and upload the `.qpkg` manually. Full CI design details: [GitHub QPKG CI Design](docs/requirements/2026-12-24-github-qpkg-ci/ci-design.md).
 
+### In-App Auto-Update
+
+Once installed, admins can check, download, verify (header, size, SHA-256, and QDK2 tail checksum), and upgrade directly from GitHub Releases under **Settings → System Updates** (`#!/settings/server/updates`). Upgrades back up SQLite (`VACUUM INTO`) before launching a detached QTS installer script, and optional unattended nightly updates only run when no playback sessions are active. Details: [GitHub Auto-Update Design](docs/requirements/2026-12-24-github-auto-update/update-design.md).
+
 ## Client Setup
 
 ### Infuse (Jellyfin / Emby Protocol)
