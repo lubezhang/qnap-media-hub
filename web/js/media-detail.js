@@ -288,6 +288,22 @@
     const t = item.item_type || 'Movie';
     const isPlayable = t === 'Movie' || t === 'Episode';
     const isSeriesOrSeason = t === 'Series' || t === 'Season';
+    const nextUp = isSeriesOrSeason ? d.next_up_episode : null;
+    const nextUpCode = nextUp
+      ? `S${String(nextUp.season_number || 1).padStart(2, '0')}E${String(nextUp.episode_number || 1).padStart(2, '0')}`
+      : '';
+    const nextUpUd = nextUp?.user_data || {};
+    const nextUpHasProgress = Boolean(nextUp && nextUpUd.position_ticks > 0 && !nextUpUd.played);
+    const nextUpPct = Math.min(100, Math.max(0, Number(nextUpUd.played_percentage || 0)));
+    const nextUpMeta = nextUp
+      ? [
+          nextUp.premiere_date,
+          nextUp.runtime_ticks ? formatDuration(nextUp.runtime_ticks / 10_000_000) : null,
+        ].filter(Boolean).join(' · ')
+      : '';
+    const nextUpTooltip = nextUp
+      ? `接下来看：${nextUpCode} · ${nextUp.title || ''}`
+      : '';
     const cacheBust = encodeURIComponent(item.updated_at || '');
     const posterUrl = `/Items/${encodeURIComponent(item.id)}/Images/Primary?v=${cacheBust}`;
     const backdropUrl = `/Items/${encodeURIComponent(item.id)}/Images/Backdrop?v=${cacheBust}`;
@@ -374,16 +390,7 @@
 
     let seasonsHtml = '';
     if (t === 'Series' && (d.seasons || []).length) {
-      const nextUp = d.next_up_episode;
       seasonsHtml = `
-        ${nextUp ? `
-          <div class="nextup-banner" data-nav="#!/item/${encodeURIComponent(nextUp.id)}">
-            <div>
-              <div class="muted small">接下来看</div>
-              <strong>S${String(nextUp.season_number || 1).padStart(2, '0')}E${String(nextUp.episode_number || 1).padStart(2, '0')} · ${escapeHtml(nextUp.title)}</strong>
-            </div>
-            <button type="button" class="btn primary small" id="pp-nextup-play">${icon('play', 'sm')} ${nextUp.user_data?.position_ticks > 0 && !nextUp.user_data?.played ? '继续播放' : '播放'}</button>
-          </div>` : ''}
         <div class="section-block">
           <h3>季 (${d.seasons.length})</h3>
           <div class="season-grid">
@@ -474,6 +481,25 @@
               <div class="preplay-actions">
                 ${isPlayable && files.length ? `<button type="button" class="btn primary" id="pp-play-btn">${icon('play', 'sm')} ${hasProgress ? `继续播放 (${formatDuration(startTicks / 10_000_000)})` : '直连播放'}</button>` : ''}
                 ${isSeriesOrSeason ? `<button type="button" class="btn primary" id="pp-play-tree-btn">${icon('play', 'sm')} 播放下一待看集</button>` : ''}
+                ${nextUp ? `
+                  <div class="nextup-popover-wrap" id="pp-nextup-wrap">
+                    <button type="button" class="btn nextup-icon-btn" id="pp-nextup-trigger" title="${escapeHtml(nextUpTooltip)}" aria-label="${escapeHtml(nextUpTooltip)}" aria-haspopup="dialog" aria-expanded="false">
+                      ${icon('play-circle', 'sm')}
+                    </button>
+                    <div class="nextup-popover hidden" id="pp-nextup-popover" role="dialog" aria-label="接下来看">
+                      <div class="nextup-popover-head">
+                        <span class="nextup-popover-kicker">接下来看</span>
+                        <span class="badge">${escapeHtml(nextUpCode)}</span>
+                      </div>
+                      <div class="nextup-popover-title">${escapeHtml(nextUp.title || '')}</div>
+                      ${nextUpMeta ? `<div class="muted small nextup-popover-meta">${escapeHtml(nextUpMeta)}</div>` : ''}
+                      ${nextUpHasProgress && nextUpPct > 0 ? `<div class="nextup-popover-progress"><span style="width:${nextUpPct}%"></span></div>` : ''}
+                      <div class="nextup-popover-actions">
+                        <button type="button" class="btn primary small" id="pp-nextup-play">${icon('play', 'sm')} ${nextUpHasProgress ? '继续播放' : '播放'}</button>
+                        <button type="button" class="btn small" id="pp-nextup-detail">${icon('info', 'sm')} 查看详情</button>
+                      </div>
+                    </div>
+                  </div>` : ''}
                 <button type="button" class="btn" id="pp-watched-btn" title="${ud.played ? '标为未看' : '标为已看'}">${icon(ud.played ? 'check-circle' : 'eye', 'sm')} ${ud.played ? '已看' : (isSeriesOrSeason ? '全部已看' : '标为已看')}</button>
                 <button type="button" class="btn" id="pp-fav-btn">${icon(ud.is_favorite ? 'heart-filled' : 'heart', 'sm')} ${ud.is_favorite ? '已收藏' : '收藏'}</button>
                 ${isAdmin ? `<button type="button" class="btn" id="pp-edit-btn">${icon('edit', 'sm')} 编辑</button>` : ''}
@@ -512,8 +538,7 @@
 
     // Breadcrumb & inline nav
     root.querySelectorAll('[data-nav]').forEach((el) => {
-      el.onclick = (e) => {
-        if (e.target.closest('button#pp-nextup-play')) return;
+      el.onclick = () => {
         window.QnapApp.navigate(el.dataset.nav);
       };
       if (el.getAttribute('role') === 'button') {
@@ -550,10 +575,59 @@
     if ($('#pp-play-tree-btn', root)) {
       $('#pp-play-tree-btn', root).onclick = () => M().playNextInTree(item.id);
     }
-    if ($('#pp-nextup-play', root)) {
-      $('#pp-nextup-play', root).onclick = (e) => {
+    if (typeof window.__qiNextUpDocCleanup === 'function') {
+      window.__qiNextUpDocCleanup();
+      window.__qiNextUpDocCleanup = null;
+    }
+    const nextUpTrigger = $('#pp-nextup-trigger', root);
+    const nextUpPopover = $('#pp-nextup-popover', root);
+    if (nextUp && nextUpTrigger && nextUpPopover) {
+      const closeNextUpPopover = () => {
+        nextUpPopover.classList.add('hidden');
+        nextUpTrigger.classList.remove('open');
+        nextUpTrigger.setAttribute('aria-expanded', 'false');
+      };
+      nextUpTrigger.onclick = (e) => {
         e.stopPropagation();
-        M().playItemById(d.next_up_episode.id);
+        const isOpen = !nextUpPopover.classList.contains('hidden');
+        if (isOpen) {
+          closeNextUpPopover();
+        } else {
+          nextUpPopover.classList.remove('hidden');
+          nextUpTrigger.classList.add('open');
+          nextUpTrigger.setAttribute('aria-expanded', 'true');
+        }
+      };
+      nextUpPopover.onclick = (e) => {
+        e.stopPropagation();
+      };
+      const nextUpPlayBtn = $('#pp-nextup-play', root);
+      if (nextUpPlayBtn) {
+        nextUpPlayBtn.onclick = (e) => {
+          e.stopPropagation();
+          closeNextUpPopover();
+          M().playItemById(nextUp.id);
+        };
+      }
+      const nextUpDetailBtn = $('#pp-nextup-detail', root);
+      if (nextUpDetailBtn) {
+        nextUpDetailBtn.onclick = (e) => {
+          e.stopPropagation();
+          closeNextUpPopover();
+          window.QnapApp.navigate(`#!/item/${encodeURIComponent(nextUp.id)}`);
+        };
+      }
+      const onNextUpDocClick = (e) => {
+        if (!e.target.closest('#pp-nextup-wrap')) closeNextUpPopover();
+      };
+      const onNextUpDocKey = (e) => {
+        if (e.key === 'Escape') closeNextUpPopover();
+      };
+      document.addEventListener('click', onNextUpDocClick);
+      document.addEventListener('keydown', onNextUpDocKey);
+      window.__qiNextUpDocCleanup = () => {
+        document.removeEventListener('click', onNextUpDocClick);
+        document.removeEventListener('keydown', onNextUpDocKey);
       };
     }
     $('#pp-watched-btn', root).onclick = () => M().toggleWatched(item.id, !ud.played, isSeriesOrSeason);
