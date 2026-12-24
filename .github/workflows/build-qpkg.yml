@@ -175,8 +175,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends librsvg2-bin imagemagick
 
-          rm -rf .ci-qpkg .ci-dist
-          mkdir -p .ci-qpkg/arm_64 .ci-qpkg/icons .ci-dist
+          rm -rf .ci-qpkg release-dist
+          mkdir -p .ci-qpkg/arm_64 .ci-qpkg/icons release-dist
           cp -r .github/qpkg/* .ci-qpkg/
           cp .ci-out/qnap-media-hub .ci-qpkg/arm_64/qnap-media-hub
           chmod 755 .ci-qpkg/arm_64/qnap-media-hub .ci-qpkg/shared/QnapMediaHub.sh .ci-qpkg/package_routines
@@ -231,7 +231,7 @@ jobs:
           HOST_GID="$(id -g)"
           docker run --rm \
             -v "${GITHUB_WORKSPACE}/.ci-qpkg:/work/qpkg" \
-            -v "${GITHUB_WORKSPACE}/.ci-dist:/out" \
+            -v "${GITHUB_WORKSPACE}/release-dist:/out" \
             -e HOST_UID="${HOST_UID}" \
             -e HOST_GID="${HOST_GID}" \
             alpine:3.20 \
@@ -268,15 +268,15 @@ jobs:
             '
 
           (
-            cd .ci-dist
+            cd release-dist
             sha256sum *.qpkg > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
-          QPKG_FILE="$(ls .ci-dist/*.qpkg | head -n 1)"
+          QPKG_FILE="$(ls release-dist/*.qpkg | head -n 1)"
           QPKG_NAME="$(basename "${QPKG_FILE}")"
           QPKG_SIZE="$(du -h "${QPKG_FILE}" | cut -f1)"
-          QPKG_SHA="$(awk '{print $1}' .ci-dist/SHA256SUMS.txt)"
+          QPKG_SHA="$(awk '{print $1}' release-dist/SHA256SUMS.txt)"
           {
             echo "### QNAP ARM64 QPKG Build Summary"
             echo ""
@@ -292,7 +292,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: QnapMediaHub-${{ steps.meta.outputs.qpkg_ver }}-arm_64
-          path: .ci-dist/*
+          path: release-dist/*
           retention-days: 30
           if-no-files-found: error
 
@@ -321,7 +321,7 @@ jobs:
           name: ${{ steps.meta.outputs.release_name }}
           prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
           generate_release_notes: ${{ steps.meta.outputs.is_prerelease == 'false' }}
-          files: .ci-dist/*
+          files: release-dist/*
           body: |
             Automated ARM64 QPKG build for **QnapMediaHub** (`arm_64` / `aarch64-unknown-linux-musl`).
 

@@ -8,4 +8,4 @@
 .ci-cache/
 .ci-out/
 .ci-qpkg/
-.ci-dist/
+release-dist/
