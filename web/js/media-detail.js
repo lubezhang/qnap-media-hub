@@ -3,6 +3,8 @@
   const M = () => window.QnapMediaMenu;
 
   let epViewMode = localStorage.getItem('qnap_ep_view_mode') || 'grid';
+  let lastDetailState = { itemId: null, snapshot: '', selectedFileIdx: 0 };
+  let lastCastState = { itemId: null, snapshot: '', activeTab: 'cast' };
 
   function buildTechBadges(file) {
     if (!file) return '';
@@ -278,9 +280,20 @@
 
   async function renderDetail(root, itemId, { silent = false } = {}) {
     if (!silent) {
+      lastDetailState = { itemId: null, snapshot: '', selectedFileIdx: 0 };
       root.innerHTML = '<div class="loading-box muted">加载详情中…</div>';
     }
     const d = await api(`/api/admin/media/${encodeURIComponent(itemId)}`);
+    if (silent) {
+      const h = String(window.location.hash || '');
+      const enc = encodeURIComponent(itemId);
+      if (h !== `#!/item/${enc}` && h !== `#!/item/${itemId}`) return;
+    }
+    const nextSnapshot = JSON.stringify(d);
+    if (silent && lastDetailState.itemId === itemId && lastDetailState.snapshot === nextSnapshot && root.querySelector('.preplay-page')) {
+      return;
+    }
+    const prevScrollTop = silent ? root.scrollTop : 0;
     const item = d.item;
     const files = d.files || [];
     const ud = d.user_data || {};
@@ -308,7 +321,10 @@
     const posterUrl = `/Items/${encodeURIComponent(item.id)}/Images/Primary?v=${cacheBust}`;
     const backdropUrl = `/Items/${encodeURIComponent(item.id)}/Images/Backdrop?v=${cacheBust}`;
 
-    let selectedFileIdx = 0;
+    let selectedFileIdx = (silent && lastDetailState.itemId === itemId)
+      ? Math.min(lastDetailState.selectedFileIdx || 0, Math.max(0, files.length - 1))
+      : 0;
+    lastDetailState = { itemId, snapshot: nextSnapshot, selectedFileIdx };
     const getSelectedFile = () => files[selectedFileIdx] || files[0];
 
     const startTicks = ud.position_ticks || 0;
@@ -334,10 +350,8 @@
       libraryId: item.library_id || '',
       itemId: item.id,
       refresh: async () => {
-        const y = root.scrollTop;
         try {
           await renderDetail(root, itemId, { silent: true });
-          root.scrollTop = y;
         } catch (_) {
           if (item.library_id) window.QnapApp.navigate(`#!/library/${encodeURIComponent(item.library_id)}`);
           else window.QnapApp.navigate('#!/home');
@@ -774,6 +788,7 @@
     if (verSel) {
       verSel.onchange = () => {
         selectedFileIdx = Number(verSel.value);
+        lastDetailState.selectedFileIdx = selectedFileIdx;
         const f = getSelectedFile();
         $('#pp-tech-badges', root).innerHTML = buildTechBadges(f);
         const audioSel = $('#pp-audio-sel', root);
@@ -885,19 +900,54 @@
     if ((d.related || []).length) {
       window.QnapMedia.bindPosterClicks(root, d.related);
     }
+    if (silent) {
+      root.scrollTop = prevScrollTop;
+    }
   }
 
   // 复刻 Plex Cast & Crew 全量双分组网格页
-  async function renderCastPage(root, itemId) {
-    root.innerHTML = '<div class="loading-box muted">加载演职员中…</div>';
+  async function renderCastPage(root, itemId, { silent = false } = {}) {
+    if (!silent) {
+      if (lastCastState.itemId !== itemId) {
+        lastCastState = { itemId: null, snapshot: '', activeTab: 'cast' };
+      }
+      root.innerHTML = '<div class="loading-box muted">加载演职员中…</div>';
+    }
     const d = await api(`/api/admin/media/${encodeURIComponent(itemId)}`);
+    if (silent) {
+      const h = String(window.location.hash || '');
+      const enc = encodeURIComponent(itemId);
+      if (h !== `#!/item/${enc}/cast` && h !== `#!/item/${itemId}/cast`) return;
+    }
     const item = d.item;
+    const nextSnapshot = JSON.stringify({ title: item.title, library: d.library, people: item.people || [] });
+    if (silent && lastCastState.itemId === itemId && lastCastState.snapshot === nextSnapshot && root.querySelector('.cast-full-page')) {
+      return;
+    }
+    const prevScrollTop = silent ? root.scrollTop : 0;
     const groups = buildCastCrewGroups(item.people || []);
     const tabs = [];
     if (groups.castOnly.length) tabs.push({ id: 'cast', label: `演员 (${groups.castOnly.length})`, items: groups.castOnly });
     if (groups.crewOnly.length) tabs.push({ id: 'crew', label: `主创 (${groups.crewOnly.length})`, items: groups.crewOnly });
 
-    let activeTab = tabs[0]?.id || 'cast';
+    let activeTab = (silent && lastCastState.itemId === itemId && tabs.some((t) => t.id === lastCastState.activeTab))
+      ? lastCastState.activeTab
+      : (tabs[0]?.id || 'cast');
+    lastCastState = { itemId, snapshot: nextSnapshot, activeTab };
+
+    window.QnapApp?.setLiveRefreshHandler?.({
+      kind: 'detail',
+      libraryId: item.library_id || '',
+      itemId: item.id,
+      refresh: async () => {
+        try {
+          await renderCastPage(root, itemId, { silent: true });
+        } catch (_) {
+          if (item.library_id) window.QnapApp.navigate(`#!/library/${encodeURIComponent(item.library_id)}`);
+          else window.QnapApp.navigate('#!/home');
+        }
+      },
+    });
     const renderBody = () => {
       const current = tabs.find((t) => t.id === activeTab) || tabs[0];
       const crumbs = [
@@ -937,12 +987,16 @@
       root.querySelectorAll('[data-cast-tab]').forEach((btn) => {
         btn.onclick = () => {
           activeTab = btn.dataset.castTab;
+          lastCastState.activeTab = activeTab;
           renderBody();
         };
       });
     };
 
     renderBody();
+    if (silent) {
+      root.scrollTop = prevScrollTop;
+    }
   }
 
   window.QnapMediaDetail = { renderDetail, renderCastPage };

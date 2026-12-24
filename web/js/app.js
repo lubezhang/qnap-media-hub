@@ -16,6 +16,8 @@
   let liveRefreshHandler = null;
   let liveRefreshInFlight = false;
   let liveRefreshQueued = false;
+  let liveRefreshDeferred = false;
+  let liveRefreshRetryTimer = null;
   let lastScrapeRefreshAt = 0;
   const lastScrapeProcessed = new Map();
 
@@ -114,6 +116,9 @@
     const root = $('#main-content');
     currentHash = hash || '#!/home';
     liveRefreshHandler = null;
+    liveRefreshDeferred = false;
+    clearTimeout(liveRefreshRetryTimer);
+    liveRefreshRetryTimer = null;
     renderSidebar();
 
     try {
@@ -472,6 +477,9 @@
     if (isOpen('#player-modal') || isOpen('#generic-modal') || isOpen('#rematch-modal') || isOpen('#lib-modal')) {
       return false;
     }
+    if (isOpen('#pp-sub-menu') || isOpen('#pp-nextup-popover') || Boolean(document.querySelector('.ctx-menu'))) {
+      return false;
+    }
     if (window.QnapMediaMenu?.hasSelection?.()) {
       return false;
     }
@@ -479,7 +487,23 @@
   }
 
   async function triggerLiveViewRefresh() {
-    if (!canRunSilentRefresh()) return;
+    if (!canRunSilentRefresh()) {
+      const playerEl = $('#player-modal');
+      const playerOpen = playerEl && !playerEl.classList.contains('hidden');
+      if (!playerOpen) {
+        liveRefreshDeferred = true;
+        if (!liveRefreshRetryTimer) {
+          liveRefreshRetryTimer = setTimeout(() => {
+            liveRefreshRetryTimer = null;
+            if (liveRefreshDeferred) triggerLiveViewRefresh();
+          }, 1200);
+        }
+      }
+      return;
+    }
+    liveRefreshDeferred = false;
+    clearTimeout(liveRefreshRetryTimer);
+    liveRefreshRetryTimer = null;
     if (liveRefreshInFlight) {
       liveRefreshQueued = true;
       return;
@@ -529,7 +553,7 @@
         }, 250);
       }
     }
-    if (ev.kind === 'scan_progress' && (ev.status === 'completed' || ev.status === 'failed')) {
+    if ((ev.kind === 'scan_progress' || ev.kind === 'job_update') && (ev.status === 'completed' || ev.status === 'failed')) {
       lastScrapeProcessed.delete(jobKeyFromEvent(ev));
     }
 
@@ -551,9 +575,13 @@
     })();
     if (!matchesTarget) return;
 
-    if (ev.kind === 'scan_progress' && ev.status === 'running') {
-      if (handler.kind === 'detail') return;
-      if (ev.stage !== 'scraping' && ev.stage !== 'cleaning') return;
+    const isRunningScan = ev.kind === 'scan_progress'
+      && ev.status === 'running'
+      && (ev.stage === 'scraping' || ev.stage === 'cleaning');
+    const isRunningJob = ev.kind === 'job_update'
+      && ev.status === 'running'
+      && ['library.refresh', 'subtitle.batch', 'library.analyze'].includes(String(ev.job_type || ''));
+    if (isRunningScan || isRunningJob) {
       const key = jobKeyFromEvent(ev);
       const proc = Number(ev.processed || 0);
       const prevProc = lastScrapeProcessed.get(key) || 0;
