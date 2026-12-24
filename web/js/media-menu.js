@@ -1415,13 +1415,15 @@
           填写免费 Token，或点击下方「上传字幕包 (.zip)」一次关联全剧。
         </div>` : ''}
       <div id="bs-config-panel" class="sub-batch-form">
-        <div class="inline-controls" style="flex-wrap:wrap;gap:14px">
+        <div class="sub-form-row">
           <label class="inline-label">目标语言
             <select id="bs-lang">
               <option value="zh-CN">简体中文</option>
               <option value="zh-TW">繁体中文</option>
             </select>
           </label>
+        </div>
+        <div class="sub-form-checks">
           <label class="checkbox-row"><input type="checkbox" id="bs-skip-zh" checked> 跳过已有中文字幕（内封/外挂）</label>
           <label class="checkbox-row"><input type="checkbox" id="bs-prefer-ass" ${summary.is_anime_hint ? 'checked' : ''}> 优先 ASS 特效/双语字幕</label>
           <label class="checkbox-row"><input type="checkbox" id="bs-set-default" checked> 设为默认字幕</label>
@@ -1591,7 +1593,7 @@
     const isSeriesLike = item.item_type === 'Series' || item.item_type === 'Season';
     const body = openModal(`上传字幕包 (.zip) · ${item.title}`, `
       <div class="sub-pack-upload">
-        <div class="inline-controls" style="flex-wrap:wrap;gap:14px;margin-bottom:12px">
+        <div class="sub-pack-bar">
           <label class="inline-label">目标语言
             <select id="sp-lang">
               <option value="zh-CN">简体中文</option>
@@ -1671,7 +1673,7 @@
           <div class="sub-stat-card"><span class="muted small">目标视频数</span><strong>${data.target_count}</strong></div>
           <div class="sub-stat-card accent"><span class="muted small">自动匹配成功</span><strong>${data.matched_count}</strong></div>
         </div>
-        <div class="inline-controls" style="flex-wrap:wrap;gap:14px;margin:10px 0">
+        <div class="sub-pack-opts">
           <label class="checkbox-row"><input type="checkbox" id="sp-skip-zh" ${isSeriesLike ? 'checked' : ''}> 跳过已有中文字幕的视频</label>
           <label class="checkbox-row"><input type="checkbox" id="sp-set-default" checked> 设为默认字幕</label>
           <label class="checkbox-row"><input type="checkbox" id="sp-overwrite"> 覆盖同名旧外挂</label>
