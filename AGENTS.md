@@ -19,6 +19,7 @@ This document defines long-lived execution rules and permission boundaries for A
   - Whenever Infuse / Plex / Admin APIs change, add or update end-to-end regression tests in [infuse_e2e.rs](tests/infuse_e2e.rs).
 - Always verify the real data source, call chain, and owning layer before making changes, and fix issues in the owning layer. Never mask upstream defects with hardcoding or fallback display values.
 - Any analysis of the reference package `PlexMediaServer-1.43.5.11079-b3b13e506-aarch64.qpkg` must remain read-only static analysis. Never execute the target binaries or leave unpacked files in the workspace.
+- Write all Git commit messages in English following Conventional Commits (e.g., `feat: ...`, `fix: ...`, `docs: ...`, `refactor: ...`).
 
 ## 2. Documentation Standards
 
