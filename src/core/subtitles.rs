@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::db::{AppSettings, MediaFileRecord, MediaItemRecord};
+use crate::core::parser::extract_subtitle_episode_key;
+use crate::db::{AppSettings, Database, MediaFileRecord, MediaItemRecord};
 
 const MAX_SUBTITLE_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -26,6 +27,115 @@ pub struct SubtitleSearchRequest {
     pub language: String,
     pub hearing_impaired: Option<bool>,
     pub forced: Option<bool>,
+    #[serde(default)]
+    pub prefer_ass: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubtitleSearchContext {
+    pub series_title: Option<String>,
+    pub series_original_title: Option<String>,
+    pub series_year: Option<i32>,
+    pub series_tmdb_id: Option<String>,
+    pub series_imdb_id: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub is_anime_hint: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeCompat {
+    Exact,
+    EpisodeOnly,
+    Unknown,
+    Mismatch,
+}
+
+pub fn is_anime_item(db: &Database, item: &MediaItemRecord, parent_series: Option<&MediaItemRecord>) -> bool {
+    let check_genres = |gs: &[String]| {
+        gs.iter().any(|g| {
+            let l = g.to_ascii_lowercase();
+            l.contains("animation") || l.contains("anime") || g.contains("动画") || g.contains("动漫") || g.contains("番剧")
+        })
+    };
+    if check_genres(&item.genres) || parent_series.map(|s| check_genres(&s.genres)).unwrap_or(false) {
+        return true;
+    }
+    if let Ok(libs) = db.list_libraries() {
+        if let Some(lib) = libs.into_iter().find(|l| l.id == item.library_id) {
+            let name_l = lib.name.to_ascii_lowercase();
+            if lib.name.contains("动漫") || lib.name.contains("动画") || lib.name.contains("番剧") || name_l.contains("anime") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn build_search_context(db: &Database, item: &MediaItemRecord) -> SubtitleSearchContext {
+    let parent_series = if item.item_type == "Episode" {
+        item.series_id
+            .as_deref()
+            .and_then(|sid| db.get_media_item(sid).ok().flatten())
+    } else if item.item_type == "Season" {
+        item.series_id
+            .as_deref()
+            .or(item.parent_id.as_deref())
+            .and_then(|sid| db.get_media_item(sid).ok().flatten())
+    } else {
+        None
+    };
+
+    let is_anime_hint = is_anime_item(db, item, parent_series.as_ref());
+    if let Some(ref s) = parent_series {
+        SubtitleSearchContext {
+            series_title: Some(s.title.clone()).filter(|v| !v.trim().is_empty()),
+            series_original_title: s
+                .original_title
+                .clone()
+                .filter(|v| !v.trim().is_empty()),
+            series_year: s.year.or(item.year),
+            series_tmdb_id: s.tmdb_id.clone().or_else(|| item.tmdb_id.clone()),
+            series_imdb_id: s.imdb_id.clone().or_else(|| item.imdb_id.clone()),
+            season_number: item.season_number,
+            episode_number: item.episode_number,
+            is_anime_hint,
+        }
+    } else {
+        SubtitleSearchContext {
+            series_title: (item.item_type == "Series")
+                .then(|| item.title.clone())
+                .filter(|v| !v.trim().is_empty()),
+            series_original_title: (item.item_type == "Series")
+                .then(|| item.original_title.clone())
+                .flatten()
+                .filter(|v| !v.trim().is_empty()),
+            series_year: item.year,
+            series_tmdb_id: item.tmdb_id.clone(),
+            series_imdb_id: item.imdb_id.clone(),
+            season_number: item.season_number,
+            episode_number: item.episode_number,
+            is_anime_hint,
+        }
+    }
+}
+
+pub fn check_episode_compatibility(
+    candidate_title: &str,
+    target_season: Option<i32>,
+    target_episode: Option<i32>,
+) -> EpisodeCompat {
+    let Some(te) = target_episode else {
+        return EpisodeCompat::Unknown;
+    };
+    let key = extract_subtitle_episode_key(candidate_title);
+    match (target_season, key.season, key.episode) {
+        (Some(ts), Some(cs), Some(ce)) if ts == cs && te == ce => EpisodeCompat::Exact,
+        (Some(_), Some(_), Some(_)) => EpisodeCompat::Mismatch,
+        (_, None, Some(ce)) if ce == te => EpisodeCompat::EpisodeOnly,
+        (_, None, Some(_)) => EpisodeCompat::Mismatch,
+        _ => EpisodeCompat::Unknown,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +161,8 @@ pub struct SubtitleSearchResult {
     pub perfect_match: bool,
     pub hearing_impaired: bool,
     pub forced: bool,
+    #[serde(default)]
+    pub episode_mismatch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,19 +232,39 @@ impl SubtitleSearchCache {
 }
 
 pub fn build_default_query(item: &MediaItemRecord, file: &MediaFileRecord) -> String {
-    let base = item
-        .original_title
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&item.title)
-        .trim();
+    build_default_query_with_ctx(item, file, &SubtitleSearchContext::default())
+}
+
+pub fn build_default_query_with_ctx(
+    item: &MediaItemRecord,
+    file: &MediaFileRecord,
+    ctx: &SubtitleSearchContext,
+) -> String {
+    let base = if item.item_type == "Episode" {
+        ctx.series_original_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ctx.series_title.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| item.original_title.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&item.title)
+            .trim()
+    } else {
+        item.original_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&item.title)
+            .trim()
+    };
+
+    let sn = ctx.season_number.or(item.season_number);
+    let en = ctx.episode_number.or(item.episode_number);
     if item.item_type == "Episode" {
-        if let (Some(sn), Some(en)) = (item.season_number, item.episode_number) {
-            return format!("{base} S{sn:02}E{en:02}");
+        if let (Some(s), Some(e)) = (sn, en) {
+            return format!("{base} S{s:02}E{e:02}");
         }
     }
-    if let Some(y) = item.year {
-        if !base.contains(&y.to_string()) {
+    if let Some(y) = ctx.series_year.or(item.year) {
+        if !base.is_empty() && !base.contains(&y.to_string()) {
             return format!("{base} {y}");
         }
     }
@@ -144,6 +276,45 @@ pub fn build_default_query(item: &MediaItemRecord, file: &MediaFileRecord) -> St
             .to_string();
     }
     base.to_string()
+}
+
+pub fn build_assrt_query_with_ctx(
+    item: &MediaItemRecord,
+    file: &MediaFileRecord,
+    ctx: &SubtitleSearchContext,
+) -> String {
+    let base = if item.item_type == "Episode" {
+        ctx.series_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ctx.series_original_title.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&item.title)
+            .trim()
+    } else {
+        item.title.trim()
+    };
+    let sn = ctx.season_number.or(item.season_number);
+    let en = ctx.episode_number.or(item.episode_number);
+    if item.item_type == "Episode" {
+        if let (Some(s), Some(e)) = (sn, en) {
+            if !base.is_empty() {
+                return format!("{base} S{s:02}E{e:02}");
+            }
+        }
+    }
+    if !base.is_empty() {
+        if let Some(y) = ctx.series_year.or(item.year) {
+            if item.item_type != "Episode" && !base.contains(&y.to_string()) {
+                return format!("{base} {y}");
+            }
+        }
+        return base.to_string();
+    }
+    build_default_query_with_ctx(item, file, ctx)
+}
+
+pub fn lang_matches_target(target: &str, candidate: &str) -> bool {
+    lang_matches(target, candidate)
 }
 
 pub fn normalize_lang_code(raw: &str) -> String {
@@ -220,21 +391,109 @@ pub async fn search_subtitles(
     file: &MediaFileRecord,
     req: &SubtitleSearchRequest,
 ) -> Result<SubtitleSearchResponse, String> {
-    let client = build_http_client(settings, 10)?;
+    search_subtitles_with_ctx(
+        settings,
+        cache,
+        item,
+        file,
+        &SubtitleSearchContext::default(),
+        req,
+        &HashSet::new(),
+    )
+    .await
+}
+
+pub async fn search_subtitles_with_ctx(
+    settings: &AppSettings,
+    cache: &SubtitleSearchCache,
+    item: &MediaItemRecord,
+    file: &MediaFileRecord,
+    ctx: &SubtitleSearchContext,
+    req: &SubtitleSearchRequest,
+    skip_providers: &HashSet<String>,
+) -> Result<SubtitleSearchResponse, String> {
+    let client = build_http_client(settings, 12)?;
     let target_lang = normalize_lang_code(&req.language);
+    let prefer_ass = req.prefer_ass.unwrap_or(ctx.is_anime_hint);
     let query = if req.query.trim().is_empty() {
-        build_default_query(item, file)
+        build_default_query_with_ctx(item, file, ctx)
+    } else {
+        req.query.trim().to_string()
+    };
+    let assrt_query = if req.query.trim().is_empty() {
+        build_assrt_query_with_ctx(item, file, ctx)
     } else {
         req.query.trim().to_string()
     };
     let file_path = Path::new(&file.path);
+    let target_season = if item.item_type == "Episode" {
+        ctx.season_number.or(item.season_number)
+    } else {
+        None
+    };
+    let target_episode = if item.item_type == "Episode" {
+        ctx.episode_number.or(item.episode_number)
+    } else {
+        None
+    };
+
+    let skipped_status = |provider: &str, label: &str| {
+        (
+            SubtitleProviderStatus {
+                provider: provider.into(),
+                label: label.into(),
+                status: "skipped".into(),
+                count: 0,
+                message: Some("本轮已限流跳过".into()),
+            },
+            vec![],
+        )
+    };
 
     let (xunlei_res, shooter_res, subcat_res, os_res, assrt_res) = tokio::join!(
-        search_xunlei(&client, file_path),
-        search_shooter(&client, file_path),
-        search_subtitlecat(&client, &query, &target_lang),
-        search_opensubtitles(&client, settings, item, file_path, &query, &target_lang, req),
-        search_assrt(&client, settings, &query, &target_lang),
+        async {
+            if skip_providers.contains("xunlei") {
+                skipped_status("xunlei", "迅雷字幕库")
+            } else {
+                search_xunlei(&client, file_path).await
+            }
+        },
+        async {
+            if skip_providers.contains("shooter") {
+                skipped_status("shooter", "射手网")
+            } else {
+                search_shooter(&client, file_path).await
+            }
+        },
+        async {
+            if skip_providers.contains("subtitlecat") {
+                skipped_status("subtitlecat", "SubtitleCat")
+            } else {
+                search_subtitlecat(&client, &query, &target_lang).await
+            }
+        },
+        async {
+            if skip_providers.contains("opensubtitles") {
+                skipped_status("opensubtitles", "OpenSubtitles")
+            } else {
+                search_opensubtitles(&client, settings, item, ctx, file_path, &query, &target_lang, req).await
+            }
+        },
+        async {
+            if skip_providers.contains("assrt") {
+                skipped_status("assrt", "伪射手")
+            } else {
+                search_assrt(
+                    &client,
+                    settings,
+                    &assrt_query,
+                    &target_lang,
+                    target_season,
+                    target_episode,
+                )
+                .await
+            }
+        },
     );
 
     let mut statuses = Vec::with_capacity(5);
@@ -242,8 +501,32 @@ pub async fn search_subtitles(
     let mut push_batch = |status: SubtitleProviderStatus,
                           items: Vec<(SubtitleSearchResult, CandidateSource)>| {
         statuses.push(status);
-        for (res, src) in items {
+        for (mut res, src) in items {
             let lmatch = lang_matches(&target_lang, &res.language);
+            // 剧集集号一致性校验与格式偏好打分
+            if item.item_type == "Episode" && target_episode.is_some() && !res.perfect_match {
+                match check_episode_compatibility(&res.title, target_season, target_episode) {
+                    EpisodeCompat::Exact => res.score += 18.0,
+                    EpisodeCompat::EpisodeOnly => res.score += 10.0,
+                    EpisodeCompat::Mismatch => {
+                        res.episode_mismatch = true;
+                        res.score -= 45.0;
+                    }
+                    EpisodeCompat::Unknown => {}
+                }
+            }
+            if prefer_ass && matches!(res.format.as_str(), "ass" | "ssa") {
+                res.score += 10.0;
+            }
+            let lower_title = res.title.to_ascii_lowercase();
+            if res.title.contains("双语")
+                || res.title.contains("簡日")
+                || res.title.contains("简日")
+                || lower_title.contains("jpsc")
+                || lower_title.contains("bilingual")
+            {
+                res.score += 5.0;
+            }
             raw_entries.push((res, src, lmatch));
         }
     };
@@ -349,10 +632,13 @@ pub async fn download_cached_subtitle(
                 .await
                 .map_err(|e| format!("请求 OpenSubtitles 下载链接失败: {e}"))?;
             if !resp.status().is_success() {
-                return Err(format!(
-                    "OpenSubtitles 下载接口返回 HTTP {}",
-                    resp.status().as_u16()
-                ));
+                let code = resp.status().as_u16();
+                let msg = if code == 429 || code == 406 {
+                    format!("OpenSubtitles 配额或频率受限 (HTTP {code})")
+                } else {
+                    format!("OpenSubtitles 下载接口返回 HTTP {code}")
+                };
+                return Err(msg);
             }
             let v: Value = resp
                 .json()
@@ -407,9 +693,14 @@ pub async fn download_cached_subtitle(
         })
         .unwrap_or_else(|| "srt".to_string());
 
+    let norm_bytes = crate::core::subtitle_pack::normalize_subtitle_bytes_with_hint(
+        &bytes,
+        &ext,
+        Some(&entry.language),
+    )?;
     let _ = entry.provider;
     Ok((
-        bytes.to_vec(),
+        norm_bytes,
         ext,
         entry.language,
         entry.title,
@@ -562,6 +853,7 @@ async fn search_xunlei(
                     perfect_match: true,
                     hearing_impaired: false,
                     forced,
+                    episode_mismatch: false,
                 },
                 CandidateSource::DirectUrl {
                     url: surl.to_string(),
@@ -726,6 +1018,7 @@ async fn search_shooter(
                         perfect_match: true,
                         hearing_impaired: false,
                         forced: false,
+                        episode_mismatch: false,
                     },
                     CandidateSource::DirectUrl {
                         url: link.to_string(),
@@ -906,6 +1199,7 @@ async fn search_subtitlecat(
                             hearing_impaired: title.to_ascii_lowercase().contains("sdh")
                                 || title.to_ascii_lowercase().contains("hi."),
                             forced: title.to_ascii_lowercase().contains("forced"),
+                            episode_mismatch: false,
                         },
                         CandidateSource::DirectUrl {
                             url: full_url,
@@ -938,6 +1232,7 @@ async fn search_opensubtitles(
     client: &Client,
     settings: &AppSettings,
     item: &MediaItemRecord,
+    ctx: &SubtitleSearchContext,
     file_path: &Path,
     query: &str,
     target_lang: &str,
@@ -956,7 +1251,38 @@ async fn search_opensubtitles(
             vec![],
         );
     }
-    let mut params: Vec<(&str, String)> = vec![("query", query.to_string())];
+    let mut params: Vec<(&str, String)> = Vec::new();
+    let mut has_parent_id = false;
+    if item.item_type == "Episode" {
+        if let Some(ref tmdb_s) = ctx.series_tmdb_id {
+            let digits: String = tmdb_s.chars().filter(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                params.push(("parent_tmdb_id", digits));
+                has_parent_id = true;
+            }
+        }
+        if let Some(ref imdb_s) = ctx.series_imdb_id {
+            let digits: String = imdb_s.chars().filter(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                params.push(("parent_imdb_id", digits));
+                has_parent_id = true;
+            }
+        }
+        if let Some(sn) = ctx.season_number.or(item.season_number) {
+            params.push(("season_number", sn.to_string()));
+        }
+        if let Some(en) = ctx.episode_number.or(item.episode_number) {
+            params.push(("episode_number", en.to_string()));
+        }
+    } else if let Some(ref imdb) = item.imdb_id {
+        let digits: String = imdb.chars().filter(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            params.push(("imdb_id", digits));
+        }
+    }
+    if !has_parent_id || !query.trim().is_empty() {
+        params.push(("query", query.to_string()));
+    }
     if target_lang != "all" {
         let os_lang = match target_lang {
             "zh-CN" => "zh-cn",
@@ -964,12 +1290,6 @@ async fn search_opensubtitles(
             other => other,
         };
         params.push(("languages", os_lang.to_string()));
-    }
-    if let Some(ref imdb) = item.imdb_id {
-        let digits: String = imdb.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            params.push(("imdb_id", digits));
-        }
     }
     if let Ok(mh) = compute_opensubtitles_hash(file_path) {
         params.push(("moviehash", mh));
@@ -990,16 +1310,22 @@ async fn search_opensubtitles(
     {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
+            let code = r.status().as_u16();
+            let is_limited = code == 429 || code == 406;
             return (
                 SubtitleProviderStatus {
                     provider: "opensubtitles".into(),
                     label: "OpenSubtitles".into(),
-                    status: "error".into(),
+                    status: if is_limited { "rate_limited" } else { "error" }.into(),
                     count: 0,
-                    message: Some(format!("HTTP {}", r.status().as_u16())),
+                    message: Some(if is_limited {
+                        format!("配额或频率受限 (HTTP {code})")
+                    } else {
+                        format!("HTTP {code}")
+                    }),
                 },
                 vec![],
-            )
+            );
         }
         Err(e) => {
             return (
@@ -1081,6 +1407,7 @@ async fn search_opensubtitles(
                     perfect_match: moviehash_match,
                     hearing_impaired: hi,
                     forced,
+                    episode_mismatch: false,
                 },
                 CandidateSource::OpenSubtitlesFile { file_id },
             ));
@@ -1106,6 +1433,8 @@ async fn search_assrt(
     settings: &AppSettings,
     query: &str,
     target_lang: &str,
+    target_season: Option<i32>,
+    target_episode: Option<i32>,
 ) -> (SubtitleProviderStatus, Vec<(SubtitleSearchResult, CandidateSource)>) {
     let token = settings.assrt_token.trim();
     if token.is_empty() {
@@ -1128,16 +1457,22 @@ async fn search_assrt(
     {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
+            let code = r.status().as_u16();
+            let is_limited = code == 429 || code == 403;
             return (
                 SubtitleProviderStatus {
                     provider: "assrt".into(),
                     label: "伪射手".into(),
-                    status: "error".into(),
+                    status: if is_limited { "rate_limited" } else { "error" }.into(),
                     count: 0,
-                    message: Some(format!("HTTP {}", r.status().as_u16())),
+                    message: Some(if is_limited {
+                        format!("频率受限或 Token 异常 (HTTP {code})")
+                    } else {
+                        format!("HTTP {code}")
+                    }),
                 },
                 vec![],
-            )
+            );
         }
         Err(e) => {
             return (
@@ -1167,6 +1502,21 @@ async fn search_assrt(
             )
         }
     };
+    // Assrt 业务状态码检查（status == 30900 等表示配额/频率受限）
+    if let Some(code) = v.get("status").and_then(|x| x.as_i64()) {
+        if code == 30900 || code == 30001 {
+            return (
+                SubtitleProviderStatus {
+                    provider: "assrt".into(),
+                    label: "伪射手".into(),
+                    status: "rate_limited".into(),
+                    count: 0,
+                    message: Some(format!("伪射手返回限流状态 ({code})")),
+                },
+                vec![],
+            );
+        }
+    }
     let ids: Vec<(i64, String)> = v
         .pointer("/sub/subs")
         .and_then(|x| x.as_array())
@@ -1208,14 +1558,26 @@ async fn search_assrt(
         else {
             continue;
         };
-        let lang = infer_lang_from_filename(&title, target_lang);
+        let lang_fallback = infer_lang_from_filename(&title, target_lang);
         let dl = sub_obj.get("vote_score").and_then(|x| x.as_i64());
         if let Some(filelist) = sub_obj.get("filelist").and_then(|x| x.as_array()) {
-            for f in filelist.iter().take(2) {
+            let mut picked = 0usize;
+            for f in filelist {
+                if picked >= 12 {
+                    break;
+                }
                 let fname = f.get("f").and_then(|x| x.as_str()).unwrap_or(&title);
                 let Some(ext) = infer_ext_from_str(fname) else {
                     continue;
                 };
+                if target_episode.is_some()
+                    && matches!(
+                        check_episode_compatibility(fname, target_season, target_episode),
+                        EpisodeCompat::Mismatch
+                    )
+                {
+                    continue;
+                }
                 let Some(url) = f
                     .get("url")
                     .and_then(|x| x.as_str())
@@ -1223,6 +1585,7 @@ async fn search_assrt(
                 else {
                     continue;
                 };
+                let lang = infer_lang_from_filename(fname, &lang_fallback);
                 out.push((
                     SubtitleSearchResult {
                         candidate_id: String::new(),
@@ -1237,12 +1600,14 @@ async fn search_assrt(
                         perfect_match: false,
                         hearing_impaired: false,
                         forced: fname.to_ascii_lowercase().contains("forced"),
+                        episode_mismatch: false,
                     },
                     CandidateSource::DirectUrl {
                         url: url.to_string(),
                         referer: None,
                     },
                 ));
+                picked += 1;
             }
         }
     }
@@ -1257,6 +1622,112 @@ async fn search_assrt(
         },
         out,
     )
+}
+
+/// 尝试从伪射手搜索并下载整季 `.zip` 字幕压缩包（仅在已配置 Token 时调用）。
+pub async fn search_assrt_season_pack(
+    settings: &AppSettings,
+    query: &str,
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    let token = settings.assrt_token.trim();
+    if token.is_empty() || query.trim().is_empty() {
+        return Ok(None);
+    }
+    let client = build_http_client(settings, 20)?;
+    let resp = client
+        .get("https://api.assrt.net/v1/sub/search")
+        .query(&[("token", token), ("q", query.trim()), ("cnt", "8")])
+        .send()
+        .await
+        .map_err(|e| format!("伪射手搜索季包失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析伪射手搜索响应失败: {e}"))?;
+    if let Some(code) = v.get("status").and_then(|x| x.as_i64()) {
+        if code == 30900 || code == 30001 {
+            return Err(format!("rate_limited: {code}"));
+        }
+    }
+    let ids: Vec<(i64, String)> = v
+        .pointer("/sub/subs")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .take(5)
+                .filter_map(|s| {
+                    let id = s.get("id").and_then(|x| x.as_i64())?;
+                    let name = s
+                        .get("native_name")
+                        .or_else(|| s.get("videoname"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("伪射手季包")
+                        .to_string();
+                    Some((id, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (id, name) in ids {
+        let id_str = id.to_string();
+        let Ok(dr) = client
+            .get("https://api.assrt.net/v1/sub/detail")
+            .query(&[("token", token), ("id", id_str.as_str())])
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(dv) = dr.json::<Value>().await else {
+            continue;
+        };
+        let Some(sub_obj) = dv
+            .pointer("/sub/subs")
+            .and_then(|x| x.as_array())
+            .and_then(|a| a.first())
+        else {
+            continue;
+        };
+        let Some(dl_url) = sub_obj
+            .get("url")
+            .and_then(|x| x.as_str())
+            .filter(|s| s.starts_with("http"))
+        else {
+            continue;
+        };
+        let filename_hint = sub_obj
+            .get("filename")
+            .and_then(|x| x.as_str())
+            .unwrap_or(&name)
+            .to_ascii_lowercase();
+        let url_lower = dl_url.split('?').next().unwrap_or(dl_url).to_ascii_lowercase();
+        if !filename_hint.ends_with(".zip") && !url_lower.ends_with(".zip") {
+            continue;
+        }
+        let Ok(zr) = client.get(dl_url).send().await else {
+            continue;
+        };
+        if !zr.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) = zr.bytes().await else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > crate::core::subtitle_pack::MAX_PACK_UPLOAD_BYTES {
+            continue;
+        }
+        // 确认是合法 ZIP 且至少包含 2 个字幕文件（避免误把单集包当季包）
+        if let Ok(entries) = crate::core::subtitle_pack::parse_zip_entries_from_bytes(&bytes) {
+            if entries.len() >= 2 {
+                return Ok(Some((name, bytes.to_vec())));
+            }
+        }
+    }
+    Ok(None)
 }
 
 // ---------- Pure-Rust Hashes (Shooter MD5, Xunlei SHA1 CID, OpenSubtitles 64-bit) ----------
@@ -1477,5 +1948,79 @@ mod tests {
         assert_eq!(normalize_lang_code("chs"), "zh-CN");
         assert_eq!(normalize_lang_code("zh-Hant"), "zh-TW");
         assert_eq!(normalize_lang_code("eng"), "en");
+    }
+
+    #[test]
+    fn builds_series_query_for_episode_and_checks_episode_compat() {
+        let ep = MediaItemRecord {
+            id: "ep1".into(),
+            library_id: "lib1".into(),
+            parent_id: Some("s1".into()),
+            series_id: Some("show1".into()),
+            item_type: "Episode".into(),
+            title: "致两千年后的你".into(),
+            original_title: None,
+            sort_title: "001".into(),
+            year: Some(2013),
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: Some(1),
+            episode_number: Some(2),
+            tmdb_id: None,
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: false,
+            genres: vec!["动画".into()],
+            people: vec![],
+            studios: vec![],
+            image_paths: Default::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: String::new(),
+            updated_at: String::new(),
+        };
+        let file = MediaFileRecord {
+            id: "f1".into(),
+            item_id: "ep1".into(),
+            path: "/media/Attack.on.Titan.S01E02.mkv".into(),
+            size: 1,
+            mtime_ms: 0,
+            container: "mkv".into(),
+            version_label: None,
+            fingerprint: String::new(),
+            probe_status: "ok".into(),
+            duration_ms: None,
+            bitrate: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            chapters_json: "[]".into(),
+            probed_at: None,
+            last_seen_at: String::new(),
+        };
+        let ctx = SubtitleSearchContext {
+            series_title: Some("进击的巨人".into()),
+            series_original_title: Some("Attack on Titan".into()),
+            series_year: Some(2013),
+            series_tmdb_id: Some("1429".into()),
+            series_imdb_id: Some("tt2560140".into()),
+            season_number: Some(1),
+            episode_number: Some(2),
+            is_anime_hint: true,
+        };
+        assert_eq!(build_default_query_with_ctx(&ep, &file, &ctx), "Attack on Titan S01E02");
+        assert_eq!(build_assrt_query_with_ctx(&ep, &file, &ctx), "进击的巨人 S01E02");
+
+        assert_eq!(check_episode_compatibility("Attack.on.Titan.S01E02.chs.ass", Some(1), Some(2)), EpisodeCompat::Exact);
+        assert_eq!(check_episode_compatibility("Attack.on.Titan.S01E05.chs.ass", Some(1), Some(2)), EpisodeCompat::Mismatch);
+        assert_eq!(check_episode_compatibility("[AOT][02][简日双语].ass", Some(1), Some(2)), EpisodeCompat::EpisodeOnly);
+        assert_eq!(check_episode_compatibility("Attack.on.Titan.S02E02.chs.ass", Some(1), Some(2)), EpisodeCompat::Mismatch);
     }
 }

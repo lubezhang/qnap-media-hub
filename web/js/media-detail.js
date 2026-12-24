@@ -477,6 +477,9 @@
                 <button type="button" class="btn" id="pp-watched-btn" title="${ud.played ? '标为未看' : '标为已看'}">${icon(ud.played ? 'check-circle' : 'eye', 'sm')} ${ud.played ? '已看' : (isSeriesOrSeason ? '全部已看' : '标为已看')}</button>
                 <button type="button" class="btn" id="pp-fav-btn">${icon(ud.is_favorite ? 'heart-filled' : 'heart', 'sm')} ${ud.is_favorite ? '已收藏' : '收藏'}</button>
                 ${isAdmin ? `<button type="button" class="btn" id="pp-edit-btn">${icon('edit', 'sm')} 编辑</button>` : ''}
+                ${isAdmin && isSeriesOrSeason ? `<button type="button" class="btn" id="pp-batch-sub-btn">${icon('subtitles', 'sm')} 批量字幕</button>` : ''}
+                ${isAdmin && isSeriesOrSeason ? `<button type="button" class="btn" id="pp-pack-sub-btn">${icon('upload', 'sm')} 上传字幕包</button>` : ''}
+                ${isAdmin && t === 'Movie' && files.length ? `<button type="button" class="btn" id="pp-batch-sub-btn">${icon('download', 'sm')} 下载中文字幕</button>` : ''}
                 <button type="button" class="btn" id="pp-more-btn" aria-label="更多操作">${icon('more-vertical', 'sm')} 更多</button>
               </div>
               ${streamSelectorHtml}
@@ -556,6 +559,8 @@
     $('#pp-watched-btn', root).onclick = () => M().toggleWatched(item.id, !ud.played, isSeriesOrSeason);
     $('#pp-fav-btn', root).onclick = () => M().toggleFavorite(item.id, !ud.is_favorite);
     if ($('#pp-edit-btn', root)) $('#pp-edit-btn', root).onclick = () => M().openEditMetadataModal(item.id);
+    if ($('#pp-batch-sub-btn', root)) $('#pp-batch-sub-btn', root).onclick = () => M().openBatchSubtitleModal(item.id);
+    if ($('#pp-pack-sub-btn', root)) $('#pp-pack-sub-btn', root).onclick = () => M().openSubtitlePackModal(item.id);
     $('#pp-more-btn', root).onclick = (e) => {
       e.stopPropagation();
       const r = e.currentTarget.getBoundingClientRect();

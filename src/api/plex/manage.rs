@@ -652,13 +652,17 @@ pub async fn metadata_search_subtitles(
         forced: query
             .get("forced")
             .map(|s| s == "1" || s.eq_ignore_ascii_case("true")),
+        prefer_ass: None,
     };
-    let res = crate::core::subtitles::search_subtitles(
+    let ctx = crate::core::subtitles::build_search_context(&state.db, &item);
+    let res = crate::core::subtitles::search_subtitles_with_ctx(
         &settings,
         &state.subtitle_cache,
         &item,
         file,
+        &ctx,
         &req,
+        &std::collections::HashSet::new(),
     )
     .await;
     let Ok(sr) = res else {

@@ -20,6 +20,8 @@ use crate::core::events::{EventBus, SessionTracker};
 use crate::core::log_capture::LogBuffer;
 use crate::core::probe::ProbeManager;
 use crate::core::scheduler::SchedulerHandle;
+use crate::core::subtitle_batch::SubtitleBatchManager;
+use crate::core::subtitle_pack::SubtitlePackCache;
 use crate::core::subtitles::SubtitleSearchCache;
 use crate::core::updater::UpdaterManager;
 use crate::core::watcher::LibraryWatcher;
@@ -37,6 +39,8 @@ pub struct AppState {
     pub scheduler: SchedulerHandle,
     pub logs: LogBuffer,
     pub subtitle_cache: SubtitleSearchCache,
+    pub subtitle_batch: SubtitleBatchManager,
+    pub subtitle_pack_cache: SubtitlePackCache,
     pub updater: UpdaterManager,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
@@ -74,6 +78,8 @@ impl AppState {
             scheduler: SchedulerHandle::new(),
             logs,
             subtitle_cache: SubtitleSearchCache::new(),
+            subtitle_batch: SubtitleBatchManager::new(),
+            subtitle_pack_cache: SubtitlePackCache::new(),
             updater: UpdaterManager::new(),
             started_at: chrono::Utc::now(),
         }

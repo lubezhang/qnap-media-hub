@@ -11,6 +11,8 @@ pub mod probe;
 pub mod public_meta;
 pub mod scanner;
 pub mod scheduler;
+pub mod subtitle_batch;
+pub mod subtitle_pack;
 pub mod subtitles;
 pub mod tmdb;
 pub mod updater;

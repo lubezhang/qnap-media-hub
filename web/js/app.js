@@ -638,6 +638,7 @@
     const jobStageBadge = (j) => {
       if (j.job_type === 'library.refresh') return { text: '刷新中', cls: 'accent' };
       if (j.job_type === 'library.analyze') return { text: '分析中', cls: 'accent' };
+      if (j.job_type === 'subtitle.batch') return { text: '字幕下载', cls: 'accent' };
       const st = String(j.stage || '');
       if (st === 'discovering') return { text: '发现文件', cls: 'info' };
       if (st === 'scraping') return { text: '刮削中', cls: 'accent' };
@@ -648,6 +649,7 @@
       const libName = j.library_name || findLibName(j.library_id) || '全部媒体库';
       if (j.job_type === 'library.refresh') return `${libName} · 刷新元数据`;
       if (j.job_type === 'library.analyze') return `${libName} · 轨道分析`;
+      if (j.job_type === 'subtitle.batch') return `${libName} · 批量下载字幕`;
       return `${libName} · 资源刮削`;
     };
 

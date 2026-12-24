@@ -135,7 +135,15 @@
     }
 
     // 字幕、信息与文件组
+    if (isAdmin && isSeriesOrSeason) {
+      addItem('subtitles', '批量下载中文字幕…', () => openBatchSubtitleModal(item.id));
+      addItem('upload', '上传字幕包 (.zip)…', () => openSubtitlePackModal(item.id));
+    }
     if (isPlayable) {
+      if (isAdmin && t === 'Movie') {
+        addItem('download', '一键下载中文字幕…', () => openBatchSubtitleModal(item.id));
+        addItem('upload', '上传字幕包 (.zip)…', () => openSubtitlePackModal(item.id));
+      }
       addItem('search', '搜索字幕…', () => openSubtitleSearchModal(item.id));
       addItem('subtitles', '字幕管理 / 上传…', () => openSubtitleManagerModal(item.id));
     }
@@ -1340,6 +1348,417 @@
     await runSearch();
   }
 
+  // ---------- Batch Chinese Subtitle Download Modal ----------
+
+  function fmtEpCode(sn, en) {
+    if (sn != null && en != null) {
+      return `S${String(sn).padStart(2, '0')}E${String(en).padStart(2, '0')}`;
+    }
+    if (en != null) return `E${String(en).padStart(2, '0')}`;
+    return '';
+  }
+
+  function subStatusMeta(st) {
+    switch (st) {
+      case 'downloaded': return { text: '已下载', cls: 'ok' };
+      case 'skipped': return { text: '已跳过', cls: 'info' };
+      case 'not_found': return { text: '未命中', cls: 'warn' };
+      case 'cancelled': return { text: '已取消', cls: '' };
+      case 'failed': return { text: '失败', cls: 'err' };
+      default: return { text: st || '处理中', cls: '' };
+    }
+  }
+
+  async function openBatchSubtitleModal(itemId) {
+    const body = openModal('批量下载中文字幕', '<div class="loading-box muted">正在分析字幕覆盖情况…</div>', { size: 'large-modal' });
+    let pollTimer = null;
+    let currentJobId = null;
+    const stopPoll = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    let summary;
+    try {
+      summary = await api(`/api/admin/media/${encodeURIComponent(itemId)}/subtitles/summary`);
+    } catch (e) {
+      body.innerHTML = `<div class="error-text">${escapeHtml(e.message)}</div><div class="actions"><button type="button" class="btn" id="bs-close">关闭</button></div>`;
+      $('#bs-close', body).onclick = closeModal;
+      return;
+    }
+
+    const isSeriesLike = summary.item_type === 'Series' || summary.item_type === 'Season';
+    const prov = summary.providers || {};
+    const titleEl = $('#generic-modal-title');
+    if (titleEl) titleEl.textContent = `${isSeriesLike ? '批量下载中文字幕' : '一键下载中文字幕'} · ${summary.title}`;
+
+    body.innerHTML = `
+      <div class="sub-batch-summary">
+        <div class="sub-stat-card"><span class="muted small">总文件</span><strong>${summary.total}</strong></div>
+        <div class="sub-stat-card"><span class="muted small">已有内封中字</span><strong>${summary.has_embedded_zh}</strong></div>
+        <div class="sub-stat-card"><span class="muted small">已有外挂中字</span><strong>${summary.has_external_zh}</strong></div>
+        <div class="sub-stat-card accent"><span class="muted small">待补中文字幕</span><strong>${summary.missing_zh}</strong></div>
+      </div>
+      <div class="sub-provider-pills" style="margin:10px 0">
+        <span class="prov-pill ok">迅雷 CID: 已启用</span>
+        <span class="prov-pill ok">射手 Hash: 已启用</span>
+        <span class="prov-pill ok">SubtitleCat: 已启用</span>
+        <span class="prov-pill ${prov.assrt_configured ? 'ok' : 'skip'}">伪射手 Assrt: ${prov.assrt_configured ? '已配置' : '未配置 Token'}</span>
+        <span class="prov-pill ${prov.opensubtitles_configured ? 'ok' : 'skip'}">OpenSubtitles: ${prov.opensubtitles_configured ? '已配置' : '未配置 Key'}</span>
+      </div>
+      ${(!prov.assrt_configured && isSeriesLike) ? `
+        <div class="sub-tip-banner small">
+          提示：剧集与动漫未配置伪射手 (Assrt) Token 时，仅靠免 Key 源命中率有限。可在
+          <button type="button" class="link-btn" id="bs-go-agents">设置 → 刮削代理</button>
+          填写免费 Token，或点击下方「上传字幕包 (.zip)」一次关联全剧。
+        </div>` : ''}
+      <div id="bs-config-panel" class="sub-batch-form">
+        <div class="inline-controls" style="flex-wrap:wrap;gap:14px">
+          <label class="inline-label">目标语言
+            <select id="bs-lang">
+              <option value="zh-CN">简体中文</option>
+              <option value="zh-TW">繁体中文</option>
+            </select>
+          </label>
+          <label class="checkbox-row"><input type="checkbox" id="bs-skip-zh" checked> 跳过已有中文字幕（内封/外挂）</label>
+          <label class="checkbox-row"><input type="checkbox" id="bs-prefer-ass" ${summary.is_anime_hint ? 'checked' : ''}> 优先 ASS 特效/双语字幕</label>
+          <label class="checkbox-row"><input type="checkbox" id="bs-set-default" checked> 设为默认字幕</label>
+          ${isSeriesLike ? `<label class="checkbox-row"><input type="checkbox" id="bs-pack-search" checked> 优先匹配整季字幕包</label>` : ''}
+        </div>
+      </div>
+      <div id="bs-progress-area" class="hidden" style="margin-top:14px">
+        <div class="sub-progress-head">
+          <strong id="bs-status-text">准备中…</strong>
+          <span class="muted small" id="bs-progress-pct">0%</span>
+        </div>
+        <div class="activity-progress" style="height:8px;margin:8px 0"><div class="activity-progress-fill" id="bs-progress-fill" style="width:0%"></div></div>
+        <div class="muted small" id="bs-progress-detail"></div>
+        <div id="bs-notes" class="sub-notes small"></div>
+        <div id="bs-items-wrap" class="sub-batch-list"></div>
+      </div>
+      <div class="actions" style="justify-content:space-between;margin-top:16px">
+        <div class="inline-controls">
+          <button type="button" class="btn small" id="bs-open-pack">${icon('upload', 'sm')} 上传字幕包 (.zip)…</button>
+        </div>
+        <div class="inline-controls">
+          <button type="button" class="btn hidden" id="bs-cancel-btn">取消任务</button>
+          <button type="button" class="btn primary" id="bs-start-btn">${icon('download', 'sm')} ${isSeriesLike ? '开始批量下载' : '开始下载'}</button>
+          <button type="button" class="btn" id="bs-close-btn">关闭</button>
+        </div>
+      </div>`;
+
+    const renderJob = (job) => {
+      if (!job) return;
+      currentJobId = job.job_id;
+      $('#bs-config-panel', body)?.classList.add('hidden');
+      $('#bs-progress-area', body)?.classList.remove('hidden');
+      $('#bs-start-btn', body)?.classList.add('hidden');
+
+      const pct = job.total > 0 ? Math.min(100, Math.round((job.processed / job.total) * 100)) : 0;
+      const isRunning = job.status === 'running';
+      $('#bs-cancel-btn', body)?.classList.toggle('hidden', !isRunning);
+      const statusMap = {
+        running: `正在下载中文字幕 (${job.processed}/${job.total})`,
+        completed: `已完成 · 成功 ${job.downloaded}，跳过 ${job.skipped}，未命中 ${job.not_found}，失败 ${job.failed}`,
+        cancelled: `已取消 · 成功 ${job.downloaded}，跳过 ${job.skipped}`,
+        failed: '任务执行失败',
+      };
+      $('#bs-status-text', body).textContent = statusMap[job.status] || job.status;
+      $('#bs-progress-pct', body).textContent = `${pct}%`;
+      $('#bs-progress-fill', body).style.width = `${pct}%`;
+      $('#bs-progress-detail', body).textContent = job.detail || '';
+
+      const notesEl = $('#bs-notes', body);
+      notesEl.innerHTML = (job.provider_notes || []).map((n) => `<div class="sub-note-item">• ${escapeHtml(n)}</div>`).join('');
+
+      const listEl = $('#bs-items-wrap', body);
+      const items = job.items || [];
+      if (items.length) {
+        listEl.innerHTML = `
+          <table class="data-table compact">
+            <thead><tr><th>条目</th><th>状态</th><th>来源 / 说明</th><th style="text-align:right">操作</th></tr></thead>
+            <tbody>
+              ${items.map((it) => {
+                const sm = subStatusMeta(it.status);
+                const code = fmtEpCode(it.season_number, it.episode_number);
+                const provTxt = it.provider === 'assrt_pack' ? '伪射手季包' : (it.provider || '');
+                const desc = [provTxt, it.format ? it.format.toUpperCase() : '', it.message || it.subtitle_title || ''].filter(Boolean).join(' · ');
+                return `
+                  <tr>
+                    <td>${code ? `<span class="badge">${escapeHtml(code)}</span> ` : ''}${escapeHtml(it.title)}</td>
+                    <td><span class="badge ${sm.cls}">${escapeHtml(sm.text)}</span></td>
+                    <td class="small muted">${escapeHtml(desc || '-')}</td>
+                    <td style="text-align:right">
+                      ${(it.status === 'not_found' || it.status === 'failed')
+                        ? `<button type="button" class="btn ghost small" data-manual-search="${escapeHtml(it.item_id)}" data-manual-file="${escapeHtml(it.file_id)}">手动搜索</button>`
+                        : ''}
+                    </td>
+                  </tr>`;
+              }).join('')}
+            </tbody>
+          </table>`;
+        listEl.querySelectorAll('[data-manual-search]').forEach((btn) => {
+          btn.onclick = () => {
+            stopPoll();
+            openSubtitleSearchModal(btn.dataset.manualSearch, btn.dataset.manualFile);
+          };
+        });
+      }
+
+      if (!isRunning) {
+        stopPoll();
+        if (job.downloaded > 0) triggerRefresh();
+      }
+    };
+
+    const startPolling = (jobId) => {
+      stopPoll();
+      pollTimer = setInterval(async () => {
+        if (!document.body.contains(body)) {
+          stopPoll();
+          return;
+        }
+        try {
+          const j = await api(`/api/admin/subtitles/jobs/${encodeURIComponent(jobId)}`);
+          renderJob(j);
+        } catch (_) {
+          stopPoll();
+        }
+      }, 1200);
+    };
+
+    if ($('#bs-go-agents', body)) {
+      $('#bs-go-agents', body).onclick = () => {
+        stopPoll();
+        closeModal();
+        window.QnapApp.navigate('#!/settings/server/agents');
+      };
+    }
+    $('#bs-open-pack', body).onclick = () => {
+      stopPoll();
+      openSubtitlePackModal(itemId);
+    };
+    $('#bs-close-btn', body).onclick = () => {
+      stopPoll();
+      closeModal();
+    };
+    $('#bs-cancel-btn', body).onclick = async () => {
+      if (!currentJobId) return;
+      try {
+        const r = await api(`/api/admin/subtitles/jobs/${encodeURIComponent(currentJobId)}/cancel`, { method: 'POST' });
+        if (r.job) renderJob(r.job);
+      } catch (e) { toast(e.message, false); }
+    };
+    $('#bs-start-btn', body).onclick = async () => {
+      const btn = $('#bs-start-btn', body);
+      btn.disabled = true;
+      try {
+        const r = await api(`/api/admin/media/${encodeURIComponent(itemId)}/subtitles/batch-download`, {
+          method: 'POST',
+          body: JSON.stringify({
+            language: $('#bs-lang', body).value,
+            skip_existing_zh: $('#bs-skip-zh', body).checked,
+            prefer_ass: $('#bs-prefer-ass', body).checked,
+            set_default: $('#bs-set-default', body).checked,
+            enable_pack_search: Boolean($('#bs-pack-search', body)?.checked ?? true),
+            overwrite_existing: !$('#bs-skip-zh', body).checked,
+            trigger_source: 'manual',
+          }),
+        });
+        if (r.job) {
+          renderJob(r.job);
+          if (r.job.status === 'running') startPolling(r.job.job_id);
+        }
+      } catch (e) {
+        btn.disabled = false;
+        toast(e.message, false);
+      }
+    };
+
+    if (summary.running_job && summary.running_job.status === 'running') {
+      renderJob(summary.running_job);
+      startPolling(summary.running_job.job_id);
+    }
+  }
+
+  // ---------- Subtitle ZIP Pack Upload & Episode Matching Modal ----------
+
+  async function openSubtitlePackModal(itemId) {
+    const d = await fetchDetail(itemId);
+    const item = d.item;
+    const isSeriesLike = item.item_type === 'Series' || item.item_type === 'Season';
+    const body = openModal(`上传字幕包 (.zip) · ${item.title}`, `
+      <div class="sub-pack-upload">
+        <div class="inline-controls" style="flex-wrap:wrap;gap:14px;margin-bottom:12px">
+          <label class="inline-label">目标语言
+            <select id="sp-lang">
+              <option value="zh-CN">简体中文</option>
+              <option value="zh-TW">繁体中文</option>
+            </select>
+          </label>
+          <label class="checkbox-row"><input type="checkbox" id="sp-prefer-ass" checked> 优先 ASS 特效/双语字幕</label>
+        </div>
+        <div id="sp-dropzone" class="sub-pack-dropzone">
+          <div>${icon('upload', 'lg')}</div>
+          <div style="margin-top:6px"><strong>拖拽 .zip 字幕压缩包到此处，或点击选择文件</strong></div>
+          <div class="muted small" style="margin-top:4px">自动兼容 Windows GBK 中文文件名、GB18030/Big5/UTF-16 转 UTF-8，按季集号智能预览匹配（上限 50MB）</div>
+          <input type="file" id="sp-file-input" accept=".zip,application/zip" hidden>
+        </div>
+      </div>
+      <div id="sp-preview-area" class="hidden" style="margin-top:14px"></div>
+      <div class="actions" style="justify-content:space-between;margin-top:16px">
+        <div class="inline-controls">
+          <button type="button" class="btn small" id="sp-back-batch">${icon('subtitles', 'sm')} 在线批量下载</button>
+        </div>
+        <div class="inline-controls">
+          <button type="button" class="btn primary hidden" id="sp-apply-btn">${icon('check', 'sm')} 导入并关联已匹配字幕</button>
+          <button type="button" class="btn" id="sp-close-btn">关闭</button>
+        </div>
+      </div>`, { size: 'large-modal' });
+
+    let previewData = null;
+
+    const uploadAndPreview = async (file) => {
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith('.zip')) {
+        return toast('请选择标准 .zip 字幕压缩包', false);
+      }
+      const prevEl = $('#sp-preview-area', body);
+      prevEl.classList.remove('hidden');
+      prevEl.innerHTML = '<div class="muted small" style="padding:18px;text-align:center">正在上传并解析字幕包、智能匹配剧集…</div>';
+      const q = new URLSearchParams({
+        filename: file.name,
+        language: $('#sp-lang', body).value,
+        prefer_ass: $('#sp-prefer-ass', body).checked ? '1' : '0',
+      });
+      try {
+        const resp = await fetch(`/api/admin/media/${encodeURIComponent(itemId)}/subtitles/pack/preview?${q}`, {
+          method: 'POST',
+          headers: {
+            'X-Emby-Token': state.token,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: await file.arrayBuffer(),
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(json.error || `上传解析失败 (HTTP ${resp.status})`);
+        previewData = json;
+        renderPreview(json);
+      } catch (e) {
+        prevEl.innerHTML = `<div class="error-text small" style="padding:12px">${escapeHtml(e.message)}</div>`;
+      }
+    };
+
+    const renderPreview = (data) => {
+      const prevEl = $('#sp-preview-area', body);
+      const entries = data.entries || [];
+      const suggestions = data.suggestions || [];
+      const entryOptsHtml = (selectedIdx) => [
+        `<option value="">— 跳过不关联 —</option>`,
+        ...entries.map((e) => {
+          const epTag = fmtEpCode(e.season, e.episode);
+          const langTag = e.language && e.language !== 'und' ? e.language : '';
+          const label = [epTag, e.rel_path, langTag ? `[${langTag}]` : ''].filter(Boolean).join(' ');
+          return `<option value="${e.entry_index}" ${e.entry_index === selectedIdx ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+        }),
+      ].join('');
+
+      prevEl.innerHTML = `
+        <div class="sub-batch-summary">
+          <div class="sub-stat-card"><span class="muted small">包内字幕文件</span><strong>${data.entry_count}</strong></div>
+          <div class="sub-stat-card"><span class="muted small">目标视频数</span><strong>${data.target_count}</strong></div>
+          <div class="sub-stat-card accent"><span class="muted small">自动匹配成功</span><strong>${data.matched_count}</strong></div>
+        </div>
+        <div class="inline-controls" style="flex-wrap:wrap;gap:14px;margin:10px 0">
+          <label class="checkbox-row"><input type="checkbox" id="sp-skip-zh" ${isSeriesLike ? 'checked' : ''}> 跳过已有中文字幕的视频</label>
+          <label class="checkbox-row"><input type="checkbox" id="sp-set-default" checked> 设为默认字幕</label>
+          <label class="checkbox-row"><input type="checkbox" id="sp-overwrite"> 覆盖同名旧外挂</label>
+        </div>
+        <div class="sub-batch-list">
+          <table class="data-table compact">
+            <thead><tr><th>目标视频</th><th>关联压缩包字幕</th><th>匹配说明</th></tr></thead>
+            <tbody>
+              ${suggestions.map((s) => {
+                const code = fmtEpCode(s.season_number, s.episode_number);
+                const existBadge = (s.has_embedded_zh || s.has_external_zh)
+                  ? `<span class="badge info">已有中字</span>` : '';
+                return `
+                  <tr>
+                    <td>
+                      <div>${code ? `<span class="badge">${escapeHtml(code)}</span> ` : ''}<strong>${escapeHtml(s.title)}</strong> ${existBadge}</div>
+                      <div class="muted small" title="${escapeHtml(s.video_filename)}">${escapeHtml(s.video_filename)}</div>
+                    </td>
+                    <td>
+                      <select class="sp-map-sel" data-file-id="${escapeHtml(s.file_id)}" style="max-width:340px;width:100%">
+                        ${entryOptsHtml(s.matched_entry_index)}
+                      </select>
+                    </td>
+                    <td class="small">
+                      <span class="badge ${s.matched_entry_index != null ? 'ok' : 'warn'}">${escapeHtml(s.match_reason)}</span>
+                    </td>
+                  </tr>`;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>`;
+      $('#sp-apply-btn', body).classList.remove('hidden');
+    };
+
+    const dz = $('#sp-dropzone', body);
+    const fi = $('#sp-file-input', body);
+    dz.onclick = () => fi.click();
+    fi.onchange = () => uploadAndPreview(fi.files?.[0]);
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('dragover'); };
+    dz.ondragleave = () => dz.classList.remove('dragover');
+    dz.ondrop = (e) => {
+      e.preventDefault();
+      dz.classList.remove('dragover');
+      const f = e.dataTransfer?.files?.[0];
+      if (f) uploadAndPreview(f);
+    };
+
+    $('#sp-back-batch', body).onclick = () => openBatchSubtitleModal(itemId);
+    $('#sp-close-btn', body).onclick = closeModal;
+    $('#sp-apply-btn', body).onclick = async () => {
+      if (!previewData?.pack_id) return;
+      const mappings = [];
+      body.querySelectorAll('.sp-map-sel').forEach((sel) => {
+        if (sel.value !== '') {
+          mappings.push({
+            file_id: sel.dataset.fileId,
+            entry_index: Number(sel.value),
+          });
+        }
+      });
+      if (!mappings.length) return toast('请至少选择一条要关联的字幕', false);
+      const btn = $('#sp-apply-btn', body);
+      btn.disabled = true;
+      btn.textContent = '导入中…';
+      try {
+        const r = await api(`/api/admin/media/${encodeURIComponent(itemId)}/subtitles/pack/apply`, {
+          method: 'POST',
+          body: JSON.stringify({
+            pack_id: previewData.pack_id,
+            language: $('#sp-lang', body).value,
+            set_default: $('#sp-set-default', body).checked,
+            skip_existing_zh: Boolean($('#sp-skip-zh', body)?.checked),
+            overwrite_existing: Boolean($('#sp-overwrite', body)?.checked),
+            mappings,
+          }),
+        });
+        toast(`字幕包导入完成：成功 ${r.applied}，跳过 ${r.skipped}${r.failed ? `，失败 ${r.failed}` : ''}`);
+        closeModal();
+        triggerRefresh();
+      } catch (e) {
+        btn.disabled = false;
+        btn.innerHTML = `${icon('check', 'sm')} 导入并关联已匹配字幕`;
+        toast(e.message, false);
+      }
+    };
+  }
+
   window.QnapMediaMenu = {
     setChangeHandler,
     closeContextMenu,
@@ -1366,6 +1785,8 @@
     openEditMetadataModal,
     openSubtitleManagerModal,
     openSubtitleSearchModal,
+    openBatchSubtitleModal,
+    openSubtitlePackModal,
     openMediaInfoModal,
     openXmlModal,
     openHistoryModal,

@@ -596,6 +596,31 @@ pub fn build_app(state: AppState) -> Router {
             post(admin_media::download_online_subtitle),
         )
         .route(
+            "/api/admin/media/{id}/subtitles/summary",
+            get(admin_media::subtitle_coverage_summary),
+        )
+        .route(
+            "/api/admin/media/{id}/subtitles/batch-download",
+            post(admin_media::start_batch_subtitle_download),
+        )
+        .route(
+            "/api/admin/media/{id}/subtitles/pack/preview",
+            post(admin_media::preview_subtitle_pack)
+                .layer(axum::extract::DefaultBodyLimit::max(55 * 1024 * 1024)),
+        )
+        .route(
+            "/api/admin/media/{id}/subtitles/pack/apply",
+            post(admin_media::apply_subtitle_pack),
+        )
+        .route(
+            "/api/admin/subtitles/jobs/{job_id}",
+            get(admin_media::get_subtitle_batch_job),
+        )
+        .route(
+            "/api/admin/subtitles/jobs/{job_id}/cancel",
+            post(admin_media::cancel_subtitle_batch_job),
+        )
+        .route(
             "/api/admin/media/{id}/files/{file_id}/subtitles/{sub_index}",
             put(admin_media::update_subtitle).delete(admin_media::delete_subtitle),
         )

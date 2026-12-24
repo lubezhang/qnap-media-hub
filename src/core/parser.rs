@@ -1614,6 +1614,298 @@ fn parse_subtitle_tags(
     (lang, title, is_forced, is_default)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleEpisodeKey {
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub is_special: bool,
+    pub language: String,
+    pub format: String,
+    pub is_forced: bool,
+    pub is_bilingual: bool,
+}
+
+fn detect_sub_entry_lang_and_bilingual(raw_text: &str) -> (String, bool) {
+    let lower = raw_text.to_ascii_lowercase();
+    let is_bilingual = raw_text.contains("双语")
+        || raw_text.contains("雙語")
+        || raw_text.contains("简日")
+        || raw_text.contains("简英")
+        || raw_text.contains("繁日")
+        || raw_text.contains("繁英")
+        || raw_text.contains("中日")
+        || raw_text.contains("中英")
+        || lower.contains("bilingual")
+        || lower.contains("chs&eng")
+        || lower.contains("chs&jpn")
+        || lower.contains("cht&eng")
+        || lower.contains("cht&jpn")
+        || lower.contains("sc&jp")
+        || lower.contains("tc&jp")
+        || lower.contains("jpsc")
+        || lower.contains("jptc")
+        || lower.contains("chs_jpn")
+        || lower.contains("cht_jpn");
+
+    let tokens: Vec<&str> = lower
+        .split(['.', '-', '_', ' ', '(', ')', '[', ']', '【', '】', '&', '+', '/'])
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let is_cht = raw_text.contains('繁')
+        || raw_text.contains('體')
+        || raw_text.contains("正体")
+        || raw_text.contains("繁日")
+        || raw_text.contains("繁英")
+        || lower.contains("zh-tw")
+        || lower.contains("zh-hk")
+        || lower.contains("zh-hant")
+        || lower.contains("big5")
+        || lower.contains("jptc")
+        || tokens.contains(&"cht")
+        || tokens.contains(&"tc")
+        || tokens.contains(&"hant");
+
+    let is_chs = raw_text.contains('简')
+        || raw_text.contains('簡')
+        || raw_text.contains("简日")
+        || raw_text.contains("简英")
+        || raw_text.contains("双语")
+        || raw_text.contains("雙語")
+        || raw_text.contains("中字")
+        || raw_text.contains("中文")
+        || raw_text.contains("中日")
+        || raw_text.contains("中英")
+        || lower.contains("zh-cn")
+        || lower.contains("zh-hans")
+        || lower.contains("jpsc")
+        || tokens.contains(&"chs")
+        || tokens.contains(&"sc")
+        || tokens.contains(&"gb")
+        || tokens.contains(&"hans")
+        || tokens.contains(&"chi")
+        || tokens.contains(&"zho")
+        || tokens.contains(&"zh");
+
+    let lang = if is_cht && !is_chs {
+        "zh-TW"
+    } else if is_chs {
+        "zh-CN"
+    } else if tokens.contains(&"eng") || tokens.contains(&"en") || lower.contains("english") {
+        "en"
+    } else if tokens.contains(&"jpn") || tokens.contains(&"ja") || tokens.contains(&"jp") || lower.contains("japanese") {
+        "ja"
+    } else if tokens.contains(&"kor") || tokens.contains(&"ko") || lower.contains("korean") {
+        "ko"
+    } else {
+        "und"
+    };
+    (lang.to_string(), is_bilingual)
+}
+
+fn extract_season_from_dir_name(dir_path: &str) -> Option<i32> {
+    for seg in dir_path.split('/').rev() {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let lower = s.to_ascii_lowercase();
+        if lower == "specials" || lower == "ova" || lower == "oad" || s == "特典" {
+            return Some(0);
+        }
+        if let Some(cap) = re_cn_season_marker().captures(s) {
+            if let Some(n) = parse_cn_numeral(&cap[1]) {
+                return Some(n);
+            }
+        }
+        if let Some(cap) = re_season_dir().captures(s) {
+            if let Ok(n) = cap[1].parse::<i32>() {
+                if (0..=99).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从字幕相对路径（例如 `Season 2/01.chs.ass`、`[进击的巨人][05v2][简日双语].ass`）提取季集号、语言与格式特征。
+pub fn extract_subtitle_episode_key(rel_path: &str) -> SubtitleEpisodeKey {
+    let norm_path = rel_path.replace('\\', "/");
+    let (dir_part, file_name) = match norm_path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", norm_path.as_str()),
+    };
+    let path_obj = Path::new(file_name);
+    let format = path_obj
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = path_obj
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+
+    let (lang_from_file, bi_from_file) = detect_sub_entry_lang_and_bilingual(stem);
+    let (lang_from_dir, bi_from_dir) = if lang_from_file == "und" && !dir_part.is_empty() {
+        detect_sub_entry_lang_and_bilingual(dir_part)
+    } else {
+        ("und".to_string(), false)
+    };
+    let language = if lang_from_file != "und" {
+        lang_from_file
+    } else {
+        lang_from_dir
+    };
+    let is_bilingual = bi_from_file || bi_from_dir;
+    let is_forced = stem.to_ascii_lowercase().contains("forced");
+
+    let mut season: Option<i32> = None;
+    let mut episode: Option<i32> = None;
+    let mut is_special = false;
+
+    // 1. SxxExx / Sxx-Exx / SxxEPxxxx
+    if let Some(cap) = re_sxe().captures(stem) {
+        season = cap.name("season").and_then(|m| m.as_str().parse::<i32>().ok());
+        episode = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok());
+        if season == Some(0) {
+            is_special = true;
+        }
+    }
+    // 2. S01-05
+    if episode.is_none() {
+        if let Some(cap) = re_s_dash_e().captures(stem) {
+            season = cap.name("season").and_then(|m| m.as_str().parse::<i32>().ok());
+            episode = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok());
+            if season == Some(0) {
+                is_special = true;
+            }
+        }
+    }
+    // 3. 1x05 / 2x12
+    if episode.is_none() {
+        if let Some(cap) = re_x_ep().captures(stem) {
+            let s_val = cap.name("season").and_then(|m| m.as_str().parse::<i32>().ok());
+            let e_val = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok());
+            if let (Some(sv), Some(ev)) = (s_val, e_val) {
+                if (0..=99).contains(&sv) && (0..=9999).contains(&ev) {
+                    season = Some(sv);
+                    episode = Some(ev);
+                    if sv == 0 {
+                        is_special = true;
+                    }
+                }
+            }
+        }
+    }
+    // 4. OVA / OAD / SP
+    if episode.is_none() {
+        if let Some(cap) = re_ova_ep().captures(stem) {
+            season = Some(0);
+            episode = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok());
+            is_special = true;
+        } else if let Some(cap) = re_sp_ep().captures(stem) {
+            season = Some(0);
+            episode = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok());
+            is_special = true;
+        }
+    }
+    // 5. 第N集 / 第N话
+    if episode.is_none() {
+        if let Some(cap) = re_cn_ep().captures(stem) {
+            episode = cap[1].parse::<i32>().ok();
+        }
+    }
+    // 6. EPxx / Exx
+    if episode.is_none() {
+        if let Some(cap) = re_ep_prefix().captures(stem) {
+            episode = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok());
+        }
+    }
+    // 7. [05] / [05v2] / 【05】
+    if episode.is_none() {
+        for cap in re_bracket_ep().captures_iter(stem) {
+            if let Some(n) = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok()) {
+                if !(1900..=2099).contains(&n) && n != 480 && n != 720 && n != 1080 && n != 2160 && n != 264 && n != 265 {
+                    episode = Some(n);
+                    break;
+                }
+            }
+        }
+    }
+    // 8. Title - 05
+    if episode.is_none() {
+        if let Some(cap) = re_dash_ep().captures(stem) {
+            if let Some(n) = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok()) {
+                if !(1900..=2099).contains(&n) {
+                    episode = Some(n);
+                }
+            }
+        }
+    }
+    // 9. 纯数字 04 / 04v2
+    if episode.is_none() {
+        if let Some(cap) = re_pure_ep().captures(stem.trim()) {
+            if let Some(n) = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok()) {
+                if !(1900..=2099).contains(&n) {
+                    episode = Some(n);
+                }
+            }
+        }
+    }
+    // 10. 开头数字前缀 01.chs / 04 慾望之壺
+    if episode.is_none() {
+        if let Some(cap) = re_leading_ep().captures(stem.trim()) {
+            if let Some(n) = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok()) {
+                if !(1900..=2099).contains(&n) && n != 720 && n != 1080 && n != 2160 {
+                    episode = Some(n);
+                }
+            }
+        }
+    }
+    // 11. 兜底：尾部点号/空格/下划线分隔的 1~3 位数字（例如 `Show.Name.2024.04.chs`）
+    if episode.is_none() {
+        let trimmed_stem = stem.trim();
+        for tok in trimmed_stem
+            .split(['.', '_', ' ', '-', '[', ']', '(', ')'])
+            .rev()
+        {
+            let t = tok.trim_end_matches(|c: char| matches!(c, 'v' | 'V'));
+            let digits_only = t.strip_suffix("v2").or_else(|| t.strip_suffix("v3")).unwrap_or(t);
+            if digits_only.is_empty()
+                || digits_only.len() > 3
+                || !digits_only.chars().all(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            if let Ok(n) = digits_only.parse::<i32>() {
+                if (1..=999).contains(&n) && n != 264 && n != 265 && n != 480 && n != 720 {
+                    episode = Some(n);
+                    break;
+                }
+            }
+        }
+    }
+
+    if season.is_none() && !dir_part.is_empty() {
+        season = extract_season_from_dir_name(dir_part);
+        if season == Some(0) {
+            is_special = true;
+        }
+    }
+
+    SubtitleEpisodeKey {
+        season,
+        episode,
+        is_special,
+        language,
+        format,
+        is_forced,
+        is_bilingual,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1906,5 +2198,46 @@ mod tests {
         assert_eq!(subs.len(), 2);
         assert!(subs.iter().any(|s| s.path.contains("慾望之壺") && s.language.as_deref() == Some("zho")));
         assert!(subs.iter().any(|s| s.path.ends_with("04.ass") && s.language.as_deref() == Some("zho")));
+    }
+
+    #[test]
+    fn extracts_subtitle_episode_keys_accurately() {
+        let k1 = extract_subtitle_episode_key("Season 2/01.chs.ass");
+        assert_eq!(k1.season, Some(2));
+        assert_eq!(k1.episode, Some(1));
+        assert_eq!(k1.language, "zh-CN");
+        assert_eq!(k1.format, "ass");
+        assert!(!k1.is_special);
+
+        let k2 = extract_subtitle_episode_key("[进击的巨人][05v2][简日双语].ass");
+        assert_eq!(k2.season, None);
+        assert_eq!(k2.episode, Some(5));
+        assert_eq!(k2.language, "zh-CN");
+        assert!(k2.is_bilingual);
+        assert_eq!(k2.format, "ass");
+
+        let k3 = extract_subtitle_episode_key("One.Piece.S01E0005.cht.srt");
+        assert_eq!(k3.season, Some(1));
+        assert_eq!(k3.episode, Some(5));
+        assert_eq!(k3.language, "zh-TW");
+        assert_eq!(k3.format, "srt");
+
+        let k4 = extract_subtitle_episode_key("OVA01.big5.ass");
+        assert_eq!(k4.season, Some(0));
+        assert_eq!(k4.episode, Some(1));
+        assert!(k4.is_special);
+        assert_eq!(k4.language, "zh-TW");
+
+        let k5 = extract_subtitle_episode_key("Show.Name.2024.04.srt");
+        assert_eq!(k5.episode, Some(4));
+
+        let k6 = extract_subtitle_episode_key("2024.srt");
+        assert_eq!(k6.episode, None);
+
+        let k7 = extract_subtitle_episode_key("Show.2x12.eng.forced.srt");
+        assert_eq!(k7.season, Some(2));
+        assert_eq!(k7.episode, Some(12));
+        assert_eq!(k7.language, "en");
+        assert!(k7.is_forced);
     }
 }

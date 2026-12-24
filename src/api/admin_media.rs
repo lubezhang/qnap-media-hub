@@ -861,13 +861,19 @@ pub async fn search_online_subtitles(
         forced: query
             .get("forced")
             .map(|s| s == "1" || s.eq_ignore_ascii_case("true")),
+        prefer_ass: query
+            .get("prefer_ass")
+            .map(|s| s == "1" || s.eq_ignore_ascii_case("true")),
     };
-    match crate::core::subtitles::search_subtitles(
+    let ctx = crate::core::subtitles::build_search_context(&state.db, &item);
+    match crate::core::subtitles::search_subtitles_with_ctx(
         &settings,
         &state.subtitle_cache,
         &item,
         &file,
+        &ctx,
         &req,
+        &std::collections::HashSet::new(),
     )
     .await
     {
@@ -971,6 +977,394 @@ pub async fn download_online_subtitle(
         "ok": true,
         "subtitle": created,
         "selected_subtitle_stream_key": sel_key
+    }))
+    .into_response()
+}
+
+// ---------- Batch Chinese Subtitle Download & ZIP Pack Matching ----------
+
+pub async fn subtitle_coverage_summary(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let (item, targets) = match crate::core::subtitle_batch::collect_targets_for_item(&state.db, &id)
+    {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, &e),
+    };
+    let total = targets.len();
+    let has_embedded_zh = targets.iter().filter(|t| t.has_embedded_zh).count();
+    let has_external_zh = targets.iter().filter(|t| t.has_external_zh).count();
+    let has_any_zh = targets
+        .iter()
+        .filter(|t| t.has_embedded_zh || t.has_external_zh)
+        .count();
+    let missing_zh = total.saturating_sub(has_any_zh);
+    let ctx = crate::core::subtitles::build_search_context(&state.db, &item);
+    let settings = state.db.get_settings().unwrap_or_default();
+    let running_job = state.subtitle_batch.find_running_for_item(&id);
+
+    Json(json!({
+        "item_id": item.id,
+        "title": item.title,
+        "item_type": item.item_type,
+        "is_anime_hint": ctx.is_anime_hint,
+        "total": total,
+        "has_embedded_zh": has_embedded_zh,
+        "has_external_zh": has_external_zh,
+        "has_any_zh": has_any_zh,
+        "missing_zh": missing_zh,
+        "providers": {
+            "xunlei": true,
+            "shooter": true,
+            "subtitlecat": true,
+            "assrt_configured": !settings.assrt_token.trim().is_empty(),
+            "opensubtitles_configured": !settings.opensubtitles_api_key.trim().is_empty(),
+        },
+        "running_job": running_job,
+        "targets": targets,
+    }))
+    .into_response()
+}
+
+pub async fn start_batch_subtitle_download(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<crate::core::subtitle_batch::BatchSubtitleOptions>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    let roots = canonical_roots_for_library(&state, &item.library_id);
+    let mut opts = body.map(|Json(b)| b).unwrap_or_default();
+    if opts.trigger_source.trim().is_empty() {
+        opts.trigger_source = "manual".to_string();
+    }
+    match state.subtitle_batch.start_batch_job(
+        state.db.clone(),
+        state.events.clone(),
+        state.subtitle_cache.clone(),
+        roots,
+        user.id,
+        id,
+        opts,
+    ) {
+        Ok(job) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "ok": true, "job_id": job.job_id, "job": job })),
+        )
+            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn get_subtitle_batch_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.subtitle_batch.get_job(&job_id) {
+        Some(job) => Json(job).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "字幕批量任务不存在或已清理"),
+    }
+}
+
+pub async fn cancel_subtitle_batch_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.subtitle_batch.cancel_job(&job_id) {
+        Some(job) => Json(json!({ "ok": true, "job": job })).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "字幕批量任务不存在"),
+    }
+}
+
+pub async fn preview_subtitle_pack(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    if body.is_empty() || body.len() > crate::core::subtitle_pack::MAX_PACK_UPLOAD_BYTES {
+        return json_error(StatusCode::BAD_REQUEST, "字幕压缩包为空或超过 50MB 上限");
+    }
+    let filename = query
+        .get("filename")
+        .map(String::as_str)
+        .unwrap_or("subtitles.zip");
+    if !filename.to_ascii_lowercase().ends_with(".zip") {
+        return json_error(StatusCode::BAD_REQUEST, "仅支持上传标准 .zip 字幕压缩包");
+    }
+    let (item, targets) = match crate::core::subtitle_batch::collect_targets_for_item(&state.db, &id)
+    {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, &e),
+    };
+    if targets.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "该条目下暂无可关联的视频文件");
+    }
+    let ctx = crate::core::subtitles::build_search_context(&state.db, &item);
+    let target_lang = query
+        .get("language")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| crate::core::dict::normalize_subtitle_lang(s))
+        .unwrap_or_else(|| "zh-CN".to_string());
+    let prefer_ass = query
+        .get("prefer_ass")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(ctx.is_anime_hint);
+
+    let (pack_id, entries) = match state
+        .subtitle_pack_cache
+        .store(&state.paths.tmp_dir, &id, &body)
+    {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    let is_movie = item.item_type == "Movie";
+    let suggestions = crate::core::subtitle_pack::match_pack_entries_to_targets(
+        &entries,
+        &targets,
+        &target_lang,
+        prefer_ass,
+        is_movie,
+    );
+    let matched_count = suggestions
+        .iter()
+        .filter(|s| s.matched_entry_index.is_some())
+        .count();
+
+    Json(json!({
+        "ok": true,
+        "pack_id": pack_id,
+        "filename": sanitize_filename_segment(filename),
+        "item_id": item.id,
+        "title": item.title,
+        "item_type": item.item_type,
+        "language": target_lang,
+        "prefer_ass": prefer_ass,
+        "entry_count": entries.len(),
+        "target_count": targets.len(),
+        "matched_count": matched_count,
+        "entries": entries,
+        "suggestions": suggestions,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PackMappingInput {
+    pub file_id: String,
+    pub entry_index: usize,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ApplySubtitlePackReq {
+    pub pack_id: String,
+    #[serde(default = "default_zh_lang")]
+    pub language: String,
+    #[serde(default = "default_true_sub")]
+    pub set_default: bool,
+    #[serde(default = "default_true_sub")]
+    pub skip_existing_zh: bool,
+    #[serde(default)]
+    pub overwrite_existing: bool,
+    pub mappings: Vec<PackMappingInput>,
+}
+
+fn default_zh_lang() -> String {
+    "zh-CN".to_string()
+}
+
+pub async fn apply_subtitle_pack(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<ApplySubtitlePackReq>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let (item, targets) = match crate::core::subtitle_batch::collect_targets_for_item(&state.db, &id)
+    {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, &e),
+    };
+    let (zip_path, _entries) = match state.subtitle_pack_cache.get(req.pack_id.trim(), &id) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    let target_map: HashMap<String, crate::core::subtitle_batch::SubtitleTargetFile> = targets
+        .into_iter()
+        .map(|t| (t.file_id.clone(), t))
+        .collect();
+    let roots = canonical_roots_for_library(&state, &item.library_id);
+    let fallback_lang = crate::core::dict::normalize_subtitle_lang(&req.language);
+
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut details = Vec::new();
+
+    for m in &req.mappings {
+        let Some(target) = target_map.get(&m.file_id) else {
+            failed += 1;
+            details.push(json!({
+                "file_id": m.file_id,
+                "status": "failed",
+                "message": "目标视频不属于当前条目",
+            }));
+            continue;
+        };
+        if req.skip_existing_zh && (target.has_embedded_zh || target.has_external_zh) {
+            skipped += 1;
+            details.push(json!({
+                "file_id": m.file_id,
+                "title": target.title,
+                "status": "skipped",
+                "message": "已存在中文字幕，已跳过",
+            }));
+            continue;
+        }
+        let Ok(Some(file_rec)) = state.db.get_media_file_by_id(&m.file_id) else {
+            failed += 1;
+            details.push(json!({
+                "file_id": m.file_id,
+                "title": target.title,
+                "status": "failed",
+                "message": "视频文件记录不存在",
+            }));
+            continue;
+        };
+        let (raw_bytes, meta) =
+            match crate::core::subtitle_pack::extract_pack_entry_bytes(&zip_path, m.entry_index) {
+                Ok(v) => v,
+                Err(e) => {
+                    failed += 1;
+                    details.push(json!({
+                        "file_id": m.file_id,
+                        "title": target.title,
+                        "status": "failed",
+                        "message": e,
+                    }));
+                    continue;
+                }
+            };
+        let chosen_lang = m
+            .language
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(crate::core::dict::normalize_subtitle_lang)
+            .unwrap_or_else(|| {
+                if meta.language == "und" {
+                    fallback_lang.clone()
+                } else {
+                    meta.language.clone()
+                }
+            });
+        match crate::core::subtitle_pack::save_and_attach_subtitle(
+            &state.db,
+            &roots,
+            Some(&user.id),
+            &file_rec,
+            &raw_bytes,
+            &meta.format,
+            &chosen_lang,
+            &meta.filename,
+            meta.is_forced,
+            req.set_default,
+            req.overwrite_existing,
+        ) {
+            Ok(created) => {
+                applied += 1;
+                details.push(json!({
+                    "file_id": m.file_id,
+                    "title": target.title,
+                    "status": "applied",
+                    "subtitle": created,
+                    "source_filename": meta.filename,
+                }));
+            }
+            Err(e) => {
+                failed += 1;
+                details.push(json!({
+                    "file_id": m.file_id,
+                    "title": target.title,
+                    "status": "failed",
+                    "message": e,
+                }));
+            }
+        }
+    }
+
+    state.subtitle_pack_cache.remove(req.pack_id.trim());
+
+    if applied > 0 {
+        state
+            .events
+            .publish(crate::core::events::ServerEvent::MediaChanged {
+                library_id: Some(item.library_id.clone()),
+                item_id: Some(item.id.clone()),
+                reason: "subtitle_updated".to_string(),
+            });
+    }
+
+    Json(json!({
+        "ok": true,
+        "applied": applied,
+        "skipped": skipped,
+        "failed": failed,
+        "details": details,
     }))
     .into_response()
 }
