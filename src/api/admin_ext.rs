@@ -506,12 +506,124 @@ pub async fn get_activity(
         return r;
     }
     let active_sessions = state.sessions.list_active();
-    let recent_jobs = state.db.list_recent_scan_jobs(6).unwrap_or_default();
-    let running_jobs: Vec<_> = recent_jobs
-        .iter()
-        .filter(|j| j.status == "running")
-        .cloned()
+    let lib_names: HashMap<String, String> = state
+        .db
+        .list_libraries()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| (l.id, l.name))
         .collect();
+    let resolve_lib_name = |lid: Option<&str>| -> String {
+        lid.and_then(|id| lib_names.get(id).cloned())
+            .unwrap_or_else(|| {
+                if lid.is_some() {
+                    "未知媒体库".to_string()
+                } else {
+                    "全部媒体库".to_string()
+                }
+            })
+    };
+
+    let active_live = state.events.list_active_jobs();
+    let mut live_by_scan_id: HashMap<i64, &crate::core::events::ActiveJobSnapshot> = HashMap::new();
+    for live in &active_live {
+        if let Some(sid) = live.scan_job_id {
+            live_by_scan_id.insert(sid, live);
+        }
+    }
+
+    let raw_recent_jobs = state.db.list_recent_scan_jobs(6).unwrap_or_default();
+    let recent_jobs: Vec<serde_json::Value> = raw_recent_jobs
+        .iter()
+        .map(|j| {
+            let mut v = serde_json::to_value(j).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "library_name".to_string(),
+                    json!(resolve_lib_name(j.library_id.as_deref())),
+                );
+            }
+            v
+        })
+        .collect();
+
+    let raw_running_db: Vec<_> = state
+        .db
+        .list_recent_scan_jobs(20)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| j.status == "running")
+        .collect();
+    let mut seen_scan_ids = std::collections::HashSet::new();
+    let mut running_jobs: Vec<serde_json::Value> = Vec::new();
+    for j in &raw_running_db {
+        seen_scan_ids.insert(j.id);
+        let live = live_by_scan_id.get(&j.id).copied();
+        let total = live.map(|l| l.total.max(j.total_files)).unwrap_or(j.total_files);
+        let processed = live
+            .map(|l| l.processed.max(j.processed_files))
+            .unwrap_or(j.processed_files);
+        let matched = live
+            .map(|l| l.matched.max(j.matched_count))
+            .unwrap_or(j.matched_count);
+        let failed = live
+            .map(|l| l.failed.max(j.failed_count))
+            .unwrap_or(j.failed_count);
+        let lib_name = live
+            .and_then(|l| l.library_name.clone())
+            .unwrap_or_else(|| resolve_lib_name(j.library_id.as_deref()));
+        running_jobs.push(json!({
+            "id": j.id,
+            "job_id": format!("scan-{}", j.id),
+            "job_type": "library.scan",
+            "library_id": j.library_id,
+            "library_name": lib_name,
+            "status": j.status,
+            "stage": live.map(|l| l.stage.as_str()).unwrap_or("scraping"),
+            "total_files": total,
+            "processed_files": processed,
+            "matched_count": matched,
+            "failed_count": failed,
+            "current_item": live.and_then(|l| l.current_item.clone()),
+            "detail": live.and_then(|l| l.detail.clone()),
+            "started_at": j.started_at,
+            "updated_at": live.map(|l| l.updated_at.clone()).unwrap_or_else(|| j.started_at.clone()),
+            "finished_at": j.finished_at,
+            "error_message": j.error_message,
+        }));
+    }
+    for live in &active_live {
+        if live
+            .scan_job_id
+            .map(|sid| seen_scan_ids.contains(&sid))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let lib_name = live
+            .library_name
+            .clone()
+            .unwrap_or_else(|| resolve_lib_name(live.library_id.as_deref()));
+        running_jobs.push(json!({
+            "id": live.scan_job_id,
+            "job_id": live.job_id,
+            "job_type": live.job_type,
+            "library_id": live.library_id,
+            "library_name": lib_name,
+            "status": live.status,
+            "stage": live.stage,
+            "total_files": live.total,
+            "processed_files": live.processed,
+            "matched_count": live.matched,
+            "failed_count": live.failed,
+            "current_item": live.current_item,
+            "detail": live.detail,
+            "started_at": live.started_at,
+            "updated_at": live.updated_at,
+            "finished_at": serde_json::Value::Null,
+            "error_message": serde_json::Value::Null,
+        }));
+    }
     let recent_alerts = state.db.list_alerts(None, None, 8).unwrap_or_default();
     let error_alerts_count = recent_alerts
         .iter()
@@ -611,10 +723,63 @@ pub async fn list_jobs(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
-    let jobs = state.db.list_recent_scan_jobs(50).unwrap_or_default();
+    let raw_jobs = state.db.list_recent_scan_jobs(50).unwrap_or_default();
+    let lib_names: HashMap<String, String> = state
+        .db
+        .list_libraries()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| (l.id, l.name))
+        .collect();
+    let active_live = state.events.list_active_jobs();
+    let mut live_by_scan_id: HashMap<i64, &crate::core::events::ActiveJobSnapshot> = HashMap::new();
+    for live in &active_live {
+        if let Some(sid) = live.scan_job_id {
+            live_by_scan_id.insert(sid, live);
+        }
+    }
+    let jobs: Vec<serde_json::Value> = raw_jobs
+        .into_iter()
+        .map(|j| {
+            let live = if j.status == "running" {
+                live_by_scan_id.get(&j.id).copied()
+            } else {
+                None
+            };
+            let lib_name = j
+                .library_id
+                .as_deref()
+                .and_then(|id| lib_names.get(id).cloned())
+                .unwrap_or_else(|| {
+                    if j.library_id.is_some() {
+                        "未知媒体库".to_string()
+                    } else {
+                        "全部媒体库".to_string()
+                    }
+                });
+            let mut v = serde_json::to_value(&j).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("library_name".to_string(), json!(lib_name));
+                if let Some(l) = live {
+                    obj.insert("total_files".to_string(), json!(l.total.max(j.total_files)));
+                    obj.insert(
+                        "processed_files".to_string(),
+                        json!(l.processed.max(j.processed_files)),
+                    );
+                    obj.insert("matched_count".to_string(), json!(l.matched.max(j.matched_count)));
+                    obj.insert("failed_count".to_string(), json!(l.failed.max(j.failed_count)));
+                    obj.insert("stage".to_string(), json!(l.stage));
+                    obj.insert("current_item".to_string(), json!(l.current_item));
+                    obj.insert("detail".to_string(), json!(l.detail));
+                }
+            }
+            v
+        })
+        .collect();
     let tasks = state.scheduler.list_tasks();
     Json(json!({
         "scan_jobs": jobs,
+        "active_jobs": active_live,
         "scheduled_tasks": tasks,
         "active_sessions": state.sessions.list_active().len(),
     }))

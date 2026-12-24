@@ -243,6 +243,25 @@ impl Database {
         Ok(conn.last_insert_rowid())
     }
 
+    pub fn update_scan_job_progress(
+        &self,
+        job_id: i64,
+        total: i64,
+        processed: i64,
+        matched: i64,
+        failed: i64,
+    ) -> Result<(), String> {
+        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        conn.execute(
+            "UPDATE scan_jobs SET total_files = ?1, processed_files = ?2,
+                matched_count = ?3, failed_count = ?4
+             WHERE id = ?5",
+            params![total, processed, matched, failed, job_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn finish_scan_job(
         &self,
         job_id: i64,

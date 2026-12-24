@@ -383,6 +383,21 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 .activity-progress-fill {
   height: 100%;
   background: var(--accent);
+  transition: width 0.25s ease;
+}
+.activity-progress-fill.indeterminate {
+  width: 38%;
+  animation: activity-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes activity-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+.activity-entry-detail {
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .activity-empty { padding: 6px 8px; }
 .activity-footer {

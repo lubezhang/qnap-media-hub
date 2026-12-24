@@ -9,13 +9,39 @@ use tokio::sync::broadcast;
 use crate::db::{now_iso, Database};
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ActiveJobSnapshot {
+    pub job_id: String,
+    pub scan_job_id: Option<i64>,
+    pub job_type: String,
+    pub library_id: Option<String>,
+    pub library_name: Option<String>,
+    pub status: String,
+    pub stage: String,
+    pub processed: i64,
+    pub total: i64,
+    pub matched: i64,
+    pub failed: i64,
+    pub current_item: Option<String>,
+    pub detail: Option<String>,
+    pub started_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServerEvent {
     ScanProgress {
+        job_id: Option<i64>,
         library_id: Option<String>,
+        library_name: Option<String>,
         status: String,
+        stage: String,
         processed: i64,
         total: i64,
+        matched: i64,
+        failed: i64,
+        current_item: Option<String>,
+        detail: Option<String>,
     },
     LibraryUpdated {
         library_id: Option<String>,
@@ -58,10 +84,14 @@ impl ServerEvent {
     pub fn to_plex_notification(&self) -> Value {
         match self {
             ServerEvent::ScanProgress {
+                job_id,
                 library_id,
+                library_name,
                 status,
                 processed,
                 total,
+                detail,
+                ..
             } => {
                 let pct = if *total > 0 {
                     ((*processed as f64 / *total as f64) * 100.0).min(100.0)
@@ -70,17 +100,22 @@ impl ServerEvent {
                 } else {
                     0.0
                 };
+                let uuid = job_id
+                    .map(|id| format!("scan-{id}"))
+                    .unwrap_or_else(|| format!("scan-{}", library_id.as_deref().unwrap_or("all")));
                 json!({
                     "NotificationContainer": {
                         "type": "activity",
                         "size": 1,
                         "ActivityNotification": [{
-                            "event": if status == "completed" { "ended" } else { "updated" },
-                            "uuid": format!("scan-{}", library_id.as_deref().unwrap_or("all")),
+                            "event": if status == "completed" || status == "failed" { "ended" } else { "updated" },
+                            "uuid": uuid,
                             "Activity": {
                                 "type": "library.update.section",
+                                "libraryId": library_id,
+                                "libraryName": library_name,
                                 "progress": pct as i64,
-                                "title": "正在扫描媒体库"
+                                "title": detail.as_deref().unwrap_or("正在扫描媒体库")
                             }
                         }]
                     }
@@ -191,15 +226,120 @@ impl ServerEvent {
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<ServerEvent>,
+    active_jobs: Arc<Mutex<HashMap<String, ActiveJobSnapshot>>>,
 }
 
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(32));
-        Self { tx }
+        Self {
+            tx,
+            active_jobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn list_active_jobs(&self) -> Vec<ActiveJobSnapshot> {
+        let Ok(map) = self.active_jobs.lock() else {
+            return Vec::new();
+        };
+        let mut jobs: Vec<ActiveJobSnapshot> = map.values().cloned().collect();
+        jobs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        jobs
     }
 
     pub fn publish(&self, event: ServerEvent) {
+        let now = now_iso();
+        match &event {
+            ServerEvent::ScanProgress {
+                job_id,
+                library_id,
+                library_name,
+                status,
+                stage,
+                processed,
+                total,
+                matched,
+                failed,
+                current_item,
+                detail,
+            } => {
+                let key = job_id
+                    .map(|id| format!("scan-{id}"))
+                    .unwrap_or_else(|| format!("scan-{}", library_id.as_deref().unwrap_or("all")));
+                if let Ok(mut map) = self.active_jobs.lock() {
+                    if status == "running" {
+                        let started_at = map
+                            .get(&key)
+                            .map(|j| j.started_at.clone())
+                            .unwrap_or_else(|| now.clone());
+                        map.insert(
+                            key.clone(),
+                            ActiveJobSnapshot {
+                                job_id: key,
+                                scan_job_id: *job_id,
+                                job_type: "library.scan".to_string(),
+                                library_id: library_id.clone(),
+                                library_name: library_name.clone(),
+                                status: status.clone(),
+                                stage: stage.clone(),
+                                processed: *processed,
+                                total: *total,
+                                matched: *matched,
+                                failed: *failed,
+                                current_item: current_item.clone(),
+                                detail: detail.clone(),
+                                started_at,
+                                updated_at: now,
+                            },
+                        );
+                    } else {
+                        map.remove(&key);
+                    }
+                }
+            }
+            ServerEvent::JobUpdate {
+                job_id,
+                job_type,
+                library_id,
+                status,
+                processed,
+                total,
+                detail,
+            } => {
+                if let Ok(mut map) = self.active_jobs.lock() {
+                    if status == "running" {
+                        let existing = map.get(job_id);
+                        let started_at = existing
+                            .map(|j| j.started_at.clone())
+                            .unwrap_or_else(|| now.clone());
+                        let library_name = existing.and_then(|j| j.library_name.clone());
+                        map.insert(
+                            job_id.clone(),
+                            ActiveJobSnapshot {
+                                job_id: job_id.clone(),
+                                scan_job_id: None,
+                                job_type: job_type.clone(),
+                                library_id: library_id.clone(),
+                                library_name,
+                                status: status.clone(),
+                                stage: "running".to_string(),
+                                processed: *processed,
+                                total: *total,
+                                matched: *processed,
+                                failed: 0,
+                                current_item: None,
+                                detail: detail.clone(),
+                                started_at,
+                                updated_at: now,
+                            },
+                        );
+                    } else {
+                        map.remove(job_id);
+                    }
+                }
+            }
+            _ => {}
+        }
         let _ = self.tx.send(event);
     }
 
@@ -480,5 +620,99 @@ impl SessionTracker {
             }
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_bus_tracks_and_clears_active_scan_jobs() {
+        let bus = EventBus::new(16);
+        bus.publish(ServerEvent::ScanProgress {
+            job_id: Some(42),
+            library_id: Some("lib-1".to_string()),
+            library_name: Some("电影".to_string()),
+            status: "running".to_string(),
+            stage: "discovering".to_string(),
+            processed: 0,
+            total: 0,
+            matched: 0,
+            failed: 0,
+            current_item: None,
+            detail: Some("正在扫描目录…".to_string()),
+        });
+        let jobs = bus.list_active_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, "scan-42");
+        assert_eq!(jobs[0].stage, "discovering");
+        assert_eq!(jobs[0].library_name.as_deref(), Some("电影"));
+
+        let started_at = jobs[0].started_at.clone();
+        bus.publish(ServerEvent::ScanProgress {
+            job_id: Some(42),
+            library_id: Some("lib-1".to_string()),
+            library_name: Some("电影".to_string()),
+            status: "running".to_string(),
+            stage: "scraping".to_string(),
+            processed: 1,
+            total: 3,
+            matched: 1,
+            failed: 0,
+            current_item: Some("Inception.mkv".to_string()),
+            detail: Some("正在刮削：Inception.mkv".to_string()),
+        });
+        let jobs = bus.list_active_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].started_at, started_at);
+        assert_eq!(jobs[0].stage, "scraping");
+        assert_eq!(jobs[0].processed, 1);
+        assert_eq!(jobs[0].total, 3);
+        assert_eq!(jobs[0].current_item.as_deref(), Some("Inception.mkv"));
+
+        bus.publish(ServerEvent::ScanProgress {
+            job_id: Some(42),
+            library_id: Some("lib-1".to_string()),
+            library_name: Some("电影".to_string()),
+            status: "completed".to_string(),
+            stage: "completed".to_string(),
+            processed: 3,
+            total: 3,
+            matched: 3,
+            failed: 0,
+            current_item: None,
+            detail: Some("完成".to_string()),
+        });
+        assert!(bus.list_active_jobs().is_empty());
+
+        bus.publish(ServerEvent::ScanProgress {
+            job_id: Some(43),
+            library_id: Some("lib-2".to_string()),
+            library_name: Some("剧集".to_string()),
+            status: "running".to_string(),
+            stage: "scraping".to_string(),
+            processed: 0,
+            total: 2,
+            matched: 0,
+            failed: 0,
+            current_item: None,
+            detail: None,
+        });
+        assert_eq!(bus.list_active_jobs().len(), 1);
+        bus.publish(ServerEvent::ScanProgress {
+            job_id: Some(43),
+            library_id: Some("lib-2".to_string()),
+            library_name: Some("剧集".to_string()),
+            status: "failed".to_string(),
+            stage: "failed".to_string(),
+            processed: 0,
+            total: 2,
+            matched: 0,
+            failed: 1,
+            current_item: None,
+            detail: Some("失败".to_string()),
+        });
+        assert!(bus.list_active_jobs().is_empty());
     }
 }

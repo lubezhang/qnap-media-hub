@@ -737,3 +737,151 @@ async fn infuse_direct_mode_full_flow() {
     assert_eq!(saved_prefs["preferred_subtitle_language"], "zh-CN");
     assert_eq!(saved_prefs["subtitle_mode"], 2);
 }
+
+#[tokio::test]
+async fn library_add_and_update_auto_scrape_reports_activity() {
+    let tmp = TempDir::new().unwrap();
+    let media_dir_a = tmp.path().join("movies_a");
+    let media_dir_b = tmp.path().join("movies_b");
+    fs::create_dir_all(&media_dir_a).unwrap();
+    fs::create_dir_all(&media_dir_b).unwrap();
+    fs::write(media_dir_a.join("Inception (2010).mp4"), b"dummy-a1").unwrap();
+    fs::write(media_dir_a.join("Interstellar (2014).mp4"), b"dummy-a2").unwrap();
+    fs::write(media_dir_b.join("Memento (2000).mp4"), b"dummy-b1").unwrap();
+
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(cfg), Arc::new(paths), db);
+    let app = build_app(state);
+
+    // 登录管理员
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    // 添加媒体库并启用 auto_scan（agent=local 避免外网刮削波动）
+    let (st, _, created) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "自动刮削电影",
+                    "collection_type": "movies",
+                    "paths": [media_dir_a.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let lib_id = created["id"].as_str().unwrap().to_string();
+
+    // 立即检查 /api/admin/activity 应已能看到任务记录（运行中或已完成）
+    let (st, _, act0) = send_json(
+        &app,
+        Request::get("/api/admin/activity")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let seen_immediately = act0["running_jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(act0["recent_jobs"].as_array().unwrap().iter())
+        .any(|j| j["library_id"].as_str() == Some(lib_id.as_str()));
+    assert!(seen_immediately, "创建媒体库后应立即在活动接口中可见自动扫描任务");
+
+    // 轮询等待首次自动扫描完成
+    let mut first_done = None;
+    for _ in 0..50 {
+        let (st, _, act) = send_json(
+            &app,
+            Request::get("/api/admin/activity")
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if let Some(job) = act["recent_jobs"].as_array().unwrap().iter().find(|j| {
+            j["library_id"].as_str() == Some(lib_id.as_str())
+                && j["status"].as_str() == Some("completed")
+        }) {
+            first_done = Some(job.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let first_done = first_done.expect("首次自动扫描刮削应在超时前完成");
+    assert_eq!(first_done["library_name"], "自动刮削电影");
+    assert_eq!(first_done["total_files"], 2);
+    assert_eq!(first_done["processed_files"], 2);
+
+    // 更新媒体库新增目录并触发自动重新扫描
+    let (st, _, _) = send_json(
+        &app,
+        Request::put(format!("/api/admin/libraries/{lib_id}"))
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "自动刮削电影",
+                    "paths": [
+                        media_dir_a.to_string_lossy(),
+                        media_dir_b.to_string_lossy()
+                    ],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let first_job_id = first_done["id"].as_i64().unwrap();
+    let mut second_done = None;
+    for _ in 0..50 {
+        let (st, _, act) = send_json(
+            &app,
+            Request::get("/api/admin/activity")
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if let Some(job) = act["recent_jobs"].as_array().unwrap().iter().find(|j| {
+            j["library_id"].as_str() == Some(lib_id.as_str())
+                && j["id"].as_i64().unwrap_or(0) > first_job_id
+                && j["status"].as_str() == Some("completed")
+        }) {
+            second_done = Some(job.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let second_done = second_done.expect("更新媒体库目录后应自动完成二次扫描刮削");
+    assert_eq!(second_done["library_name"], "自动刮削电影");
+    assert_eq!(second_done["total_files"], 3);
+    assert_eq!(second_done["processed_files"], 3);
+}

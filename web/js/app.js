@@ -4,12 +4,15 @@
   let currentHash = '#!/home';
   let libModalOnDone = null;
   let libModalPaths = [];
+  let libModalOrig = null;
   let fsCurrent = '/';
   let fsParent = null;
   let activityMenuOpen = false;
   let activityCache = null;
   let activityRefreshTimer = null;
+  let activityPollTimer = null;
   let activityWsBound = false;
+  const liveJobsMap = new Map();
 
   function isSettingsRoute(hash) {
     return hash.startsWith('#!/settings');
@@ -269,6 +272,11 @@
 
   function openLibModal(existing, onDone) {
     libModalOnDone = onDone;
+    libModalOrig = existing ? {
+      paths: (existing.paths || []).map((p) => String(p).trim()).filter(Boolean),
+      agent: String(existing.agent || '').trim(),
+      language: String(existing.language || '').trim(),
+    } : null;
     const colType = existing?.collection_type || 'movies';
     const prefs = existing?.agent_prefs || {};
     $('#lib-modal-title').textContent = existing ? '编辑媒体库' : '添加媒体库';
@@ -344,12 +352,51 @@
 
   // ---------- Activity Popover (Plex Web Style) ----------
 
+  function findLibName(libId) {
+    if (!libId) return '';
+    const hit = (state.libraries || []).find((l) => l.id === libId);
+    return hit ? hit.name : '';
+  }
+
+  function jobKeyFromEvent(ev) {
+    if (ev.kind === 'scan_progress') {
+      return ev.job_id != null ? `scan-${ev.job_id}` : `scan-${ev.library_id || 'all'}`;
+    }
+    return String(ev.job_id || `${ev.job_type || 'job'}-${ev.library_id || 'all'}`);
+  }
+
+  function jobKeyFromRecord(j) {
+    if (j.job_id) return String(j.job_id);
+    if (j.id != null) return `scan-${j.id}`;
+    return `scan-${j.library_id || 'all'}`;
+  }
+
+  function syncActivityFallbackPoll() {
+    const needPoll = activityMenuOpen
+      && liveJobsMap.size > 0
+      && state.ws?.readyState !== WebSocket.OPEN;
+    if (needPoll && !activityPollTimer) {
+      activityPollTimer = setInterval(() => {
+        if (!activityMenuOpen || liveJobsMap.size === 0 || state.ws?.readyState === WebSocket.OPEN) {
+          clearInterval(activityPollTimer);
+          activityPollTimer = null;
+          return;
+        }
+        refreshActivitySummary({ silent: true });
+      }, 1500);
+    } else if (!needPoll && activityPollTimer) {
+      clearInterval(activityPollTimer);
+      activityPollTimer = null;
+    }
+  }
+
   function closeActivityMenu() {
     const dd = $('#activity-menu-dropdown');
     if (dd) dd.classList.add('hidden');
     if (activityMenuOpen) {
       activityMenuOpen = false;
       syncTopbarActive();
+      syncActivityFallbackPoll();
     }
   }
 
@@ -358,16 +405,71 @@
     clearTimeout(activityRefreshTimer);
     activityRefreshTimer = setTimeout(() => {
       refreshActivitySummary({ silent: true });
-    }, 400);
+    }, 350);
+  }
+
+  function handleJobEvent(ev) {
+    if (!ev || !state.user?.is_admin) return;
+    if (ev.kind === 'scan_progress' || ev.kind === 'job_update') {
+      const key = jobKeyFromEvent(ev);
+      if (ev.status === 'running') {
+        const existing = liveJobsMap.get(key);
+        const isScan = ev.kind === 'scan_progress';
+        liveJobsMap.set(key, {
+          job_id: key,
+          id: ev.job_id ?? existing?.id ?? null,
+          job_type: isScan ? 'library.scan' : (ev.job_type || existing?.job_type || 'job'),
+          library_id: ev.library_id ?? existing?.library_id ?? null,
+          library_name: ev.library_name || existing?.library_name || findLibName(ev.library_id),
+          status: 'running',
+          stage: ev.stage || (isScan ? 'scraping' : 'running'),
+          total_files: Number(ev.total ?? existing?.total_files ?? 0),
+          processed_files: Number(ev.processed ?? existing?.processed_files ?? 0),
+          matched_count: Number(ev.matched ?? existing?.matched_count ?? 0),
+          failed_count: Number(ev.failed ?? existing?.failed_count ?? 0),
+          current_item: ev.current_item ?? existing?.current_item ?? null,
+          detail: ev.detail ?? existing?.detail ?? null,
+          started_at: existing?.started_at || new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        });
+        state.activeJobs = liveJobsMap.size;
+        updateActivityIndicator();
+        if (activityMenuOpen) {
+          activityCache = {
+            ...(activityCache || { server_name: state.serverName }),
+            running_jobs: Array.from(liveJobsMap.values()),
+          };
+          renderActivityMenu(activityCache);
+        }
+        syncActivityFallbackPoll();
+      } else if (ev.status === 'completed' || ev.status === 'failed') {
+        liveJobsMap.delete(key);
+        state.activeJobs = liveJobsMap.size;
+        updateActivityIndicator();
+        syncActivityFallbackPoll();
+        scheduleActivityRefresh();
+      }
+    } else if (ev.kind === 'library_updated') {
+      scheduleActivityRefresh();
+    }
   }
 
   let libraryRefreshTimer = null;
+  let jobsViewRefreshTimer = null;
   function scheduleLibraryRefresh(ev) {
     if (!ev) return;
+    const h = String(currentHash || '');
+    if (h === '#!/settings/server/jobs' && (ev.kind === 'scan_progress' || ev.kind === 'job_update' || ev.kind === 'library_updated')) {
+      const delay = ev.status === 'running' ? 900 : 250;
+      clearTimeout(jobsViewRefreshTimer);
+      jobsViewRefreshTimer = setTimeout(() => {
+        if (currentHash === '#!/settings/server/jobs') renderRoute(currentHash);
+      }, delay);
+      return;
+    }
     const isDone = ev.kind === 'library_updated'
       || (ev.kind === 'scan_progress' && ev.status === 'completed');
     if (!isDone) return;
-    const h = String(currentHash || '');
     const targetLib = ev.library_id ? `#!/library/${encodeURIComponent(ev.library_id)}` : '';
     const shouldReload = h === '#!/home'
       || h === '#!/library'
@@ -383,7 +485,7 @@
   function bindActivityWsListeners() {
     if (activityWsBound) return;
     activityWsBound = true;
-    state.jobListeners.push(scheduleActivityRefresh);
+    state.jobListeners.push(handleJobEvent);
     state.jobListeners.push(scheduleLibraryRefresh);
     state.sessionListeners.push(scheduleActivityRefresh);
     state.alertListeners.push(scheduleActivityRefresh);
@@ -432,33 +534,61 @@
       }).join('')
       : '<div class="activity-empty muted small">当前无活跃播放</div>';
 
+    const jobStageBadge = (j) => {
+      if (j.job_type === 'library.refresh') return { text: '刷新中', cls: 'accent' };
+      if (j.job_type === 'library.analyze') return { text: '分析中', cls: 'accent' };
+      const st = String(j.stage || '');
+      if (st === 'discovering') return { text: '发现文件', cls: 'info' };
+      if (st === 'scraping') return { text: '刮削中', cls: 'accent' };
+      if (st === 'cleaning') return { text: '整理中', cls: 'info' };
+      return { text: '运行中', cls: 'accent' };
+    };
+    const jobEntryTitle = (j) => {
+      const libName = j.library_name || findLibName(j.library_id) || '全部媒体库';
+      if (j.job_type === 'library.refresh') return `${libName} · 刷新元数据`;
+      if (j.job_type === 'library.analyze') return `${libName} · 轨道分析`;
+      return `${libName} · 资源刮削`;
+    };
+
     let jobsHtml = '';
     if (runningJobs.length) {
-      jobsHtml = runningJobs.slice(0, 3).map((j) => {
+      jobsHtml = runningJobs.slice(0, 4).map((j) => {
         const total = Number(j.total_files || 0);
         const proc = Number(j.processed_files || 0);
+        const matched = Number(j.matched_count || 0);
+        const failed = Number(j.failed_count || 0);
         const pct = total > 0 ? Math.min(100, Math.round((proc / total) * 100)) : 0;
+        const badge = jobStageBadge(j);
+        const isIndeterminate = j.stage === 'discovering' && total === 0;
+        const progressMeta = isIndeterminate
+          ? '正在扫描目录发现媒体文件…'
+          : `已处理 ${proc} / ${total}${(matched > 0 || failed > 0) ? ` · 匹配 ${matched}${failed > 0 ? ` · 失败 ${failed}` : ''}` : ''} · ${pct}%`;
         return `
           <button type="button" class="activity-entry" data-act-nav="#!/settings/server/jobs">
             <div class="activity-entry-top">
-              <strong class="activity-entry-title">媒体库扫描</strong>
-              <span class="badge accent">运行中</span>
+              <strong class="activity-entry-title">${escapeHtml(jobEntryTitle(j))}</strong>
+              <span class="badge ${badge.cls}">${escapeHtml(badge.text)}</span>
             </div>
-            <div class="muted small">${proc} / ${total} 个文件 · ${pct}%</div>
-            <div class="activity-progress"><div class="activity-progress-fill" style="width:${pct}%"></div></div>
+            <div class="muted small">${escapeHtml(progressMeta)}</div>
+            ${j.detail ? `<div class="activity-entry-detail muted small" title="${escapeHtml(j.detail)}">${escapeHtml(j.detail)}</div>` : ''}
+            <div class="activity-progress"><div class="activity-progress-fill${isIndeterminate ? ' indeterminate' : ''}"${isIndeterminate ? '' : ` style="width:${pct}%"`}></div></div>
           </button>`;
       }).join('');
     } else if (recentJobs.length) {
-      const j = recentJobs[0];
-      const st = jobStatusLabel(j.status);
-      jobsHtml = `
-        <button type="button" class="activity-entry" data-act-nav="#!/settings/server/jobs">
-          <div class="activity-entry-top">
-            <strong class="activity-entry-title">最近扫描</strong>
-            <span class="badge ${st.cls}">${escapeHtml(st.text)}</span>
-          </div>
-          <div class="muted small">${j.processed_files || 0} / ${j.total_files || 0} · ${escapeHtml(formatTime(j.started_at))}</div>
-        </button>`;
+      jobsHtml = recentJobs.slice(0, 2).map((j) => {
+        const st = jobStatusLabel(j.status);
+        const libName = j.library_name || findLibName(j.library_id) || '全部媒体库';
+        const matched = Number(j.matched_count || 0);
+        const failed = Number(j.failed_count || 0);
+        return `
+          <button type="button" class="activity-entry" data-act-nav="#!/settings/server/jobs">
+            <div class="activity-entry-top">
+              <strong class="activity-entry-title">${escapeHtml(libName)} · 扫描刮削</strong>
+              <span class="badge ${st.cls}">${escapeHtml(st.text)}</span>
+            </div>
+            <div class="muted small">${j.processed_files || 0} / ${j.total_files || 0} · 匹配 ${matched}${failed > 0 ? ` · 失败 ${failed}` : ''} · ${escapeHtml(formatTime(j.finished_at || j.started_at))}</div>
+          </button>`;
+      }).join('');
     } else {
       jobsHtml = '<div class="activity-empty muted small">暂无最近扫描任务</div>';
     }
@@ -537,11 +667,16 @@
     if (!state.user?.is_admin) return;
     try {
       const data = await api('/api/admin/activity');
+      liveJobsMap.clear();
+      (data.running_jobs || []).forEach((j) => {
+        liveJobsMap.set(jobKeyFromRecord(j), j);
+      });
       activityCache = data;
       state.activeSessions = (data.active_sessions || []).length;
-      state.activeJobs = (data.running_jobs || []).length;
+      state.activeJobs = liveJobsMap.size;
       updateActivityIndicator();
       if (activityMenuOpen) renderActivityMenu(data);
+      syncActivityFallbackPoll();
     } catch (err) {
       if (activityMenuOpen && !silent) {
         renderActivityMenu(activityCache, err.message || '加载失败');
@@ -822,16 +957,36 @@
         enable_watch: $('#lib-enable-watch').checked,
         hidden_from_home: $('#lib-hidden-home').checked,
       };
-      if (editId) {
-        await api(`/api/admin/libraries/${encodeURIComponent(editId)}`, { method: 'PUT', body: JSON.stringify(payload) });
-        toast('已更新媒体库');
-      } else {
-        payload.collection_type = $('#lib-type').value;
-        await api('/api/admin/libraries', { method: 'POST', body: JSON.stringify(payload) });
-        toast('已添加媒体库，正在后台自动扫描并刮削元数据…');
+      const submitBtn = $('#lib-form button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        let shouldOpenActivity = false;
+        if (editId) {
+          const orig = libModalOrig;
+          const pathsChanged = !orig
+            || orig.paths.length !== paths.length
+            || orig.paths.some((p, idx) => p !== paths[idx]);
+          const agentChanged = !orig || orig.agent !== payload.agent;
+          const langChanged = !orig || orig.language !== (payload.language || '');
+          shouldOpenActivity = pathsChanged || agentChanged || langChanged;
+          await api(`/api/admin/libraries/${encodeURIComponent(editId)}`, { method: 'PUT', body: JSON.stringify(payload) });
+          toast(shouldOpenActivity ? '已更新媒体库，已自动开启扫描与资源刮削' : '已更新媒体库');
+        } else {
+          payload.collection_type = $('#lib-type').value;
+          shouldOpenActivity = true;
+          await api('/api/admin/libraries', { method: 'POST', body: JSON.stringify(payload) });
+          toast('已添加媒体库，已自动开启扫描与资源刮削');
+        }
+        $('#lib-modal').classList.add('hidden');
+        if (typeof libModalOnDone === 'function') libModalOnDone();
+        if (shouldOpenActivity && state.user?.is_admin) {
+          setTimeout(() => openActivityMenu(), 0);
+        }
+      } catch (err) {
+        toast(err.message || '保存媒体库失败', false);
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
-      $('#lib-modal').classList.add('hidden');
-      if (typeof libModalOnDone === 'function') libModalOnDone();
     };
 
     window.addEventListener('hashchange', () => {

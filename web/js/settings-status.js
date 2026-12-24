@@ -276,8 +276,11 @@
                 <tr>
                   <td>${j.id}</td>
                   <td>${(() => { const st = dict.item('job_statuses', j.status); return `<span class="badge ${escapeHtml(st?.badge || 'accent')}">${escapeHtml(st?.label || j.status)}</span>`; })()}</td>
-                  <td>${escapeHtml(j.library_id || '全部')}</td>
-                  <td>${j.processed_files} / ${j.total_files}</td>
+                  <td>${escapeHtml(j.library_name || j.library_id || '全部媒体库')}</td>
+                  <td>
+                    <div>${j.processed_files} / ${j.total_files}${j.total_files > 0 ? ` <span class="muted small">(${Math.min(100, Math.round((j.processed_files / j.total_files) * 100))}%)</span>` : ''}</div>
+                    ${j.status === 'running' && j.detail ? `<div class="muted small">${escapeHtml(j.detail)}</div>` : ''}
+                  </td>
                   <td>${j.matched_count}</td>
                   <td>${j.failed_count}</td>
                   <td class="muted small">${formatTime(j.started_at)}</td>

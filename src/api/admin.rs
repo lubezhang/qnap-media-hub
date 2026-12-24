@@ -217,6 +217,49 @@ fn default_true() -> bool {
     true
 }
 
+fn spawn_auto_library_scan(state: &AppState, lib: &crate::db::LibraryRecord, reason: &str) {
+    let job_id = match state.db.create_scan_job(Some(&lib.id)) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(library_id = %lib.id, error = %e, reason, "创建自动扫描刮削任务失败");
+            return;
+        }
+    };
+    state.events.publish(ServerEvent::ScanProgress {
+        job_id: Some(job_id),
+        library_id: Some(lib.id.clone()),
+        library_name: Some(lib.name.clone()),
+        status: "running".to_string(),
+        stage: "discovering".to_string(),
+        processed: 0,
+        total: 0,
+        matched: 0,
+        failed: 0,
+        current_item: None,
+        detail: Some(format!("准备扫描并刮削「{}」…", lib.name)),
+    });
+    let db = state.db.clone();
+    let paths = state.paths.clone();
+    let probe = state.probe.clone();
+    let events = state.events.clone();
+    let lib_id = lib.id.clone();
+    let reason_owned = reason.to_string();
+    tokio::spawn(async move {
+        if let Err(e) = scanner::run_library_scan_job(
+            &db,
+            &paths,
+            &lib_id,
+            job_id,
+            Some(&probe),
+            Some(&events),
+        )
+        .await
+        {
+            tracing::warn!(library_id = %lib_id, error = %e, reason = %reason_owned, "自动扫描刮削失败");
+        }
+    });
+}
+
 pub async fn create_library(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -273,27 +316,7 @@ pub async fn create_library(
     };
     let _ = state.watcher.reload(&state.db);
     if req.auto_scan {
-        let db = state.db.clone();
-        let paths = state.paths.clone();
-        let probe = state.probe.clone();
-        let events = state.events.clone();
-        let lib_id = lib.id.clone();
-        tokio::spawn(async move {
-            let res = scanner::scan_library_with_probe(
-                &db,
-                &paths,
-                &lib_id,
-                Some(&probe),
-                Some(&events),
-            )
-            .await;
-            match res {
-                Ok(_) => events.publish(ServerEvent::LibraryUpdated {
-                    library_id: Some(lib_id),
-                }),
-                Err(e) => tracing::warn!(library_id = %lib_id, error = %e, "新建媒体库自动扫描刮削失败"),
-            }
-        });
+        spawn_auto_library_scan(&state, &lib, "create_library");
     }
     (StatusCode::CREATED, Json(lib)).into_response()
 }
@@ -360,27 +383,7 @@ pub async fn update_library(
         Ok(Some(lib)) => {
             let _ = state.watcher.reload(&state.db);
             if needs_rescan {
-                let db = state.db.clone();
-                let paths = state.paths.clone();
-                let probe = state.probe.clone();
-                let events = state.events.clone();
-                let lib_id = lib.id.clone();
-                tokio::spawn(async move {
-                    let res = scanner::scan_library_with_probe(
-                        &db,
-                        &paths,
-                        &lib_id,
-                        Some(&probe),
-                        Some(&events),
-                    )
-                    .await;
-                    match res {
-                        Ok(_) => events.publish(ServerEvent::LibraryUpdated {
-                            library_id: Some(lib_id),
-                        }),
-                        Err(e) => tracing::warn!(library_id = %lib_id, error = %e, "更新媒体库自动扫描刮削失败"),
-                    }
-                });
+                spawn_auto_library_scan(&state, &lib, "update_library");
             }
             Json(lib).into_response()
         }

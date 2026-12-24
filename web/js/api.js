@@ -145,8 +145,13 @@
     }
   }
 
+  let wsManualClose = false;
+  let wsReconnectTimer = null;
+
   function connectWs() {
     if (!state.token || !state.user?.is_admin) return;
+    wsManualClose = false;
+    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
     if (state.ws) { try { state.ws.close(); } catch {} }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/api/admin/ws?X-Emby-Token=${encodeURIComponent(state.token)}`;
@@ -162,10 +167,12 @@
             if (ev.kind === 'alert') {
               state.alertListeners.forEach((fn) => fn(ev));
             } else if (ev.kind === 'job_update' || ev.kind === 'scan_progress') {
-              if (ev.status === 'running') state.activeJobs = Math.max(1, state.activeJobs);
-              else if (ev.status === 'completed' || ev.status === 'failed') state.activeJobs = Math.max(0, state.activeJobs - 1);
-              updateActivityIndicator();
               state.jobListeners.forEach((fn) => fn(ev));
+              if (!state.jobListeners.length) {
+                if (ev.status === 'running') state.activeJobs = Math.max(1, state.activeJobs);
+                else if (ev.status === 'completed' || ev.status === 'failed') state.activeJobs = Math.max(0, state.activeJobs - 1);
+                updateActivityIndicator();
+              }
             } else if (ev.kind === 'library_updated') {
               state.jobListeners.forEach((fn) => fn(ev));
             } else if (ev.kind === 'playback_state' || ev.kind === 'session_terminated') {
@@ -175,7 +182,12 @@
         } catch { /* ignore */ }
       };
       ws.onclose = () => {
-        if (state.ws === ws) state.ws = null;
+        if (state.ws === ws) {
+          state.ws = null;
+          if (!wsManualClose && state.token && state.user?.is_admin) {
+            wsReconnectTimer = setTimeout(connectWs, 3000);
+          }
+        }
       };
       state.ws = ws;
     } catch {
@@ -184,6 +196,8 @@
   }
 
   function disconnectWs() {
+    wsManualClose = true;
+    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
     if (state.ws) {
       try { state.ws.close(); } catch {}
       state.ws = null;
