@@ -374,8 +374,9 @@ async fn scan_single_library_inner(
     let mut processed = 0i64;
     let mut matched = 0i64;
     let mut failed = 0i64;
-    // (tmdb_id, plex_guid)
-    let mut seen_series: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    // series_dir -> (canonical_series_id, tmdb_id, plex_guid)
+    let mut seen_series: HashMap<String, (String, Option<String>, Option<String>)> =
+        HashMap::new();
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
     let mut ignore_cache: HashMap<PathBuf, PlexIgnoreRules> = HashMap::new();
     let existing_fps = db.list_library_file_fingerprints(&lib.id).unwrap_or_default();
@@ -640,6 +641,15 @@ async fn scan_single_library_inner(
         let trashed = db.mark_stale_files_trashed(&lib.id, &started_at)?;
         if trashed > 0 {
             tracing::info!(library = %lib.name, trashed, "已将缺失媒体标记至回收站");
+        }
+    }
+    match db.deduplicate_library_items(&lib.id) {
+        Ok(merged) if merged > 0 => {
+            tracing::info!(library = %lib.name, merged, "已自动合并同库重复影视条目");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(library = %lib.name, error = %e, "自动合并重复影视条目失败");
         }
     }
     Ok((total, processed, matched, failed))

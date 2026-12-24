@@ -58,6 +58,12 @@ async fn main() {
         .with(log_buffer.layer())
         .init();
 
+    match db.deduplicate_all_libraries() {
+        Ok(n) if n > 0 => tracing::info!(merged = n, "启动时已自动合并重复影视条目"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "启动时合并重复影视条目失败"),
+    }
+
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
         .parse()
         .expect("监听地址格式非法");

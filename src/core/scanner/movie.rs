@@ -119,21 +119,6 @@ pub(super) async fn process_movie(
     let dir_str = movie_dir
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let item_key = if let Some(tid) = tmdb_id.as_deref() {
-        format!("movie:{}:tmdb:{}", lib.id, tid)
-    } else if let Some(iid) = imdb_id.as_deref() {
-        format!("movie:{}:imdb:{}", lib.id, iid)
-    } else if let Some(sb) = parsed.stack_base.as_deref() {
-        format!("movie:{}:{}:stack:{}", lib.id, dir_str, sb.to_ascii_lowercase())
-    } else {
-        format!(
-            "movie:{}:{}:{}",
-            lib.id,
-            dir_str,
-            parsed.title.to_ascii_lowercase()
-        )
-    };
-    let item_id = stable_id(&item_key);
 
     let mut col_name = nfo_meta.as_ref().and_then(|n| n.collection_name.clone());
     let col_overview = nfo_meta.as_ref().and_then(|n| n.collection_overview.clone());
@@ -142,6 +127,11 @@ pub(super) async fn process_movie(
         .and_then(|n| n.tmdb_collection_id.clone());
     let mut col_poster_remote: Option<String> = None;
     let mut col_poster_from_plex = false;
+
+    let mut pending_art_source: Option<&'static str> = None;
+    let mut pending_poster: Option<String> = None;
+    let mut pending_backdrop: Option<String> = None;
+    let mut pending_logo: Option<String> = None;
 
     let mut online_filled = false;
     if let Some(pa) = plex_agent {
@@ -229,15 +219,10 @@ pub(super) async fn process_movie(
                     col_poster_remote = tm.collection_poster_path;
                     col_poster_from_plex = true;
                 }
-                pa.cache_images(
-                    &paths.images_dir,
-                    &item_id,
-                    tm.poster_path.as_deref(),
-                    tm.backdrop_path.as_deref(),
-                    tm.logo_path.as_deref(),
-                    &mut image_paths,
-                )
-                .await;
+                pending_art_source = Some("plex");
+                pending_poster = tm.poster_path;
+                pending_backdrop = tm.backdrop_path;
+                pending_logo = tm.logo_path;
             }
         }
     }
@@ -321,15 +306,10 @@ pub(super) async fn process_movie(
                     col_tmdb_id = tm.collection_id;
                     col_poster_remote = tm.collection_poster_path;
                 }
-                client
-                    .cache_images(
-                        &paths.images_dir,
-                        &item_id,
-                        tm.poster_path.as_deref(),
-                        tm.backdrop_path.as_deref(),
-                        &mut image_paths,
-                    )
-                    .await;
+                pending_art_source = Some("tmdb");
+                pending_poster = tm.poster_path;
+                pending_backdrop = tm.backdrop_path;
+                pending_logo = None;
             }
         }
     } else if let Some(pub_client) = public_meta {
@@ -381,18 +361,103 @@ pub(super) async fn process_movie(
                 pub_client
                     .cache_people_avatars(&paths.images_dir, &mut people)
                     .await;
-                pub_client
-                    .cache_images(
-                        &paths.images_dir,
-                        &item_id,
-                        tm.poster_path.as_deref(),
-                        tm.backdrop_path.as_deref(),
-                        &mut image_paths,
-                    )
-                    .await;
+                pending_art_source = Some("public");
+                pending_poster = tm.poster_path;
+                pending_backdrop = tm.backdrop_path;
+                pending_logo = None;
             }
         }
     }
+    }
+
+    // 在线刮削完成、规范 ID 与标题年份确定后再解析统一 item_id，跨目录自动归并为同一入口
+    let matched_existing = db.find_matching_media_item(
+        &lib.id,
+        "Movie",
+        plex_guid.as_deref(),
+        tmdb_id.as_deref(),
+        imdb_id.as_deref(),
+        &title,
+        year,
+    )?;
+    let item_id = if let Some(eid) = matched_existing {
+        eid
+    } else {
+        let norm_title = crate::db::normalize_dedup_title(&title);
+        let item_key = if let Some(pg) = plex_guid.as_deref().filter(|s| !s.trim().is_empty()) {
+            format!("movie:{}:plex:{}", lib.id, pg.trim().to_ascii_lowercase())
+        } else if let Some(tid) = tmdb_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            format!("movie:{}:tmdb:{}", lib.id, tid.trim().to_ascii_lowercase())
+        } else if let Some(iid) = imdb_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            format!("movie:{}:imdb:{}", lib.id, iid.trim().to_ascii_lowercase())
+        } else if let Some(sb) = parsed.stack_base.as_deref() {
+            format!("movie:{}:{}:stack:{}", lib.id, dir_str, sb.to_ascii_lowercase())
+        } else if let Some(y) = year.filter(|_| !norm_title.is_empty()) {
+            format!("movie:{}:title:{}:{}", lib.id, norm_title, y)
+        } else {
+            format!(
+                "movie:{}:{}:{}",
+                lib.id,
+                dir_str,
+                parsed.title.to_ascii_lowercase()
+            )
+        };
+        stable_id(&item_key)
+    };
+
+    let existing_item_imgs = db
+        .get_media_item(&item_id)
+        .ok()
+        .flatten()
+        .map(|it| it.image_paths);
+    let already_has_primary = image_paths.primary.is_some()
+        || existing_item_imgs
+            .as_ref()
+            .and_then(|im| im.primary.as_ref())
+            .is_some();
+    if !already_has_primary {
+        match pending_art_source {
+            Some("plex") => {
+                if let Some(pa) = plex_agent {
+                    pa.cache_images(
+                        &paths.images_dir,
+                        &item_id,
+                        pending_poster.as_deref(),
+                        pending_backdrop.as_deref(),
+                        pending_logo.as_deref(),
+                        &mut image_paths,
+                    )
+                    .await;
+                }
+            }
+            Some("tmdb") => {
+                if let Some(client) = tmdb {
+                    client
+                        .cache_images(
+                            &paths.images_dir,
+                            &item_id,
+                            pending_poster.as_deref(),
+                            pending_backdrop.as_deref(),
+                            &mut image_paths,
+                        )
+                        .await;
+                }
+            }
+            Some("public") => {
+                if let Some(pub_client) = public_meta {
+                    pub_client
+                        .cache_images(
+                            &paths.images_dir,
+                            &item_id,
+                            pending_poster.as_deref(),
+                            pending_backdrop.as_deref(),
+                            &mut image_paths,
+                        )
+                        .await;
+                }
+            }
+            _ => {}
+        }
     }
 
     let is_matched =

@@ -1125,3 +1125,304 @@ async fn file_deletion_and_media_mutations_sync_library_and_emit_events() {
 
     let _ = mov_lib_id;
 }
+
+#[tokio::test]
+async fn scattered_folders_unify_series_and_movies_and_deduplicate_legacy_rows() {
+    let tmp = TempDir::new().unwrap();
+    let tv_dir = tmp.path().join("tv");
+    let movies_dir = tmp.path().join("movies");
+
+    // 1. 同一剧集「谷雨」分散在 4 个不同文件夹（其中 3 个带 tmdb_id，1 个仅带标题+年份；且 E01 双版本）
+    let p1 = tv_dir.join("谷雨.Part1 (2026)");
+    let p2 = tv_dir.join("谷雨.Part2 (2026)");
+    let p3 = tv_dir.join("谷雨.Part3 (2026)");
+    let p4 = tv_dir.join("谷雨.Extra (2026)");
+    for d in [&p1, &p2, &p3, &p4] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let nfo_with_id = r#"<tvshow><title>谷雨</title><year>2026</year><uniqueid type="tmdb">998877</uniqueid></tvshow>"#;
+    let nfo_no_id = r#"<tvshow><title>谷雨</title><year>2026</year></tvshow>"#;
+    fs::write(p1.join("tvshow.nfo"), nfo_with_id).unwrap();
+    fs::write(p2.join("tvshow.nfo"), nfo_with_id).unwrap();
+    fs::write(p3.join("tvshow.nfo"), nfo_with_id).unwrap();
+    fs::write(p4.join("tvshow.nfo"), nfo_no_id).unwrap();
+    fs::write(p1.join("谷雨.S01E01.mp4"), b"ep1-v1").unwrap();
+    fs::write(p1.join("谷雨.S01E02.mp4"), b"ep2").unwrap();
+    fs::write(p2.join("谷雨.S01E03.mp4"), b"ep3").unwrap();
+    fs::write(p2.join("谷雨.S01E01.2160p.mp4"), b"ep1-v2").unwrap();
+    fs::write(p3.join("谷雨.S01E04.mp4"), b"ep4").unwrap();
+    fs::write(p4.join("谷雨.S01E05.mp4"), b"ep5").unwrap();
+
+    // 2. 同一电影分散在 2 个不同文件夹
+    let m_dir_a = movies_dir.join("FolderA").join("Inception (2010)");
+    let m_dir_b = movies_dir.join("FolderB").join("Inception.2010.2160p");
+    fs::create_dir_all(&m_dir_a).unwrap();
+    fs::create_dir_all(&m_dir_b).unwrap();
+    fs::write(m_dir_a.join("Inception.2010.1080p.mp4"), b"mov-1080").unwrap();
+    fs::write(m_dir_b.join("Inception.2010.2160p.mp4"), b"mov-2160").unwrap();
+
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(cfg), Arc::new(paths), db.clone());
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (st, _, tv_lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "电视剧",
+                    "collection_type": "tvshows",
+                    "paths": [tv_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tv_lib_id = tv_lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, mov_lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "电影",
+                    "collection_type": "movies",
+                    "paths": [movies_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mov_lib_id = mov_lib["id"].as_str().unwrap().to_string();
+
+    // 全量扫描
+    let (st, _, _) = send_json(
+        &app,
+        Request::post("/api/admin/scan")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 校验剧集只有一个入口「谷雨」、1 个 Season、5 集、且 E01 聚合了 2 个文件
+    let (st, _, series_res) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={tv_lib_id}&types=Series&limit=50"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let series_items = series_res["items"].as_array().unwrap();
+    assert_eq!(series_items.len(), 1, "分散在 4 个目录的「谷雨」应合并为唯一 Series 入口");
+    let series_id = series_items[0]["id"].as_str().unwrap().to_string();
+
+    let (st, _, season_res) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={tv_lib_id}&types=Season&limit=50"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(season_res["items"].as_array().unwrap().len(), 1, "应仅存在 1 个 Season 1");
+
+    let (st, _, ep_res) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={tv_lib_id}&types=Episode&limit=50"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let eps = ep_res["items"].as_array().unwrap();
+    assert_eq!(eps.len(), 5, "E01..E05 应共 5 条 Episode 记录（双版本 E01 合并）");
+    let e01 = eps
+        .iter()
+        .find(|e| e["episode_number"] == 1)
+        .expect("应存在第 1 集");
+    assert_eq!(e01["file_count"], 2, "不同目录的第 1 集文件应聚合到同一条目");
+
+    // 校验电影只有一个入口「Inception」且包含 2 个文件
+    let (st, _, mov_res) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={mov_lib_id}&types=Movie&limit=50"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let movies = mov_res["items"].as_array().unwrap();
+    assert_eq!(movies.len(), 1, "分散在 2 个目录的 Inception 应合并为唯一 Movie 入口");
+    assert_eq!(movies[0]["file_count"], 2);
+    let movie_id = movies[0]["id"].as_str().unwrap().to_string();
+
+    // 3. 模拟历史遗留重复 Series（直接写入 DB），执行 deduplicate_all_libraries 应自动合并
+    let now = qnap_media_hub::db::now_iso();
+    let legacy_series_id = "legacy-dup-guyu".to_string();
+    let legacy_season_id = "legacy-dup-guyu-s1".to_string();
+    let legacy_ep_id = "legacy-dup-guyu-e6".to_string();
+    let make_item = |id: String, parent_id: Option<String>, sid: Option<String>, itype: &str, title: &str, sn: Option<i32>, en: Option<i32>, tmdb: Option<String>| {
+        qnap_media_hub::db::MediaItemRecord {
+            id,
+            library_id: tv_lib_id.clone(),
+            parent_id,
+            series_id: sid,
+            item_type: itype.to_string(),
+            title: title.to_string(),
+            original_title: None,
+            sort_title: title.to_ascii_lowercase(),
+            year: if itype == "Series" { Some(2026) } else { None },
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: sn,
+            episode_number: en,
+            tmdb_id: tmdb,
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: false,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: Default::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        }
+    };
+    db.upsert_media_item(&make_item(
+        legacy_series_id.clone(),
+        Some(tv_lib_id.clone()),
+        None,
+        "Series",
+        "谷雨",
+        None,
+        None,
+        Some("998877".to_string()),
+    ))
+    .unwrap();
+    db.upsert_media_item(&make_item(
+        legacy_season_id.clone(),
+        Some(legacy_series_id.clone()),
+        Some(legacy_series_id.clone()),
+        "Season",
+        "第 1 季",
+        Some(1),
+        None,
+        None,
+    ))
+    .unwrap();
+    db.upsert_media_item(&make_item(
+        legacy_ep_id.clone(),
+        Some(legacy_season_id),
+        Some(legacy_series_id),
+        "Episode",
+        "第 6 集",
+        Some(1),
+        Some(6),
+        None,
+    ))
+    .unwrap();
+    let merged_cnt = db.deduplicate_all_libraries().unwrap();
+    assert!(merged_cnt >= 1, "历史重复 Series 应被自动合并");
+
+    let (st, _, series_after) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={tv_lib_id}&types=Series&limit=50"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(series_after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(series_after["items"][0]["id"], series_id);
+
+    let (st, _, eps_after) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={tv_lib_id}&types=Episode&limit=50"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(eps_after["items"].as_array().unwrap().len(), 6, "历史重复剧集的 E06 应合并到主剧集下");
+
+    // 4. 手动 Split Apart 后重新扫描，不应被自动再次合并
+    let (st, _, split_res) = send_json(
+        &app,
+        Request::post(format!("/api/admin/media/{movie_id}/split"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(split_res["created"].as_array().unwrap().len(), 1);
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{mov_lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, mov_after_split) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={mov_lib_id}&types=Movie&limit=50"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        mov_after_split["items"].as_array().unwrap().len(),
+        2,
+        "手动拆分 (split_apart) 后的条目重扫后应保持独立，不被自动重新合并"
+    );
+}

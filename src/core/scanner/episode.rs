@@ -24,7 +24,7 @@ pub(super) async fn process_episode(
     tmdb: Option<&TmdbClient>,
     public_meta: Option<&PublicMetadataClient>,
     probe: Option<&ProbeManager>,
-    seen_series: &mut HashMap<String, (Option<String>, Option<String>)>,
+    seen_series: &mut HashMap<String, (String, Option<String>, Option<String>)>,
     season_cache: &mut HashMap<(String, i32), Option<TmdbSeasonMetadata>>,
 ) -> Result<bool, String> {
     let path_str = video_path.to_string_lossy().to_string();
@@ -56,12 +56,12 @@ pub(super) async fn process_episode(
         PlexMatchHints::load_merged(&[&series_dir])
     };
 
-    let series_id = stable_id(&format!("series:{}:{}", lib.id, series_dir.to_string_lossy()));
+    let series_dir_key = series_dir.to_string_lossy().to_string();
     let now = now_iso();
 
-    // 确保 Series 主条目存在并记录其 TMDB ID / Plex GUID（供分季/分集在线刮削使用）
-    let (series_tmdb_id, series_plex_guid): (Option<String>, Option<String>) =
-        if let Some(cached) = seen_series.get(&series_id) {
+    // 确保 Series 主条目存在并解析跨目录统一的规范 series_id（供分季/分集在线刮削与聚合使用）
+    let (series_id, series_tmdb_id, series_plex_guid): (String, Option<String>, Option<String>) =
+        if let Some(cached) = seen_series.get(&series_dir_key) {
             cached.clone()
         } else {
         let show_nfo = if allow_local_assets {
@@ -114,6 +114,10 @@ pub(super) async fn process_episode(
         let mut s_tagline: Option<String> = show_nfo.as_ref().and_then(|n| n.tagline.clone());
         let mut s_content_rating: Option<String> = show_nfo.as_ref().and_then(|n| n.mpaa.clone());
         let mut s_online_filled = false;
+        let mut pending_art_source: Option<&'static str> = None;
+        let mut pending_poster: Option<String> = None;
+        let mut pending_backdrop: Option<String> = None;
+        let mut pending_logo: Option<String> = None;
 
         if let Some(pa) = plex_agent {
             let need_online = s_overview.is_none()
@@ -185,15 +189,10 @@ pub(super) async fn process_episode(
                     }
                     pa.cache_people_avatars(&paths.images_dir, &mut s_people)
                         .await;
-                    pa.cache_images(
-                        &paths.images_dir,
-                        &series_id,
-                        tm.poster_path.as_deref(),
-                        tm.backdrop_path.as_deref(),
-                        tm.logo_path.as_deref(),
-                        &mut s_images,
-                    )
-                    .await;
+                    pending_art_source = Some("plex");
+                    pending_poster = tm.poster_path;
+                    pending_backdrop = tm.backdrop_path;
+                    pending_logo = tm.logo_path;
                 }
             }
         }
@@ -265,15 +264,10 @@ pub(super) async fn process_episode(
                     client
                         .cache_people_avatars(&paths.images_dir, &mut s_people)
                         .await;
-                    client
-                        .cache_images(
-                            &paths.images_dir,
-                            &series_id,
-                            tm.poster_path.as_deref(),
-                            tm.backdrop_path.as_deref(),
-                            &mut s_images,
-                        )
-                        .await;
+                    pending_art_source = Some("tmdb");
+                    pending_poster = tm.poster_path;
+                    pending_backdrop = tm.backdrop_path;
+                    pending_logo = None;
                 }
             }
         } else if let Some(pub_client) = public_meta {
@@ -353,18 +347,96 @@ pub(super) async fn process_episode(
                     pub_client
                         .cache_people_avatars(&paths.images_dir, &mut s_people)
                         .await;
-                    pub_client
-                        .cache_images(
-                            &paths.images_dir,
-                            &series_id,
-                            tm.poster_path.as_deref(),
-                            tm.backdrop_path.as_deref(),
-                            &mut s_images,
-                        )
-                        .await;
+                    pending_art_source = Some("public");
+                    pending_poster = tm.poster_path;
+                    pending_backdrop = tm.backdrop_path;
+                    pending_logo = None;
                 }
             }
         }
+        }
+
+        // 先按外部 ID 或 (规范标题, 年份) 匹配同库已有剧集，确保分散在不同文件夹的同一剧集只有一个入口
+        let matched_series = db.find_matching_media_item(
+            &lib.id,
+            "Series",
+            s_plex_guid.as_deref(),
+            s_tmdb.as_deref(),
+            s_imdb.as_deref(),
+            &s_title,
+            s_year,
+        )?;
+        let series_id = if let Some(existing_id) = matched_series {
+            existing_id
+        } else {
+            let norm_title = crate::db::normalize_dedup_title(&s_title);
+            let s_key = if let Some(pg) = s_plex_guid.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("series:{}:plex:{}", lib.id, pg.trim().to_ascii_lowercase())
+            } else if let Some(tid) = s_tmdb.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("series:{}:tmdb:{}", lib.id, tid.trim().to_ascii_lowercase())
+            } else if let Some(iid) = s_imdb.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("series:{}:imdb:{}", lib.id, iid.trim().to_ascii_lowercase())
+            } else if let Some(y) = s_year.filter(|_| !norm_title.is_empty()) {
+                format!("series:{}:title:{}:{}", lib.id, norm_title, y)
+            } else {
+                format!("series:{}:{}", lib.id, series_dir_key)
+            };
+            stable_id(&s_key)
+        };
+
+        let existing_series_imgs = db
+            .get_media_item(&series_id)
+            .ok()
+            .flatten()
+            .map(|it| it.image_paths);
+        let already_has_primary = s_images.primary.is_some()
+            || existing_series_imgs
+                .as_ref()
+                .and_then(|im| im.primary.as_ref())
+                .is_some();
+        if !already_has_primary {
+            match pending_art_source {
+                Some("plex") => {
+                    if let Some(pa) = plex_agent {
+                        pa.cache_images(
+                            &paths.images_dir,
+                            &series_id,
+                            pending_poster.as_deref(),
+                            pending_backdrop.as_deref(),
+                            pending_logo.as_deref(),
+                            &mut s_images,
+                        )
+                        .await;
+                    }
+                }
+                Some("tmdb") => {
+                    if let Some(client) = tmdb {
+                        client
+                            .cache_images(
+                                &paths.images_dir,
+                                &series_id,
+                                pending_poster.as_deref(),
+                                pending_backdrop.as_deref(),
+                                &mut s_images,
+                            )
+                            .await;
+                    }
+                }
+                Some("public") => {
+                    if let Some(pub_client) = public_meta {
+                        pub_client
+                            .cache_images(
+                                &paths.images_dir,
+                                &series_id,
+                                pending_poster.as_deref(),
+                                pending_backdrop.as_deref(),
+                                &mut s_images,
+                            )
+                            .await;
+                    }
+                }
+                _ => {}
+            }
         }
 
         db.upsert_media_item(&MediaItemRecord {
@@ -401,8 +473,11 @@ pub(super) async fn process_episode(
             updated_at: now.clone(),
         })?;
 
-        seen_series.insert(series_id.clone(), (s_tmdb.clone(), s_plex_guid.clone()));
-        (s_tmdb, s_plex_guid)
+        seen_series.insert(
+            series_dir_key,
+            (series_id.clone(), s_tmdb.clone(), s_plex_guid.clone()),
+        );
+        (series_id, s_tmdb, s_plex_guid)
     };
 
     let ep_nfo = if allow_local_assets {
@@ -565,7 +640,15 @@ pub(super) async fn process_episode(
         updated_at: now.clone(),
     })?;
 
-    let ep_id = stable_id(&format!("ep:{path_str}"));
+    let ep_id = if ep_num > 0 {
+        if let Some(existing_ep_id) = db.find_episode_by_number(&series_id, season_num, ep_num)? {
+            existing_ep_id
+        } else {
+            stable_id(&format!("ep:{series_id}:{season_num}:{ep_num}"))
+        }
+    } else {
+        stable_id(&format!("ep:{path_str}"))
+    };
     let mut ep_images = nfo::discover_episode_images(video_path);
     if season_from_plex {
         if let (Some(pa), Some(tep)) = (plex_agent, matched_tmdb_ep) {

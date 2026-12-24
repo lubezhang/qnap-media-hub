@@ -19,6 +19,610 @@ fn fts5_escape_phrase(raw: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+pub fn normalize_dedup_title(title: &str) -> String {
+    title
+        .trim()
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '·' | ':'
+                        | '：'
+                        | '-'
+                        | '_'
+                        | '.'
+                        | ','
+                        | '，'
+                        | '、'
+                        | '!'
+                        | '！'
+                        | '?'
+                        | '？'
+                        | '/'
+                        | '\\'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '['
+                        | ']'
+                        | '【'
+                        | '】'
+                        | '\''
+                        | '"'
+                )
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn clean_opt_id(v: Option<&str>) -> Option<String> {
+    v.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_split_apart(item: &MediaItemRecord) -> bool {
+    item.item_prefs
+        .get("split_apart")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn has_conflicting_ids(
+    a_plex: Option<&str>,
+    a_tmdb: Option<&str>,
+    a_imdb: Option<&str>,
+    b_plex: Option<&str>,
+    b_tmdb: Option<&str>,
+    b_imdb: Option<&str>,
+) -> bool {
+    if let (Some(ap), Some(bp)) = (clean_opt_id(a_plex), clean_opt_id(b_plex)) {
+        if ap != bp {
+            return true;
+        }
+    }
+    if let (Some(at), Some(bt)) = (clean_opt_id(a_tmdb), clean_opt_id(b_tmdb)) {
+        if at != bt {
+            return true;
+        }
+    }
+    if let (Some(ai), Some(bi)) = (clean_opt_id(a_imdb), clean_opt_id(b_imdb)) {
+        if ai != bi {
+            return true;
+        }
+    }
+    false
+}
+
+fn candidate_matches_work(
+    item: &MediaItemRecord,
+    plex_guid: Option<&str>,
+    tmdb_id: Option<&str>,
+    imdb_id: Option<&str>,
+    title: &str,
+    year: Option<i32>,
+) -> bool {
+    if is_split_apart(item) {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (clean_opt_id(item.plex_guid.as_deref()), clean_opt_id(plex_guid)) {
+        if a == b {
+            return true;
+        }
+    }
+    if let (Some(a), Some(b)) = (clean_opt_id(item.tmdb_id.as_deref()), clean_opt_id(tmdb_id)) {
+        if a == b {
+            return true;
+        }
+    }
+    if let (Some(a), Some(b)) = (clean_opt_id(item.imdb_id.as_deref()), clean_opt_id(imdb_id)) {
+        if a == b {
+            return true;
+        }
+    }
+    if has_conflicting_ids(
+        item.plex_guid.as_deref(),
+        item.tmdb_id.as_deref(),
+        item.imdb_id.as_deref(),
+        plex_guid,
+        tmdb_id,
+        imdb_id,
+    ) {
+        return false;
+    }
+    if year.is_some() && item.year == year {
+        let na = normalize_dedup_title(&item.title);
+        let nb = normalize_dedup_title(title);
+        if !na.is_empty() && na == nb {
+            return true;
+        }
+    }
+    false
+}
+
+fn items_represent_same_work(a: &MediaItemRecord, b: &MediaItemRecord) -> bool {
+    if is_split_apart(a) || is_split_apart(b) {
+        return false;
+    }
+    candidate_matches_work(
+        a,
+        b.plex_guid.as_deref(),
+        b.tmdb_id.as_deref(),
+        b.imdb_id.as_deref(),
+        &b.title,
+        b.year,
+    )
+}
+
+fn item_quality_score(item: &MediaItemRecord) -> usize {
+    let mut score = 0usize;
+    if item.plex_guid.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        score += 4;
+    }
+    if item.tmdb_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        score += 3;
+    }
+    if item.imdb_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        score += 3;
+    }
+    if item.image_paths.primary.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        score += 4;
+    }
+    if item.image_paths.backdrop.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        score += 2;
+    }
+    if item.overview.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        score += 2;
+    }
+    if !item.people.is_empty() {
+        score += 2;
+    }
+    if !item.genres.is_empty() {
+        score += 1;
+    }
+    if item.rating.is_some() {
+        score += 1;
+    }
+    score
+}
+
+fn migrate_item_references(
+    conn: &rusqlite::Connection,
+    primary_id: &str,
+    dup_id: &str,
+) -> Result<(), String> {
+    if primary_id == dup_id {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE media_files SET item_id = ?1 WHERE item_id = ?2",
+        params![primary_id, dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO user_item_data (user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+         SELECT user_id, ?1, position_ticks, played, play_count, is_favorite, last_played_at, updated_at
+         FROM user_item_data WHERE item_id = ?2
+         ON CONFLICT(user_id, item_id) DO UPDATE SET
+            position_ticks = MAX(user_item_data.position_ticks, excluded.position_ticks),
+            played = MAX(user_item_data.played, excluded.played),
+            play_count = MAX(user_item_data.play_count, excluded.play_count),
+            is_favorite = MAX(user_item_data.is_favorite, excluded.is_favorite),
+            last_played_at = CASE
+                WHEN excluded.last_played_at IS NULL THEN user_item_data.last_played_at
+                WHEN user_item_data.last_played_at IS NULL THEN excluded.last_played_at
+                WHEN excluded.last_played_at > user_item_data.last_played_at THEN excluded.last_played_at
+                ELSE user_item_data.last_played_at
+            END,
+            updated_at = MAX(user_item_data.updated_at, excluded.updated_at)",
+        params![primary_id, dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM user_item_data WHERE item_id = ?1",
+        params![dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR IGNORE INTO collection_items (collection_id, item_id, sort_order)
+         SELECT collection_id, ?1, sort_order FROM collection_items WHERE item_id = ?2",
+        params![primary_id, dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM collection_items WHERE item_id = ?1",
+        params![dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM playlist_items WHERE item_id = ?2 AND playlist_id IN (SELECT playlist_id FROM playlist_items WHERE item_id = ?1)",
+        params![primary_id, dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE playlist_items SET item_id = ?1 WHERE item_id = ?2",
+        params![primary_id, dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE playback_history SET item_id = ?1 WHERE item_id = ?2",
+        params![primary_id, dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn backfill_primary_metadata(
+    conn: &rusqlite::Connection,
+    primary: &mut MediaItemRecord,
+    dup: &MediaItemRecord,
+) -> Result<(), String> {
+    if primary.metadata_locked {
+        return Ok(());
+    }
+    let mut changed = false;
+    if primary.original_title.is_none() && dup.original_title.is_some() {
+        primary.original_title = dup.original_title.clone();
+        changed = true;
+    }
+    if primary.year.is_none() && dup.year.is_some() {
+        primary.year = dup.year;
+        changed = true;
+    }
+    if primary.overview.as_deref().unwrap_or("").trim().is_empty()
+        && dup.overview.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        primary.overview = dup.overview.clone();
+        changed = true;
+    }
+    if primary.premiere_date.is_none() && dup.premiere_date.is_some() {
+        primary.premiere_date = dup.premiere_date.clone();
+        changed = true;
+    }
+    if primary.runtime_ticks.is_none() && dup.runtime_ticks.is_some() {
+        primary.runtime_ticks = dup.runtime_ticks;
+        changed = true;
+    }
+    if primary.rating.is_none() && dup.rating.is_some() {
+        primary.rating = dup.rating;
+        changed = true;
+    }
+    if primary.tmdb_id.is_none() && dup.tmdb_id.is_some() {
+        primary.tmdb_id = dup.tmdb_id.clone();
+        changed = true;
+    }
+    if primary.imdb_id.is_none() && dup.imdb_id.is_some() {
+        primary.imdb_id = dup.imdb_id.clone();
+        changed = true;
+    }
+    if primary.plex_guid.is_none() && dup.plex_guid.is_some() {
+        primary.plex_guid = dup.plex_guid.clone();
+        changed = true;
+    }
+    if primary.tagline.is_none() && dup.tagline.is_some() {
+        primary.tagline = dup.tagline.clone();
+        changed = true;
+    }
+    if primary.content_rating.is_none() && dup.content_rating.is_some() {
+        primary.content_rating = dup.content_rating.clone();
+        changed = true;
+    }
+    if primary.genres.is_empty() && !dup.genres.is_empty() {
+        primary.genres = dup.genres.clone();
+        changed = true;
+    }
+    if primary.people.is_empty() && !dup.people.is_empty() {
+        primary.people = dup.people.clone();
+        changed = true;
+    }
+    if primary.studios.is_empty() && !dup.studios.is_empty() {
+        primary.studios = dup.studios.clone();
+        changed = true;
+    }
+    if primary.image_paths.primary.is_none() && dup.image_paths.primary.is_some() {
+        primary.image_paths.primary = dup.image_paths.primary.clone();
+        changed = true;
+    }
+    if primary.image_paths.backdrop.is_none() && dup.image_paths.backdrop.is_some() {
+        primary.image_paths.backdrop = dup.image_paths.backdrop.clone();
+        changed = true;
+    }
+    if primary.image_paths.logo.is_none() && dup.image_paths.logo.is_some() {
+        primary.image_paths.logo = dup.image_paths.logo.clone();
+        changed = true;
+    }
+    if primary.image_paths.thumb.is_none() && dup.image_paths.thumb.is_some() {
+        primary.image_paths.thumb = dup.image_paths.thumb.clone();
+        changed = true;
+    }
+    if changed {
+        let genres_json = serde_json::to_string(&primary.genres).unwrap_or_else(|_| "[]".into());
+        let people_json = serde_json::to_string(&primary.people).unwrap_or_else(|_| "[]".into());
+        let studios_json = serde_json::to_string(&primary.studios).unwrap_or_else(|_| "[]".into());
+        let image_paths_json =
+            serde_json::to_string(&primary.image_paths).unwrap_or_else(|_| "{}".into());
+        conn.execute(
+            "UPDATE media_items SET
+                original_title = ?1, year = ?2, overview = ?3, premiere_date = ?4,
+                runtime_ticks = ?5, rating = ?6, tmdb_id = ?7, imdb_id = ?8, plex_guid = ?9,
+                tagline = ?10, content_rating = ?11, genres_json = ?12, people_json = ?13,
+                studios_json = ?14, image_paths_json = ?15, updated_at = ?16
+             WHERE id = ?17",
+            params![
+                primary.original_title,
+                primary.year,
+                primary.overview,
+                primary.premiere_date,
+                primary.runtime_ticks,
+                primary.rating,
+                primary.tmdb_id,
+                primary.imdb_id,
+                primary.plex_guid,
+                primary.tagline,
+                primary.content_rating,
+                genres_json,
+                people_json,
+                studios_json,
+                image_paths_json,
+                now_iso(),
+                primary.id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn merge_series_into_conn(
+    conn: &rusqlite::Connection,
+    primary_id: &str,
+    dup_id: &str,
+) -> Result<(), String> {
+    if primary_id == dup_id {
+        return Ok(());
+    }
+    let mut primary_seasons: HashMap<i32, String> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(season_number, 1) FROM media_items
+                 WHERE parent_id = ?1 AND item_type = 'Season'
+                 ORDER BY metadata_locked DESC, date_added ASC, id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![primary_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            primary_seasons.entry(row.1).or_insert(row.0);
+        }
+    }
+    let dup_seasons: Vec<(String, i32)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(season_number, 1) FROM media_items
+                 WHERE parent_id = ?1 AND item_type = 'Season'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![dup_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for (dup_season_id, season_num) in dup_seasons {
+        if let Some(pri_season_id) = primary_seasons.get(&season_num).cloned() {
+            conn.execute(
+                "UPDATE media_items SET parent_id = ?1, series_id = ?2
+                 WHERE parent_id = ?3 AND item_type = 'Episode'",
+                params![pri_season_id, primary_id, dup_season_id],
+            )
+            .map_err(|e| e.to_string())?;
+            migrate_item_references(conn, &pri_season_id, &dup_season_id)?;
+            conn.execute("DELETE FROM media_items WHERE id = ?1", params![dup_season_id])
+                .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE media_items SET parent_id = ?1, series_id = ?1 WHERE id = ?2",
+                params![primary_id, dup_season_id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE media_items SET series_id = ?1 WHERE parent_id = ?2 AND item_type = 'Episode'",
+                params![primary_id, dup_season_id],
+            )
+            .map_err(|e| e.to_string())?;
+            primary_seasons.insert(season_num, dup_season_id);
+        }
+    }
+    conn.execute(
+        "UPDATE media_items SET series_id = ?1 WHERE series_id = ?2 AND item_type = 'Episode'",
+        params![primary_id, dup_id],
+    )
+    .map_err(|e| e.to_string())?;
+    migrate_item_references(conn, primary_id, dup_id)?;
+    conn.execute("DELETE FROM media_items WHERE id = ?1", params![dup_id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn deduplicate_seasons_and_episodes_conn(
+    conn: &rusqlite::Connection,
+    library_id: &str,
+    only_series_id: Option<&str>,
+) -> Result<usize, String> {
+    let mut merged = 0usize;
+    let series_ids: Vec<String> = if let Some(sid) = only_series_id {
+        vec![sid.to_string()]
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM media_items
+                 WHERE library_id = ?1 AND item_type = 'Series' AND trashed_at IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![library_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    for sid in series_ids {
+        // 1. 合并同一剧集下重复 Season
+        let seasons: Vec<MediaItemRecord> = {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                     WHERE parent_id = ?1 AND item_type = 'Season' AND trashed_at IS NULL
+                     ORDER BY metadata_locked DESC, date_added ASC, id ASC"
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![sid], row_to_media_item)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut seasons_by_num: HashMap<i32, Vec<MediaItemRecord>> = HashMap::new();
+        for s in seasons {
+            seasons_by_num
+                .entry(s.season_number.unwrap_or(1))
+                .or_default()
+                .push(s);
+        }
+        for (_, mut group) in seasons_by_num {
+            if group.len() < 2 {
+                continue;
+            }
+            group.sort_by(|a, b| {
+                b.metadata_locked
+                    .cmp(&a.metadata_locked)
+                    .then_with(|| item_quality_score(b).cmp(&item_quality_score(a)))
+                    .then_with(|| a.date_added.cmp(&b.date_added))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut primary = group.remove(0);
+            for dup in group {
+                let _ = backfill_primary_metadata(conn, &mut primary, &dup);
+                conn.execute(
+                    "UPDATE media_items SET parent_id = ?1, series_id = ?2
+                     WHERE parent_id = ?3 AND item_type = 'Episode'",
+                    params![primary.id, sid, dup.id],
+                )
+                .map_err(|e| e.to_string())?;
+                migrate_item_references(conn, &primary.id, &dup.id)?;
+                conn.execute("DELETE FROM media_items WHERE id = ?1", params![dup.id])
+                    .map_err(|e| e.to_string())?;
+                merged += 1;
+            }
+        }
+
+        // 2. 合并同一剧集下 (season_number, episode_number) 相同的重复单集
+        let eps: Vec<MediaItemRecord> = {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                     WHERE series_id = ?1 AND item_type = 'Episode' AND trashed_at IS NULL
+                     ORDER BY metadata_locked DESC, date_added ASC, id ASC"
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![sid], row_to_media_item)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut eps_by_num: HashMap<(i32, i32), Vec<MediaItemRecord>> = HashMap::new();
+        for ep in eps {
+            if is_split_apart(&ep) {
+                continue;
+            }
+            let sn = ep.season_number.unwrap_or(1);
+            let en = ep.episode_number.unwrap_or(0);
+            if en > 0 {
+                eps_by_num.entry((sn, en)).or_default().push(ep);
+            }
+        }
+        for (_, mut group) in eps_by_num {
+            if group.len() < 2 {
+                continue;
+            }
+            group.sort_by(|a, b| {
+                b.metadata_locked
+                    .cmp(&a.metadata_locked)
+                    .then_with(|| item_quality_score(b).cmp(&item_quality_score(a)))
+                    .then_with(|| a.date_added.cmp(&b.date_added))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut primary = group.remove(0);
+            for dup in group {
+                let _ = backfill_primary_metadata(conn, &mut primary, &dup);
+                migrate_item_references(conn, &primary.id, &dup.id)?;
+                conn.execute("DELETE FROM media_items WHERE id = ?1", params![dup.id])
+                    .map_err(|e| e.to_string())?;
+                merged += 1;
+            }
+        }
+    }
+    Ok(merged)
+}
+
+fn cluster_same_work(items: &[MediaItemRecord]) -> Vec<Vec<usize>> {
+    let n = items.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if !items_represent_same_work(&items[i], &items[j]) {
+                continue;
+            }
+            let ri = find(&mut parent, i);
+            let rj = find(&mut parent, j);
+            if ri == rj {
+                continue;
+            }
+            // 防止跨集群传递合并导致两个外部 ID 冲突的不同作品误合并
+            let conflict = (0..n).any(|a| {
+                if find(&mut parent, a) != ri {
+                    return false;
+                }
+                (0..n).any(|b| {
+                    find(&mut parent, b) == rj
+                        && has_conflicting_ids(
+                            items[a].plex_guid.as_deref(),
+                            items[a].tmdb_id.as_deref(),
+                            items[a].imdb_id.as_deref(),
+                            items[b].plex_guid.as_deref(),
+                            items[b].tmdb_id.as_deref(),
+                            items[b].imdb_id.as_deref(),
+                        )
+                })
+            });
+            if !conflict {
+                parent[rj] = ri;
+            }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    groups.into_values().filter(|g| g.len() > 1).collect()
+}
+
 impl Database {
     pub fn upsert_media_item(&self, item: &MediaItemRecord) -> Result<(), String> {
         let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
@@ -63,10 +667,10 @@ impl Database {
                 tmdb_id = CASE WHEN media_items.metadata_locked = 1 THEN media_items.tmdb_id ELSE COALESCE(excluded.tmdb_id, media_items.tmdb_id) END,
                 imdb_id = CASE WHEN media_items.metadata_locked = 1 THEN media_items.imdb_id ELSE COALESCE(excluded.imdb_id, media_items.imdb_id) END,
                 plex_guid = CASE WHEN media_items.metadata_locked = 1 THEN media_items.plex_guid ELSE COALESCE(excluded.plex_guid, media_items.plex_guid) END,
-                genres_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"genres\"') > 0 THEN media_items.genres_json ELSE excluded.genres_json END,
-                people_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"people\"') > 0 THEN media_items.people_json ELSE excluded.people_json END,
-                studios_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"studios\"') > 0 THEN media_items.studios_json ELSE excluded.studios_json END,
-                image_paths_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"poster\"') > 0 OR instr(media_items.locked_fields_json, '\"backdrop\"') > 0 THEN media_items.image_paths_json ELSE excluded.image_paths_json END,
+                genres_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"genres\"') > 0 THEN media_items.genres_json WHEN excluded.genres_json = '[]' THEN media_items.genres_json ELSE excluded.genres_json END,
+                people_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"people\"') > 0 THEN media_items.people_json WHEN excluded.people_json = '[]' THEN media_items.people_json ELSE excluded.people_json END,
+                studios_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"studios\"') > 0 THEN media_items.studios_json WHEN excluded.studios_json = '[]' THEN media_items.studios_json ELSE excluded.studios_json END,
+                image_paths_json = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"poster\"') > 0 OR instr(media_items.locked_fields_json, '\"backdrop\"') > 0 THEN media_items.image_paths_json WHEN excluded.image_paths_json = '{}' THEN media_items.image_paths_json ELSE excluded.image_paths_json END,
                 tagline = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"tagline\"') > 0 THEN media_items.tagline ELSE COALESCE(excluded.tagline, media_items.tagline) END,
                 content_rating = CASE WHEN media_items.metadata_locked = 1 OR instr(media_items.locked_fields_json, '\"content_rating\"') > 0 THEN media_items.content_rating ELSE COALESCE(excluded.content_rating, media_items.content_rating) END,
                 trashed_at = NULL,
@@ -956,8 +1560,14 @@ impl Database {
         let locked_fields_json =
             serde_json::to_string(&orig.locked_fields).unwrap_or_else(|_| "[]".into());
         let labels_json = serde_json::to_string(&orig.labels).unwrap_or_else(|_| "[]".into());
+        let mut split_prefs = orig.item_prefs.clone();
+        if let Some(obj) = split_prefs.as_object_mut() {
+            obj.insert("split_apart".to_string(), serde_json::json!(true));
+        } else {
+            split_prefs = serde_json::json!({ "split_apart": true });
+        }
         let item_prefs_json =
-            serde_json::to_string(&orig.item_prefs).unwrap_or_else(|_| "{}".into());
+            serde_json::to_string(&split_prefs).unwrap_or_else(|_| "{\"split_apart\":true}".into());
         for f in files.iter().skip(1) {
             let new_id = stable_id(&format!("split:{}:{}", f.id, uuid::Uuid::new_v4()));
             let suffix = f
@@ -1023,6 +1633,7 @@ impl Database {
             rec.id = new_id;
             rec.title = new_title.clone();
             rec.sort_title = new_title.to_ascii_lowercase();
+            rec.item_prefs = split_prefs.clone();
             rec.date_added = now.clone();
             rec.updated_at = now.clone();
             created.push(rec);
@@ -1030,16 +1641,202 @@ impl Database {
         Ok(created)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_matching_media_item(
+        &self,
+        library_id: &str,
+        item_type: &str,
+        plex_guid: Option<&str>,
+        tmdb_id: Option<&str>,
+        imdb_id: Option<&str>,
+        title: &str,
+        year: Option<i32>,
+    ) -> Result<Option<String>, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                 WHERE library_id = ?1 AND item_type = ?2 AND trashed_at IS NULL"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![library_id, item_type], row_to_media_item)
+            .map_err(|e| e.to_string())?;
+        let mut matches: Vec<MediaItemRecord> = Vec::new();
+        for item in rows.flatten() {
+            if candidate_matches_work(&item, plex_guid, tmdb_id, imdb_id, title, year) {
+                matches.push(item);
+            }
+        }
+        matches.sort_by(|a, b| {
+            b.metadata_locked
+                .cmp(&a.metadata_locked)
+                .then_with(|| item_quality_score(b).cmp(&item_quality_score(a)))
+                .then_with(|| a.date_added.cmp(&b.date_added))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(matches.into_iter().next().map(|it| it.id))
+    }
+
+    pub fn find_episode_by_number(
+        &self,
+        series_id: &str,
+        season_number: i32,
+        episode_number: i32,
+    ) -> Result<Option<String>, String> {
+        if episode_number <= 0 {
+            return Ok(None);
+        }
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                 WHERE series_id = ?1 AND item_type = 'Episode'
+                   AND season_number = ?2 AND episode_number = ?3
+                   AND trashed_at IS NULL
+                 ORDER BY metadata_locked DESC, date_added ASC, id ASC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![series_id, season_number, episode_number],
+                row_to_media_item,
+            )
+            .map_err(|e| e.to_string())?;
+        for ep in rows.flatten() {
+            if !is_split_apart(&ep) {
+                return Ok(Some(ep.id));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn deduplicate_library_items(&self, library_id: &str) -> Result<usize, String> {
+        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut merged = 0usize;
+
+        // 1. 合并同一媒体库内的重复 Series
+        let series_list: Vec<MediaItemRecord> = {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                     WHERE library_id = ?1 AND item_type = 'Series' AND trashed_at IS NULL"
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![library_id], row_to_media_item)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        if series_list.len() > 1 {
+            let mut ep_counts: HashMap<String, i64> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT series_id, COUNT(*) FROM media_items
+                         WHERE library_id = ?1 AND item_type = 'Episode' AND trashed_at IS NULL AND series_id IS NOT NULL
+                         GROUP BY series_id",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![library_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows.flatten() {
+                    ep_counts.insert(row.0, row.1);
+                }
+            }
+            for mut idxs in cluster_same_work(&series_list) {
+                idxs.sort_by(|&a, &b| {
+                    let ia = &series_list[a];
+                    let ib = &series_list[b];
+                    ib.metadata_locked
+                        .cmp(&ia.metadata_locked)
+                        .then_with(|| item_quality_score(ib).cmp(&item_quality_score(ia)))
+                        .then_with(|| {
+                            ep_counts
+                                .get(&ib.id)
+                                .copied()
+                                .unwrap_or(0)
+                                .cmp(&ep_counts.get(&ia.id).copied().unwrap_or(0))
+                        })
+                        .then_with(|| ia.date_added.cmp(&ib.date_added))
+                        .then_with(|| ia.id.cmp(&ib.id))
+                });
+                let mut primary = series_list[idxs[0]].clone();
+                for &dup_idx in &idxs[1..] {
+                    let dup = &series_list[dup_idx];
+                    let _ = backfill_primary_metadata(&conn, &mut primary, dup);
+                    merge_series_into_conn(&conn, &primary.id, &dup.id)?;
+                    merged += 1;
+                }
+            }
+        }
+
+        // 2. 合并同一剧集下重复 Season 与重复 Episode
+        merged += deduplicate_seasons_and_episodes_conn(&conn, library_id, None)?;
+
+        // 3. 合并同一媒体库内的重复 Movie
+        let movies_list: Vec<MediaItemRecord> = {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                     WHERE library_id = ?1 AND item_type = 'Movie' AND trashed_at IS NULL"
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![library_id], row_to_media_item)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        if movies_list.len() > 1 {
+            for mut idxs in cluster_same_work(&movies_list) {
+                idxs.sort_by(|&a, &b| {
+                    let ia = &movies_list[a];
+                    let ib = &movies_list[b];
+                    ib.metadata_locked
+                        .cmp(&ia.metadata_locked)
+                        .then_with(|| item_quality_score(ib).cmp(&item_quality_score(ia)))
+                        .then_with(|| ia.date_added.cmp(&ib.date_added))
+                        .then_with(|| ia.id.cmp(&ib.id))
+                });
+                let mut primary = movies_list[idxs[0]].clone();
+                for &dup_idx in &idxs[1..] {
+                    let dup = &movies_list[dup_idx];
+                    let _ = backfill_primary_metadata(&conn, &mut primary, dup);
+                    migrate_item_references(&conn, &primary.id, &dup.id)?;
+                    conn.execute("DELETE FROM media_items WHERE id = ?1", params![dup.id])
+                        .map_err(|e| e.to_string())?;
+                    merged += 1;
+                }
+            }
+        }
+
+        Ok(merged)
+    }
+
+    pub fn deduplicate_all_libraries(&self) -> Result<usize, String> {
+        let libs = self.list_libraries()?;
+        let mut total = 0usize;
+        for lib in libs {
+            total += self.deduplicate_library_items(&lib.id)?;
+        }
+        Ok(total)
+    }
+
     pub fn merge_media_items(
         &self,
         primary_id: &str,
         source_ids: &[String],
     ) -> Result<MediaItemRecord, String> {
-        let Some(primary) = self.get_media_item(primary_id)? else {
+        let Some(mut primary) = self.get_media_item(primary_id)? else {
             return Err("主媒体条目不存在".to_string());
         };
-        if primary.item_type != "Movie" && primary.item_type != "Episode" {
-            return Err("仅支持合并电影或单集条目".to_string());
+        if !matches!(primary.item_type.as_str(), "Movie" | "Episode" | "Series") {
+            return Err("仅支持合并电影、剧集或单集条目".to_string());
         }
         let targets: Vec<String> = source_ids
             .iter()
@@ -1049,6 +1846,7 @@ impl Database {
         if targets.is_empty() {
             return Err("请至少选择另一个要合并的条目".to_string());
         }
+        let mut srcs = Vec::new();
         for sid in &targets {
             let Some(src) = self.get_media_item(sid)? else {
                 return Err(format!("待合并条目不存在: {sid}"));
@@ -1056,22 +1854,25 @@ impl Database {
             if src.library_id != primary.library_id || src.item_type != primary.item_type {
                 return Err("只能合并同一媒体库且类型相同的条目".to_string());
             }
+            srcs.push(src);
         }
         let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
-        for sid in &targets {
-            conn.execute(
-                "UPDATE media_files SET item_id = ?1 WHERE item_id = ?2",
-                params![primary_id, sid],
-            )
-            .map_err(|e| e.to_string())?;
-            conn.execute(
-                "INSERT OR IGNORE INTO collection_items (collection_id, item_id, sort_order)
-                 SELECT collection_id, ?1, sort_order FROM collection_items WHERE item_id = ?2",
-                params![primary_id, sid],
-            )
-            .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM media_items WHERE id = ?1", params![sid])
-                .map_err(|e| e.to_string())?;
+        for src in &srcs {
+            let _ = backfill_primary_metadata(&conn, &mut primary, src);
+            if primary.item_type == "Series" {
+                merge_series_into_conn(&conn, primary_id, &src.id)?;
+            } else {
+                migrate_item_references(&conn, primary_id, &src.id)?;
+                conn.execute("DELETE FROM media_items WHERE id = ?1", params![src.id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if primary.item_type == "Series" {
+            let _ = deduplicate_seasons_and_episodes_conn(
+                &conn,
+                &primary.library_id,
+                Some(primary_id),
+            )?;
         }
         drop(conn);
         self.get_media_item(primary_id)?
