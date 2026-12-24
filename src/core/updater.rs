@@ -28,6 +28,7 @@ pub const BUILD_GIT_SHA: &str = match option_env!("QNAP_MEDIA_HUB_GIT_SHA") {
 
 const GITHUB_API_DEFAULT: &str = "https://api.github.com";
 const UPDATER_UA: &str = "QnapMediaHub-Updater/1.0";
+pub const MAX_UPLOAD_QPKG_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QtsEnvInfo {
@@ -56,6 +57,8 @@ pub struct VerifiedPackage {
     pub size: u64,
     pub sha256: String,
     pub qpkg_checksum: String,
+    pub qpkg_name: Option<String>,
+    pub qpkg_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,11 +367,100 @@ pub fn verify_qpkg_file(
         ));
     }
 
+    let raw_name = String::from_utf8_lossy(&tail[60..80]).trim().to_string();
+    let qpkg_name = if raw_name.is_empty() {
+        None
+    } else {
+        Some(raw_name)
+    };
+    let raw_ver = String::from_utf8_lossy(&tail[80..90]).trim().to_string();
+    let qpkg_version = if !raw_ver.is_empty()
+        && raw_ver.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && raw_ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        Some(raw_ver)
+    } else {
+        None
+    };
+
     Ok(VerifiedPackage {
         size: actual_size,
         sha256: sha256_hex,
         qpkg_checksum: actual_checksum,
+        qpkg_name,
+        qpkg_version,
     })
+}
+
+pub fn validate_uploaded_qpkg_metadata(
+    filename: &str,
+    verified: &VerifiedPackage,
+    current_ver: &str,
+    allow_downgrade: bool,
+) -> Result<(String, &'static str), String> {
+    let lower = filename.to_ascii_lowercase();
+    let bad_arch = ["_x86_64", "_amd64", "_x86", "_arm-x41", "_arm-x31", "_arm-x19"]
+        .iter()
+        .any(|pat| lower.contains(pat));
+    if bad_arch && !lower.contains("arm_64") && !lower.contains("aarch64") {
+        return Err("更新包架构不兼容：当前仅支持 QNAP ARM64 (arm_64) 插件包".to_string());
+    }
+
+    if let Some(ref name) = verified.qpkg_name {
+        if !name.eq_ignore_ascii_case("QnapMediaHub") {
+            return Err(format!("更新包不属于 QnapMediaHub（包内标识：{name}）"));
+        }
+    }
+
+    let fname_ver = parse_qpkg_version_from_filename(filename);
+    let footer_ver = verified.qpkg_version.as_deref();
+    let pkg_ver = match (footer_ver, fname_ver.as_deref()) {
+        (Some(fv), Some(nv)) => {
+            let consistent = compare_versions(fv, nv) == Ordering::Equal || nv.starts_with(fv);
+            if !consistent {
+                return Err(format!(
+                    "更新包文件名版本（v{nv}）与包内声明版本（v{fv}）不一致，已拒绝安装"
+                ));
+            }
+            if nv.starts_with(fv) && nv.len() > fv.len() {
+                nv.to_string()
+            } else {
+                fv.to_string()
+            }
+        }
+        (Some(fv), None) => fv.to_string(),
+        (None, Some(nv)) => nv.to_string(),
+        (None, None) => {
+            return Err(
+                "无法从更新包识别版本号，请上传标准命名的 QnapMediaHub_<版本>_arm_64.qpkg 文件"
+                    .to_string(),
+            );
+        }
+    };
+
+    match compare_versions(&pkg_ver, current_ver) {
+        Ordering::Greater => Ok((pkg_ver, "upgrade")),
+        Ordering::Equal => {
+            if allow_downgrade {
+                Ok((pkg_ver, "same"))
+            } else {
+                Err(format!(
+                    "上传的更新包版本 v{pkg_ver} 与当前运行版本 v{current_ver} 相同，无需重复安装（如需覆盖安装请勾选允许同版本/降级安装）"
+                ))
+            }
+        }
+        Ordering::Less => {
+            if allow_downgrade {
+                Ok((pkg_ver, "downgrade"))
+            } else {
+                Err(format!(
+                    "上传的更新包版本 v{pkg_ver} 低于当前运行版本 v{current_ver}，已拦截降级安装（如需强制降级请勾选允许同版本/降级安装）"
+                ))
+            }
+        }
+    }
 }
 
 pub fn detect_qts_environment() -> QtsEnvInfo {
@@ -1213,6 +1305,199 @@ impl UpdaterManager {
         Ok(self.get_status(db, paths))
     }
 
+    pub fn try_begin_manual_upload(
+        &self,
+        paths: &AppPaths,
+        filename: &str,
+    ) -> Result<PathBuf, String> {
+        if !is_safe_update_filename(filename) {
+            return Err(format!(
+                "更新包文件名非法：{filename}（仅支持安全命名的 .qpkg 文件）"
+            ));
+        }
+        if self
+            .busy
+            .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_err()
+        {
+            return Err("已有更新任务正在进行中，请稍候".to_string());
+        }
+        let upd_dir = updates_dir(paths);
+        if let Err(e) = fs::create_dir_all(&upd_dir) {
+            self.busy.store(false, AtomicOrdering::SeqCst);
+            return Err(format!("创建临时更新目录失败: {e}"));
+        }
+        let part_path = upd_dir.join(format!("{filename}.part"));
+        let _ = fs::remove_file(&part_path);
+        self.update_runtime(|rt| {
+            rt.phase = "verifying".to_string();
+            rt.message = format!("正在接收并校验手动更新包 {filename}...");
+            rt.progress_percent = 100;
+            rt.last_error = None;
+        });
+        Ok(part_path)
+    }
+
+    pub fn abort_manual_upload(&self, paths: &AppPaths, part_path: &Path, err: &str) {
+        let _ = fs::remove_file(part_path);
+        self.busy.store(false, AtomicOrdering::SeqCst);
+        append_updater_log(paths, &format!("Manual upload failed: {err}"));
+        self.update_runtime(|rt| {
+            rt.phase = "failed".to_string();
+            rt.message = format!("手动更新失败：{err}");
+            rt.last_error = Some(err.to_string());
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_manual_upload(
+        &self,
+        db: &Database,
+        paths: &AppPaths,
+        events: &EventBus,
+        filename: &str,
+        part_path: &Path,
+        allow_downgrade: bool,
+        download_only: bool,
+    ) -> Result<(UpdateStatusSnapshot, String, &'static str), String> {
+        struct BusyReset<'a>(&'a AtomicBool);
+        impl Drop for BusyReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, AtomicOrdering::SeqCst);
+            }
+        }
+        let _guard = BusyReset(&self.busy);
+
+        let verified = match verify_qpkg_file(part_path, None, None) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_file(part_path);
+                append_updater_log(
+                    paths,
+                    &format!("Manual upload rejected ({filename}): {e}"),
+                );
+                self.update_runtime(|rt| {
+                    rt.phase = "failed".to_string();
+                    rt.message = format!("手动更新包校验失败：{e}");
+                    rt.last_error = Some(e.clone());
+                });
+                return Err(e);
+            }
+        };
+
+        let cur = current_version();
+        let (pkg_ver, relation) =
+            match validate_uploaded_qpkg_metadata(filename, &verified, &cur, allow_downgrade) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = fs::remove_file(part_path);
+                    append_updater_log(
+                        paths,
+                        &format!("Manual upload version check failed ({filename}, current={cur}): {e}"),
+                    );
+                    self.update_runtime(|rt| {
+                        rt.phase = "failed".to_string();
+                        rt.message = format!("手动更新版本检查未通过：{e}");
+                        rt.last_error = Some(e.clone());
+                    });
+                    return Err(e);
+                }
+            };
+
+        let final_path = updates_dir(paths).join(filename);
+        if let Err(e) = fs::rename(part_path, &final_path) {
+            let _ = fs::remove_file(part_path);
+            let msg = format!("落盘手动更新包失败: {e}");
+            append_updater_log(paths, &format!("Manual upload failed ({filename}): {msg}"));
+            self.update_runtime(|rt| {
+                rt.phase = "failed".to_string();
+                rt.message = msg.clone();
+                rt.last_error = Some(msg.clone());
+            });
+            return Err(msg);
+        }
+
+        append_updater_log(
+            paths,
+            &format!(
+                "Manual upload verified: {filename} (version={pkg_ver}, relation={relation}, size={}, sha256={}, qpkg_checksum={})",
+                verified.size, verified.sha256, verified.qpkg_checksum
+            ),
+        );
+
+        let qts = detect_qts_environment();
+        if download_only || !qts.is_qts {
+            let suffix = if !qts.is_qts {
+                "（当前非 QTS 环境，不执行安装）"
+            } else {
+                ""
+            };
+            self.update_runtime(|rt| {
+                rt.phase = "ready".to_string();
+                rt.message = format!(
+                    "已完成手动更新包 {filename}（v{pkg_ver}）完整性与版本检查{suffix}"
+                );
+                rt.downloaded_file = Some(filename.to_string());
+                rt.downloaded_sha256 = Some(verified.sha256.clone());
+                rt.last_error = None;
+            });
+            return Ok((self.get_status(db, paths), pkg_ver, relation));
+        }
+
+        let settings = db.get_settings().unwrap_or_default();
+        self.update_runtime(|rt| {
+            rt.phase = "backing_up".to_string();
+            rt.message = "升级前正在热备份 SQLite 数据库...".to_string();
+            rt.downloaded_file = Some(filename.to_string());
+            rt.downloaded_sha256 = Some(verified.sha256.clone());
+        });
+
+        let keep = settings.butler_backup_keep;
+        match scheduler::create_database_backup(db, paths, keep) {
+            Ok((fname, sz, pruned)) => {
+                append_updater_log(
+                    paths,
+                    &format!("Pre-upgrade DB backup created: {fname} ({sz} bytes, pruned {pruned})"),
+                );
+            }
+            Err(e) => {
+                let msg = format!("升级前数据库热备份失败，已中止安装：{e}");
+                append_updater_log(paths, &format!("Manual upload failed: {msg}"));
+                self.update_runtime(|rt| {
+                    rt.phase = "failed".to_string();
+                    rt.message = msg.clone();
+                    rt.last_error = Some(msg.clone());
+                });
+                return Err(msg);
+            }
+        }
+
+        self.update_runtime(|rt| {
+            rt.phase = "installing".to_string();
+            rt.message = format!(
+                "正在启动 QTS 安装程序升级至 {pkg_ver}，服务将在数秒后重启..."
+            );
+        });
+        events.emit_alert(
+            db,
+            "info",
+            "updater",
+            &format!("开始手动升级插件至 {pkg_ver}"),
+            Some("已完成完整性、包标识、版本检查与数据库热备份，正在调用 QPKG 安装程序"),
+        );
+
+        if let Err(e) = spawn_qts_installer(paths, &final_path, &pkg_ver) {
+            append_updater_log(paths, &format!("Manual upload spawn failed: {e}"));
+            self.update_runtime(|rt| {
+                rt.phase = "failed".to_string();
+                rt.message = format!("启动安装程序失败：{e}");
+                rt.last_error = Some(e.clone());
+            });
+            return Err(e);
+        }
+        Ok((self.get_status(db, paths), pkg_ver, relation))
+    }
+
     pub fn get_downloaded_package_path(&self, paths: &AppPaths) -> Option<(PathBuf, String)> {
         let fname = self
             .runtime
@@ -1245,7 +1530,11 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn build_mock_qpkg_bytes(payload_len: usize) -> (Vec<u8>, String) {
+    fn build_mock_qpkg_bytes_with_meta(
+        payload_len: usize,
+        qpkg_name: &str,
+        qpkg_ver: &str,
+    ) -> (Vec<u8>, String) {
         let mut data = b"#!/bin/sh\necho mock QPKG installer\nexit 10\n".to_vec();
         let min_body = payload_len.max(200);
         data.resize(min_body, b'X');
@@ -1253,10 +1542,20 @@ mod tests {
         let checksum = compute_qpkg_encrypt_checksum(total_size);
         let mut tail = vec![b' '; 100];
         tail[40..50].copy_from_slice(checksum.as_bytes());
+        let name_bytes = qpkg_name.as_bytes();
+        let name_len = name_bytes.len().min(20);
+        tail[60..60 + name_len].copy_from_slice(&name_bytes[..name_len]);
+        let ver_bytes = qpkg_ver.as_bytes();
+        let ver_len = ver_bytes.len().min(10);
+        tail[80..80 + ver_len].copy_from_slice(&ver_bytes[..ver_len]);
         tail[90..100].copy_from_slice(b"QNAPQPKG  ");
         data.extend_from_slice(&tail);
         let sha = hex::encode(Sha256::digest(&data));
         (data, sha)
+    }
+
+    fn build_mock_qpkg_bytes(payload_len: usize) -> (Vec<u8>, String) {
+        build_mock_qpkg_bytes_with_meta(payload_len, "QnapMediaHub", "1.0.0")
     }
 
     #[test]
@@ -1331,5 +1630,66 @@ mod tests {
             format!("https://mirror.example.com/{raw}")
         );
         assert_eq!(apply_github_proxy(raw, "invalid-prefix"), raw);
+    }
+
+    #[test]
+    fn validates_uploaded_qpkg_identity_arch_and_version() {
+        let tmp = TempDir::new().unwrap();
+        let make = |name: &str, ver: &str, fname: &str| {
+            let (bytes, _) = build_mock_qpkg_bytes_with_meta(512, name, ver);
+            let p = tmp.path().join(fname);
+            fs::write(&p, &bytes).unwrap();
+            verify_qpkg_file(&p, None, None).unwrap()
+        };
+
+        let v_up = make("QnapMediaHub", "2.0.0", "QnapMediaHub_2.0.0_arm_64.qpkg");
+        assert_eq!(
+            validate_uploaded_qpkg_metadata("QnapMediaHub_2.0.0_arm_64.qpkg", &v_up, "1.0.0", false)
+                .unwrap(),
+            ("2.0.0".to_string(), "upgrade")
+        );
+
+        let v_same = make("QnapMediaHub", "1.0.0", "QnapMediaHub_1.0.0_arm_64.qpkg");
+        assert!(
+            validate_uploaded_qpkg_metadata("QnapMediaHub_1.0.0_arm_64.qpkg", &v_same, "1.0.0", false)
+                .is_err()
+        );
+        assert_eq!(
+            validate_uploaded_qpkg_metadata("QnapMediaHub_1.0.0_arm_64.qpkg", &v_same, "1.0.0", true)
+                .unwrap(),
+            ("1.0.0".to_string(), "same")
+        );
+
+        let v_old = make("QnapMediaHub", "0.9.0", "QnapMediaHub_0.9.0_arm_64.qpkg");
+        assert!(
+            validate_uploaded_qpkg_metadata("QnapMediaHub_0.9.0_arm_64.qpkg", &v_old, "1.0.0", false)
+                .is_err()
+        );
+        assert_eq!(
+            validate_uploaded_qpkg_metadata("QnapMediaHub_0.9.0_arm_64.qpkg", &v_old, "1.0.0", true)
+                .unwrap(),
+            ("0.9.0".to_string(), "downgrade")
+        );
+
+        let v_other = make("PlexMediaServer", "9.0.0", "QnapMediaHub_9.0.0_arm_64.qpkg");
+        assert!(
+            validate_uploaded_qpkg_metadata("QnapMediaHub_9.0.0_arm_64.qpkg", &v_other, "1.0.0", true)
+                .unwrap_err()
+                .contains("不属于 QnapMediaHub")
+        );
+
+        let v_mismatch = make("QnapMediaHub", "1.0.0", "QnapMediaHub_9.9.9_arm_64.qpkg");
+        assert!(
+            validate_uploaded_qpkg_metadata("QnapMediaHub_9.9.9_arm_64.qpkg", &v_mismatch, "1.0.0", true)
+                .unwrap_err()
+                .contains("不一致")
+        );
+
+        let v_x86 = make("QnapMediaHub", "2.0.0", "QnapMediaHub_2.0.0_x86_64.qpkg");
+        assert!(
+            validate_uploaded_qpkg_metadata("QnapMediaHub_2.0.0_x86_64.qpkg", &v_x86, "1.0.0", false)
+                .unwrap_err()
+                .contains("架构不兼容")
+        );
     }
 }

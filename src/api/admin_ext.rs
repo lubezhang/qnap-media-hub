@@ -1372,9 +1372,10 @@ pub async fn test_agent(
             .into_response();
         };
         let started = Instant::now();
-        return match pc.discover().await {
+        return match pc.discover_fresh().await {
             Ok(f) => {
                 let ms = started.elapsed().as_millis();
+                let provider_status = pc.provider_status();
                 Json(json!({
                     "ok": true,
                     "provider": "plex_metadata",
@@ -1383,6 +1384,7 @@ pub async fn test_agent(
                     "title": f.title,
                     "identifier": f.identifier,
                     "feature_count": f.feature_count,
+                    "provider_status": provider_status,
                     "message": format!(
                         "Plex 默认刮削服务（{}）连通正常（{} 个 Feature，{} ms）",
                         f.title, f.feature_count, ms
@@ -1390,13 +1392,17 @@ pub async fn test_agent(
                 }))
                 .into_response()
             }
-            Err(e) => Json(json!({
-                "ok": false,
-                "provider": "plex_metadata",
-                "error": e,
-                "message": format!("Plex 默认刮削服务连接失败：{e}")
-            }))
-            .into_response(),
+            Err(e) => {
+                let provider_status = pc.provider_status();
+                Json(json!({
+                    "ok": false,
+                    "provider": "plex_metadata",
+                    "error": e,
+                    "provider_status": provider_status,
+                    "message": format!("Plex 默认刮削服务连接失败：{e}")
+                }))
+                .into_response()
+            }
         };
     }
 
@@ -1642,6 +1648,130 @@ pub async fn updater_download(
         .header(header::CONTENT_DISPOSITION, disp)
         .body(axum::body::Body::from(bytes))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "响应构造失败"))
+}
+
+pub async fn updater_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Body,
+) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+
+    let filename = query
+        .get("filename")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if filename.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "缺少更新包文件名参数 filename");
+    }
+    if !crate::core::updater::is_safe_update_filename(filename) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "更新包文件名非法：仅支持安全命名的 .qpkg 文件",
+        );
+    }
+
+    let parse_flag = |key: &str| {
+        query
+            .get(key)
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    };
+    let allow_downgrade = parse_flag("allow_downgrade");
+    let download_only = parse_flag("download_only");
+
+    let part_path = match state.updater.try_begin_manual_upload(&state.paths, filename) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::CONFLICT, &e),
+    };
+
+    let mut out_file = match tokio::fs::File::create(&part_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("创建临时更新文件失败: {e}");
+            state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg);
+        }
+    };
+
+    let mut stream = body.into_data_stream();
+    let mut total_written: u64 = 0;
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(out_file);
+                let msg = format!("接收上传更新包流失败: {e}");
+                state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+                return json_error(StatusCode::BAD_REQUEST, &msg);
+            }
+        };
+        total_written = total_written.saturating_add(chunk.len() as u64);
+        if total_written > crate::core::updater::MAX_UPLOAD_QPKG_BYTES {
+            drop(out_file);
+            let msg = format!(
+                "更新包体积超过上限（最大 {} MB）",
+                crate::core::updater::MAX_UPLOAD_QPKG_BYTES / (1024 * 1024)
+            );
+            state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
+        }
+        if let Err(e) = out_file.write_all(&chunk).await {
+            drop(out_file);
+            let msg = format!("写入临时更新包失败: {e}");
+            state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg);
+        }
+    }
+    if let Err(e) = out_file.flush().await {
+        drop(out_file);
+        let msg = format!("刷新临时更新包失败: {e}");
+        state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg);
+    }
+    drop(out_file);
+
+    if total_written == 0 {
+        let msg = "上传的更新包为空文件".to_string();
+        state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+        return json_error(StatusCode::BAD_REQUEST, &msg);
+    }
+
+    match state.updater.finalize_manual_upload(
+        &state.db,
+        &state.paths,
+        &state.events,
+        filename,
+        &part_path,
+        allow_downgrade,
+        download_only,
+    ) {
+        Ok((snap, uploaded_version, version_relation)) => {
+            let status = if snap.phase == "installing" {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            let mut val = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("uploaded_version".to_string(), json!(uploaded_version));
+                obj.insert("version_relation".to_string(), json!(version_relation));
+            }
+            (status, Json(val)).into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
 }
 
 pub async fn updater_log(

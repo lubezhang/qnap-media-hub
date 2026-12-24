@@ -329,6 +329,7 @@ async fn updater_check_download_verify_and_auth() {
     assert_eq!(resp.status(), StatusCode::OK);
     let hz: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
     assert!(hz["build_version"].as_str().is_some());
+    assert!(hz["started_at"].as_str().is_some_and(|s| !s.is_empty()));
 
     mock_task.abort();
 }
@@ -416,4 +417,176 @@ async fn updater_rejects_corrupted_qpkg_tail() {
     assert!(body.contains("尾标"), "expected tail check failure, got: {body}");
 
     mock_task.abort();
+}
+
+fn build_mock_qpkg_with_meta(size_body: usize, qpkg_name: &str, qpkg_ver: &str) -> Vec<u8> {
+    let mut data = b"#!/bin/sh\necho Mock QNAP QPKG\nexit 10\n".to_vec();
+    data.resize(size_body.max(512), b'Q');
+    let total_size = (data.len() + 100) as u64;
+    let cs = compute_qpkg_encrypt_checksum(total_size);
+    let mut tail = vec![b' '; 100];
+    tail[40..50].copy_from_slice(cs.as_bytes());
+    let nb = qpkg_name.as_bytes();
+    tail[60..60 + nb.len().min(20)].copy_from_slice(&nb[..nb.len().min(20)]);
+    let vb = qpkg_ver.as_bytes();
+    tail[80..80 + vb.len().min(10)].copy_from_slice(&vb[..vb.len().min(10)]);
+    tail[90..100].copy_from_slice(b"QNAPQPKG  ");
+    data.extend_from_slice(&tail);
+    data
+}
+
+#[tokio::test]
+async fn updater_manual_upload_checks_version_and_integrity() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(AppConfig { port: 8620, ..cfg }), Arc::new(paths.clone()), db);
+    let app = build_app(state);
+
+    let admin_tok = login_admin(&app).await;
+    let viewer_tok = create_regular_user_token(&app, &admin_tok).await;
+
+    let pkg_up = build_mock_qpkg_with_meta(1024, "QnapMediaHub", "9.9.9");
+    let pkg_same = build_mock_qpkg_with_meta(1024, "QnapMediaHub", "1.0.0");
+    let pkg_old = build_mock_qpkg_with_meta(1024, "QnapMediaHub", "0.9.0");
+    let pkg_other = build_mock_qpkg_with_meta(1024, "PlexMediaServer", "9.9.9");
+    let pkg_mismatch = build_mock_qpkg_with_meta(1024, "QnapMediaHub", "1.0.0");
+    let mut pkg_corrupt = build_mock_qpkg_with_meta(1024, "QnapMediaHub", "9.9.9");
+    let last = pkg_corrupt.len() - 1;
+    pkg_corrupt[last] = b'!';
+
+    // 1. 非管理员上传被拒绝 (403)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/upload?filename=QnapMediaHub_9.9.9_arm_64.qpkg&download_only=true")
+                .header("X-Emby-Token", &viewer_tok)
+                .body(Body::from(pkg_up.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. 合法高版本上传通过 (200)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/upload?filename=QnapMediaHub_9.9.9_arm_64.qpkg&download_only=true")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(pkg_up))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let val: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    assert_eq!(val["phase"], "ready");
+    assert_eq!(val["uploaded_version"], "9.9.9");
+    assert_eq!(val["version_relation"], "upgrade");
+
+    let log_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/admin/updater/log?lines=50")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(log_resp.status(), StatusCode::OK);
+    let log_val: Value = serde_json::from_slice(&body_util::collect(log_resp.into_body()).await).unwrap();
+    assert!(log_val["log"].as_str().unwrap_or("").contains("Manual upload verified"));
+
+    // 3. 同版本默认拦截 (400) 并清理 .part
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/upload?filename=QnapMediaHub_1.0.0_arm_64.qpkg&download_only=true")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(pkg_same))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let msg = String::from_utf8_lossy(&body_util::collect(resp.into_body()).await).to_string();
+    assert!(msg.contains("相同"), "expected same-version rejection, got: {msg}");
+    assert!(!paths.tmp_dir.join("updates").join("QnapMediaHub_1.0.0_arm_64.qpkg.part").exists());
+
+    // 4. 低版本默认拦截 (400)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/upload?filename=QnapMediaHub_0.9.0_arm_64.qpkg&download_only=true")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(pkg_old.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let msg = String::from_utf8_lossy(&body_util::collect(resp.into_body()).await).to_string();
+    assert!(msg.contains("低于"), "expected downgrade rejection, got: {msg}");
+
+    // 5. 显式允许降级时低版本通过 (200)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/upload?filename=QnapMediaHub_0.9.0_arm_64.qpkg&allow_downgrade=true&download_only=true")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(pkg_old))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let val: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    assert_eq!(val["version_relation"], "downgrade");
+
+    // 6. 包标识不匹配被拒绝 (400)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/upload?filename=QnapMediaHub_9.9.9_arm_64.qpkg&allow_downgrade=true&download_only=true")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(pkg_other))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let msg = String::from_utf8_lossy(&body_util::collect(resp.into_body()).await).to_string();
+    assert!(msg.contains("不属于 QnapMediaHub"), "expected wrong-pkg rejection, got: {msg}");
+
+    // 7. 文件名版本与包内版本不一致被拒绝 (400)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/upload?filename=QnapMediaHub_9.9.9_arm_64.qpkg&allow_downgrade=true&download_only=true")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(pkg_mismatch))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let msg = String::from_utf8_lossy(&body_util::collect(resp.into_body()).await).to_string();
+    assert!(msg.contains("不一致"), "expected version-mismatch rejection, got: {msg}");
+
+    // 8. 损坏更新包被拒绝 (400) 并清理 .part
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/upload?filename=QnapMediaHub_9.9.9_arm_64.qpkg&download_only=true")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(pkg_corrupt))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(!paths.tmp_dir.join("updates").join("QnapMediaHub_9.9.9_arm_64.qpkg.part").exists());
 }

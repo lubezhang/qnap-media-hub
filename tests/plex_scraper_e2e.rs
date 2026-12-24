@@ -883,3 +883,262 @@ async fn plex_default_scraper_full_e2e_with_mock_provider() {
         "localmedia/none libraries must not hit external provider"
     );
 }
+
+#[tokio::test]
+async fn plex_scraper_concurrency_rate_limit_and_circuit_breaker() {
+    use std::sync::atomic::AtomicU16;
+    use std::time::Duration;
+
+    use qnap_media_hub::core::plex_agent::{
+        compute_metadata_concurrency, PlexAgentClient, ProviderHealthStatus,
+    };
+    use qnap_media_hub::db::AppSettings;
+
+    // 第二个不同端口的 Mock 服务，用于验证跨域重定向时自动剥离 X-Plex-* 头
+    let redir_headers: Arc<Mutex<HashMap<String, String>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let rh_clone = redir_headers.clone();
+    let target_router = Router::new().route(
+        "/target",
+        get(move |headers: HeaderMap| {
+            let rh = rh_clone.clone();
+            async move {
+                let mut m = HashMap::new();
+                for (k, v) in &headers {
+                    if let Ok(s) = v.to_str() {
+                        m.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                    }
+                }
+                *rh.lock().unwrap() = m;
+                Json(json!({
+                    "MediaContainer": {
+                        "Metadata": [{
+                            "ratingKey": "redir1",
+                            "guid": "plex://movie/redir1",
+                            "title": "Redirected Movie",
+                            "year": 2024
+                        }]
+                    }
+                }))
+            }
+        }),
+    );
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_url = format!("http://{}/target", target_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_router).await;
+    });
+
+    #[derive(Clone)]
+    struct LimitMockState {
+        status_override: Arc<AtomicU16>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        match_hits: Arc<AtomicUsize>,
+        meta_hits: Arc<AtomicUsize>,
+        target_url: String,
+    }
+
+    let lstate = LimitMockState {
+        status_override: Arc::new(AtomicU16::new(200)),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        max_in_flight: Arc::new(AtomicUsize::new(0)),
+        match_hits: Arc::new(AtomicUsize::new(0)),
+        meta_hits: Arc::new(AtomicUsize::new(0)),
+        target_url,
+    };
+
+    let router = Router::new()
+        .route(
+            "/",
+            get(|AxumState(st): AxumState<LimitMockState>| async move {
+                let code = st.status_override.load(Ordering::SeqCst);
+                if code != 200 {
+                    return (
+                        StatusCode::from_u16(code).unwrap(),
+                        Json(json!({ "error": "forced" })),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "MediaProvider": {
+                        "title": "Limit Mock",
+                        "identifier": "tv.plex.provider.metadata",
+                        "Feature": [
+                            { "type": "match", "key": "/library/metadata/matches" },
+                            { "type": "metadata", "key": "/library/metadata" }
+                        ]
+                    }
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/library/metadata/matches",
+            post(|AxumState(st): AxumState<LimitMockState>| async move {
+                st.match_hits.fetch_add(1, Ordering::SeqCst);
+                let code = st.status_override.load(Ordering::SeqCst);
+                if code == 429 {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "1")],
+                        Json(json!({ "error": "rate limited" })),
+                    )
+                        .into_response();
+                }
+                if code != 200 {
+                    return (
+                        StatusCode::from_u16(code).unwrap(),
+                        Json(json!({ "error": "err" })),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "MediaContainer": {
+                        "Metadata": [{
+                            "ratingKey": "m1",
+                            "guid": "plex://movie/m1",
+                            "title": "Dune",
+                            "year": 2021
+                        }]
+                    }
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/library/metadata/{key}",
+            get(
+                |AxumState(st): AxumState<LimitMockState>, AxumPath(key): AxumPath<String>| async move {
+                    if key == "redir1" {
+                        return (
+                            StatusCode::FOUND,
+                            [(header::LOCATION, st.target_url.clone())],
+                            "",
+                        )
+                            .into_response();
+                    }
+                    st.meta_hits.fetch_add(1, Ordering::SeqCst);
+                    let cur = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut prev = st.max_in_flight.load(Ordering::SeqCst);
+                    while cur > prev {
+                        match st.max_in_flight.compare_exchange(
+                            prev,
+                            cur,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => prev = actual,
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    st.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Json(json!({
+                        "MediaContainer": {
+                            "Metadata": [{
+                                "ratingKey": key,
+                                "guid": format!("plex://movie/{key}"),
+                                "title": format!("Movie {key}"),
+                                "year": 2024
+                            }]
+                        }
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .with_state(lstate.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    PlexAgentClient::reset_provider_state(&base_url);
+    let mut settings = AppSettings::default();
+    settings.plex_metadata_enabled = true;
+    settings.plex_metadata_url = base_url.clone();
+    settings.plex_metadata_token = "secret-plex-token".to_string();
+    let client = PlexAgentClient::from_settings(&settings, None, None, "test-client-id-123")
+        .expect("should build client");
+
+    // 预热 discovery 缓存
+    assert!(client.discover().await.is_ok());
+
+    // A: 并发闸门硬上限（<= hardware_concurrency>=3 ? 3 : 1）
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move {
+            c.fetch_movie_by_key_fresh(&format!("conc{i}"), false).await
+        }));
+    }
+    for h in handles {
+        assert!(h.await.unwrap().is_ok());
+    }
+    let max_seen = lstate.max_in_flight.load(Ordering::SeqCst);
+    let cap = compute_metadata_concurrency();
+    assert!(max_seen >= 1 && max_seen <= cap && max_seen <= 3, "max_seen={max_seen}, cap={cap}");
+
+    // B: 429 + Retry-After: 1 熔断，立即中止双语变体重试并在冷却期内拦下后续请求
+    lstate.status_override.store(429, Ordering::SeqCst);
+    let err = client
+        .search_movies("沙丘 Dune", Some(2021), None, None, None, false)
+        .await
+        .expect_err("429 should fail");
+    assert!(err.contains("429"), "unexpected error: {err}");
+    assert_eq!(lstate.match_hits.load(Ordering::SeqCst), 1, "variant loop must abort on 429");
+    assert_eq!(client.provider_status().status, ProviderHealthStatus::Throttled);
+    assert!(client.is_in_cooldown());
+
+    // 冷却期内二次调用必须直接本地拦截（零新增 HTTP 请求）
+    let err2 = client
+        .search_movies("沙丘 Dune", Some(2021), None, None, None, false)
+        .await
+        .expect_err("cooldown should block");
+    assert!(err2.contains("冷却"), "unexpected cooldown err: {err2}");
+    assert_eq!(lstate.match_hits.load(Ordering::SeqCst), 1);
+
+    // 等待 Retry-After 过期并恢复 200
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    lstate.status_override.store(200, Ordering::SeqCst);
+    let ok_res = client
+        .search_movies("沙丘 Dune", Some(2021), None, None, None, false)
+        .await
+        .expect("should recover after Retry-After");
+    assert_eq!(ok_res.len(), 1);
+    assert_eq!(client.provider_status().status, ProviderHealthStatus::Online);
+
+    // C: 401 Unauthorized 熔断 & discover_fresh() 强制恢复
+    lstate.status_override.store(401, Ordering::SeqCst);
+    let _ = client
+        .search_movies("Interstellar", Some(2014), None, None, None, true)
+        .await
+        .expect_err("401 should fail");
+    assert_eq!(client.provider_status().status, ProviderHealthStatus::Unauthorized);
+    assert!(client.is_in_cooldown());
+    lstate.status_override.store(200, Ordering::SeqCst);
+    assert!(client.discover_fresh().await.is_ok());
+    assert_eq!(client.provider_status().status, ProviderHealthStatus::Online);
+
+    // D: 跨域重定向自动剥离 X-Plex-* 头
+    let redir_meta = client
+        .fetch_movie_by_key("redir1", false)
+        .await
+        .expect("cross-origin redirect should succeed");
+    assert_eq!(redir_meta.title, "Redirected Movie");
+    let got_headers = redir_headers.lock().unwrap().clone();
+    assert!(!got_headers.contains_key("x-plex-token"), "headers={got_headers:?}");
+    assert!(!got_headers.contains_key("x-plex-client-identifier"), "headers={got_headers:?}");
+
+    // E: 短周期响应缓存去重（相同 key 两次调用仅打 1 次 HTTP）
+    let before_hits = lstate.meta_hits.load(Ordering::SeqCst);
+    let m1 = client.fetch_movie_by_key("cached1", false).await.unwrap();
+    let m2 = client.fetch_movie_by_key("cached1", false).await.unwrap();
+    assert_eq!(m1.title, m2.title);
+    assert_eq!(lstate.meta_hits.load(Ordering::SeqCst) - before_hits, 1);
+
+    PlexAgentClient::reset_provider_state(&base_url);
+}

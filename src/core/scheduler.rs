@@ -41,7 +41,7 @@ impl SchedulerHandle {
             TaskStatus {
                 name: "refresh_metadata".to_string(),
                 label: "定期刷新元数据".to_string(),
-                description: "维护窗口内重新检查未锁定条目的元数据与海报".to_string(),
+                description: "维护窗口内按 Butler 节流策略分批刷新过期条目（单轮上限 100 电影 + 100 剧集）".to_string(),
                 last_run_at: None,
                 last_result: None,
             },
@@ -134,16 +134,9 @@ impl SchedulerHandle {
                 )
             }
             "refresh_metadata" => {
-                let libs = db.list_libraries()?;
-                let mut total = 0usize;
-                for lib in libs {
-                    if let Ok(n) =
-                        scanner::refresh_library_metadata(db, paths, &lib.id, Some(events)).await
-                    {
-                        total += n;
-                    }
-                }
-                format!("已触发刷新 {total} 个媒体条目元数据")
+                let total =
+                    scanner::refresh_all_libraries_periodic(db, paths, Some(events)).await?;
+                format!("已按 Butler 配额刷新 {total} 个过期媒体条目元数据")
             }
             "backup_database" => {
                 let keep = db

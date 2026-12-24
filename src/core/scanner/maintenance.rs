@@ -1,4 +1,19 @@
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+const SECTION_REFRESH_CONCURRENCY: usize = 4;
+pub const BUTLER_MAX_MOVIES_PER_RUN: usize = 100;
+pub const BUTLER_MAX_SHOWS_PER_RUN: usize = 100;
+pub const BUTLER_STALE_DAYS: i64 = 30;
+pub const BUTLER_RECENT_RELEASE_DAYS: i64 = 90;
+pub const BUTLER_RECENT_STALE_DAYS: i64 = 7;
+
+static SECTION_REFRESH_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn section_refresh_semaphore() -> &'static Arc<Semaphore> {
+    SECTION_REFRESH_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(SECTION_REFRESH_CONCURRENCY)))
+}
 
 use crate::config::AppPaths;
 use crate::core::events::{EventBus, ServerEvent};
@@ -49,28 +64,131 @@ pub async fn probe_item(
 }
 
 
-/// 刷新单个媒体库中所有未锁定条目的元数据（若存在 TMDB/IMDb ID 则重新拉取）。
+/// 按 Plex 1.43.5 Butler (`sub_75b270`) 规则筛选本轮周期性刷新目标：
+/// - 仅保留未锁定的 `Movie` / `Series` 且至少拥有 `plex_guid` / `tmdb_id` / `imdb_id`；
+/// - 近 90 天内上映/首播的条目需距上次刷新满 7 天，其余需满 30 天；
+/// - 按 `updated_at` 升序（最久未刷新优先），单轮最多取 `max_movies` 部电影 + `max_shows` 部剧集。
+pub fn select_butler_refresh_targets(
+    items: Vec<MediaItemRecord>,
+    now_utc: chrono::DateTime<chrono::Utc>,
+    max_movies: usize,
+    max_shows: usize,
+) -> Vec<MediaItemRecord> {
+    let parse_ts = |raw: &str| -> Option<chrono::DateTime<chrono::Utc>> {
+        let t = raw.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+            return Some(dt.with_timezone(&chrono::Utc));
+        }
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+            return d
+                .and_hms_opt(0, 0, 0)
+                .map(|ndt| chrono::DateTime::from_naive_utc_and_offset(ndt, chrono::Utc));
+        }
+        None
+    };
+
+    let mut eligible_movies: Vec<MediaItemRecord> = Vec::new();
+    let mut eligible_shows: Vec<MediaItemRecord> = Vec::new();
+
+    for item in items {
+        if item.metadata_locked {
+            continue;
+        }
+        if !matches!(item.item_type.as_str(), "Movie" | "Series") {
+            continue;
+        }
+        if item.plex_guid.is_none() && item.tmdb_id.is_none() && item.imdb_id.is_none() {
+            continue;
+        }
+        let is_recent_release = item
+            .premiere_date
+            .as_deref()
+            .and_then(parse_ts)
+            .map(|dt| now_utc.signed_duration_since(dt).num_days() <= BUTLER_RECENT_RELEASE_DAYS)
+            .unwrap_or(false);
+        let stale_days = if is_recent_release {
+            BUTLER_RECENT_STALE_DAYS
+        } else {
+            BUTLER_STALE_DAYS
+        };
+        let is_stale = match parse_ts(&item.updated_at) {
+            Some(dt) => now_utc.signed_duration_since(dt).num_days() >= stale_days,
+            None => true,
+        };
+        if !is_stale {
+            continue;
+        }
+        if item.item_type == "Movie" {
+            eligible_movies.push(item);
+        } else {
+            eligible_shows.push(item);
+        }
+    }
+
+    eligible_movies.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+    eligible_shows.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+
+    let mut out = Vec::with_capacity(
+        eligible_movies.len().min(max_movies) + eligible_shows.len().min(max_shows),
+    );
+    out.extend(eligible_movies.into_iter().take(max_movies));
+    out.extend(eligible_shows.into_iter().take(max_shows));
+    out
+}
+
+/// 刷新单个媒体库中所有未锁定条目的元数据（受 `PMS SecRefresh = 4` 并发闸门保护）。
 pub async fn refresh_library_metadata(
     db: &Database,
     paths: &AppPaths,
     library_id: &str,
     events: Option<&EventBus>,
 ) -> Result<usize, String> {
+    let _sec_permit = section_refresh_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "媒体库刷新信号量已关闭".to_string())?;
+
     let items = db.list_items_in_library(library_id)?;
     let targets: Vec<_> = items
         .into_iter()
         .filter(|i| {
             matches!(i.item_type.as_str(), "Movie" | "Series")
                 && !i.metadata_locked
-                && (i.tmdb_id.is_some() || i.imdb_id.is_some())
+                && (i.plex_guid.is_some() || i.tmdb_id.is_some() || i.imdb_id.is_some())
         })
         .collect();
     let total = targets.len() as i64;
     let mut refreshed = 0usize;
+    let mut paused_reason: Option<String> = None;
+    let settings = db.get_settings().unwrap_or_default();
+    let lib_opt = db.get_library(library_id).ok().flatten();
+    let machine_id = db.get_or_create_machine_id();
+    let plex_opt = PlexAgentClient::from_settings(&settings, lib_opt.as_ref(), None, &machine_id);
+
     for (idx, item) in targets.iter().enumerate() {
-        let Some(ref_id) = item.tmdb_id.as_deref().or(item.imdb_id.as_deref()) else {
+        let Some(ref_id) = item
+            .plex_guid
+            .as_deref()
+            .or(item.tmdb_id.as_deref())
+            .or(item.imdb_id.as_deref())
+        else {
             continue;
         };
+        if parse_plex_id(ref_id).is_some() {
+            if let Some(ref pa) = plex_opt {
+                if pa.is_in_cooldown() {
+                    let st = pa.provider_status();
+                    paused_reason = Some(format!(
+                        "Plex 元数据服务处于 {:?} 冷却中（剩余 {}s），已暂停本轮刷新",
+                        st.status, st.retry_after_secs
+                    ));
+                    break;
+                }
+            }
+        }
         if rematch_item_by_tmdb(db, paths, &item.id, ref_id).await.is_ok() {
             refreshed += 1;
         }
@@ -87,6 +205,7 @@ pub async fn refresh_library_metadata(
         }
     }
     if let Some(ev) = events {
+        let detail = paused_reason.unwrap_or_else(|| format!("刷新完成：更新 {refreshed} 个条目"));
         ev.publish(ServerEvent::JobUpdate {
             job_id: format!("refresh-{library_id}"),
             job_type: "library.refresh".to_string(),
@@ -94,7 +213,91 @@ pub async fn refresh_library_metadata(
             status: "completed".to_string(),
             processed: total,
             total,
-            detail: Some(format!("刷新完成：更新 {refreshed} 个条目")),
+            detail: Some(detail),
+        });
+    }
+    Ok(refreshed)
+}
+
+/// 定时维护任务（对齐 Plex Butler `sub_75b270`）：
+/// 全局单轮最多刷新 `100` 部过期电影 + `100` 部过期剧集，并在 Plex 提供端进入冷却时提前暂停。
+pub async fn refresh_all_libraries_periodic(
+    db: &Database,
+    paths: &AppPaths,
+    events: Option<&EventBus>,
+) -> Result<usize, String> {
+    let _sec_permit = section_refresh_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "媒体库刷新信号量已关闭".to_string())?;
+
+    let libs = db.list_libraries()?;
+    let mut all_items = Vec::new();
+    for lib in &libs {
+        if let Ok(items) = db.list_items_in_library(&lib.id) {
+            all_items.extend(items);
+        }
+    }
+    let targets = select_butler_refresh_targets(
+        all_items,
+        chrono::Utc::now(),
+        BUTLER_MAX_MOVIES_PER_RUN,
+        BUTLER_MAX_SHOWS_PER_RUN,
+    );
+    let total = targets.len() as i64;
+    let mut refreshed = 0usize;
+    let mut paused_reason: Option<String> = None;
+    let settings = db.get_settings().unwrap_or_default();
+    let machine_id = db.get_or_create_machine_id();
+    let plex_opt = PlexAgentClient::from_settings(&settings, None, None, &machine_id);
+
+    for (idx, item) in targets.iter().enumerate() {
+        let Some(ref_id) = item
+            .plex_guid
+            .as_deref()
+            .or(item.tmdb_id.as_deref())
+            .or(item.imdb_id.as_deref())
+        else {
+            continue;
+        };
+        if parse_plex_id(ref_id).is_some() {
+            if let Some(ref pa) = plex_opt {
+                if pa.is_in_cooldown() {
+                    let st = pa.provider_status();
+                    paused_reason = Some(format!(
+                        "Plex 元数据服务处于 {:?} 冷却中（剩余 {}s），已暂停本轮定期刷新",
+                        st.status, st.retry_after_secs
+                    ));
+                    break;
+                }
+            }
+        }
+        if rematch_item_by_tmdb(db, paths, &item.id, ref_id).await.is_ok() {
+            refreshed += 1;
+        }
+        if let Some(ev) = events {
+            ev.publish(ServerEvent::JobUpdate {
+                job_id: "butler-refresh-metadata".to_string(),
+                job_type: "library.refresh".to_string(),
+                library_id: Some(item.library_id.clone()),
+                status: "running".to_string(),
+                processed: (idx + 1) as i64,
+                total,
+                detail: Some(format!("Butler 定期刷新：{}", item.title)),
+            });
+        }
+    }
+    if let Some(ev) = events {
+        let detail = paused_reason
+            .unwrap_or_else(|| format!("Butler 定期刷新完成：更新 {refreshed} / {total} 个条目"));
+        ev.publish(ServerEvent::JobUpdate {
+            job_id: "butler-refresh-metadata".to_string(),
+            job_type: "library.refresh".to_string(),
+            library_id: None,
+            status: "completed".to_string(),
+            processed: total,
+            total,
+            detail: Some(detail),
         });
     }
     Ok(refreshed)
@@ -188,9 +391,9 @@ pub async fn rematch_item_by_tmdb(
             .map(|l| l.auto_collections)
             .unwrap_or(settings.auto_collections_enabled);
         let mut fetched = if is_series {
-            pa.fetch_tv_by_key(&pkey).await?
+            pa.fetch_tv_by_key_fresh(&pkey).await?
         } else {
-            pa.fetch_movie_by_key(&pkey, auto_col).await?
+            pa.fetch_movie_by_key_fresh(&pkey, auto_col).await?
         };
         tokio::join!(
             pa.cache_people_avatars(&paths.images_dir, &mut fetched.people),
@@ -601,9 +804,9 @@ pub async fn refresh_single_item(
                     .map(|l| l.auto_collections)
                     .unwrap_or(settings.auto_collections_enabled);
                 if is_series {
-                    pa.fetch_tv_by_key(&pkey).await.ok()
+                    pa.fetch_tv_by_key_fresh(&pkey).await.ok()
                 } else {
-                    pa.fetch_movie_by_key(&pkey, auto_col).await.ok()
+                    pa.fetch_movie_by_key_fresh(&pkey, auto_col).await.ok()
                 }
             } else {
                 None
@@ -802,4 +1005,102 @@ pub async fn refresh_single_item(
     let _ = db.update_item_image_paths_keep_lock(&item.id, &item.image_paths);
     db.get_media_item(&item.id)?
         .ok_or_else(|| "刷新后条目丢失".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::ImagePaths;
+
+    fn make_item(id: &str, item_type: &str, updated_at: &str, premiere_date: Option<&str>) -> MediaItemRecord {
+        MediaItemRecord {
+            id: id.to_string(),
+            library_id: "lib1".to_string(),
+            parent_id: None,
+            series_id: None,
+            item_type: item_type.to_string(),
+            title: id.to_string(),
+            original_title: None,
+            sort_title: id.to_string(),
+            year: Some(2024),
+            overview: None,
+            premiere_date: premiere_date.map(str::to_string),
+            runtime_ticks: None,
+            rating: None,
+            season_number: None,
+            episode_number: None,
+            tmdb_id: Some("123".to_string()),
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: false,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: ImagePaths::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: updated_at.to_string(),
+            updated_at: updated_at.to_string(),
+        }
+    }
+
+    #[test]
+    fn butler_periodic_refresh_respects_staleness_order_and_100_cap() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut items = Vec::new();
+        // 130 stale movies (oldest first by index)
+        for i in 0..130 {
+            let days_ago = 200 - i;
+            let ts = (now - chrono::Duration::days(days_ago)).to_rfc3339();
+            items.push(make_item(&format!("m_{i:03}"), "Movie", &ts, Some("2020-01-01")));
+        }
+        // 10 fresh movies (updated 5 days ago, old release)
+        for i in 0..10 {
+            let ts = (now - chrono::Duration::days(5)).to_rfc3339();
+            items.push(make_item(&format!("mf_{i}"), "Movie", &ts, Some("2020-01-01")));
+        }
+        // 1 recently released movie stale by 10 days (should be included & older than 30d? wait: newest of oldest 100)
+        // Make it 250 days stale? No, test it directly with a smaller slice and verify inclusion!
+        let mut recent_slice = vec![
+            make_item(
+                "recent_stale",
+                "Movie",
+                &(now - chrono::Duration::days(10)).to_rfc3339(),
+                Some("2026-11-20"),
+            ),
+            make_item(
+                "recent_fresh",
+                "Movie",
+                &(now - chrono::Duration::days(3)).to_rfc3339(),
+                Some("2026-11-20"),
+            ),
+        ];
+        let picked_recent = select_butler_refresh_targets(recent_slice.drain(..).collect(), now, 100, 100);
+        assert_eq!(picked_recent.len(), 1);
+        assert_eq!(picked_recent[0].id, "recent_stale");
+
+        // 120 stale shows
+        for i in 0..120 {
+            let days_ago = 180 - i;
+            let ts = (now - chrono::Duration::days(days_ago)).to_rfc3339();
+            items.push(make_item(&format!("s_{i:03}"), "Series", &ts, Some("2020-01-01")));
+        }
+
+        let picked = select_butler_refresh_targets(items, now, 100, 100);
+        let picked_movies: Vec<_> = picked.iter().filter(|i| i.item_type == "Movie").collect();
+        let picked_shows: Vec<_> = picked.iter().filter(|i| i.item_type == "Series").collect();
+        assert_eq!(picked_movies.len(), 100);
+        assert_eq!(picked_shows.len(), 100);
+        assert_eq!(picked_movies[0].id, "m_000");
+        assert_eq!(picked_movies[99].id, "m_099");
+        assert_eq!(picked_shows[0].id, "s_000");
+        assert_eq!(picked_shows[99].id, "s_099");
+        assert!(picked_movies.iter().all(|i| !i.id.starts_with("mf_")));
+    }
 }

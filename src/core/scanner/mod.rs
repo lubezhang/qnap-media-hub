@@ -1,9 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use tokio::sync::Semaphore;
 use walkdir::WalkDir;
+
+static SCAN_REFRESH_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn scan_refresh_semaphore() -> &'static Arc<Semaphore> {
+    SCAN_REFRESH_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(1)))
+}
 
 use crate::config::AppPaths;
 use crate::core::events::{EventBus, ServerEvent};
@@ -331,6 +339,11 @@ async fn scan_single_library_inner(
     probe: Option<&ProbeManager>,
     mut reporter: Option<&mut ScanProgressReporter<'_>>,
 ) -> Result<(i64, i64, i64, i64), String> {
+    // 对齐 Plex `PMS ScanRefresh = 1`：仅在此处加锁，避免与 scan_all/run_library_scan_job 嵌套死锁
+    let _scan_permit = scan_refresh_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "扫描调度信号量已关闭".to_string())?;
     let started_at = now_iso();
     let settings = db.get_settings()?;
     let agent_mode = normalized_library_agent(lib).to_ascii_lowercase();

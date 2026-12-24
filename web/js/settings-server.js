@@ -632,7 +632,7 @@
 
           ${isInstalling ? `
             <div class="notice info" id="upd-reconnect-tip" style="margin-bottom:12px">
-              服务正在重启完成升级，页面将每 3 秒自动探测恢复状态…
+              服务正在重启完成升级，恢复后页面将自动刷新…
             </div>` : ''}
 
           <div class="kv-grid small" style="margin-bottom:12px">
@@ -714,28 +714,73 @@
         }, 1200);
       } else if (data.phase === 'installing') {
         const oldVer = data.current_version;
+        const oldSha = data.git_sha || '';
+        const oldInstStartedAt = data.last_install_state?.started_at || '';
+        let oldStartedAt = null;
         let sawDown = false;
+        let inFlight = false;
+        let ticks = 0;
         reconnectTimer = setInterval(async () => {
           if (!root.isConnected || location.hash !== '#!/settings/server/updates') {
             clearUpdateTimers();
             return;
           }
+          if (inFlight) return;
+          inFlight = true;
+          ticks += 1;
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 2500);
           try {
-            const resp = await fetch('/healthz', { cache: 'no-store' });
+            const resp = await fetch('/healthz', { cache: 'no-store', signal: ctrl.signal });
+            clearTimeout(timer);
             if (resp.ok) {
               const info = await resp.json();
-              if (sawDown || (info.build_version && info.build_version !== oldVer)) {
+              const restarted = sawDown
+                || (info.build_version && info.build_version !== oldVer)
+                || (oldSha && info.git_sha && info.git_sha !== oldSha)
+                || (oldStartedAt && info.started_at && info.started_at !== oldStartedAt);
+              if (!restarted && oldStartedAt === null && info.started_at) {
+                oldStartedAt = info.started_at;
+              }
+              if (restarted) {
                 clearUpdateTimers();
-                toast(`服务已恢复（当前版本 v${info.build_version || info.version}）`);
-                renderUpdates(root);
+                const verText = info.build_version || info.version || '';
+                const tip = $('#upd-reconnect-tip', root);
+                if (tip) tip.textContent = `服务已升级至 v${verText} 并恢复运行，正在自动刷新页面…`;
+                toast(`服务已恢复（当前版本 v${verText}），正在刷新页面…`);
+                setTimeout(() => window.location.reload(), 800);
+                return;
+              }
+              if (logOpen) fetchUpdaterLog().catch(() => {});
+              if (ticks >= 3) {
+                const curSt = await api('/api/admin/updater/status').catch(() => null);
+                if (curSt && curSt.phase !== 'installing') {
+                  clearUpdateTimers();
+                  st = curSt;
+                  refreshStatusCard();
+                  return;
+                }
+                if (
+                  curSt?.last_install_state?.status === 'failed'
+                  && curSt.last_install_state.started_at >= oldInstStartedAt
+                ) {
+                  clearUpdateTimers();
+                  st = curSt;
+                  refreshStatusCard();
+                  toast(curSt.last_install_state.message || '升级安装失败', false);
+                  return;
+                }
               }
             } else {
               sawDown = true;
             }
           } catch (_) {
+            clearTimeout(timer);
             sawDown = true;
+          } finally {
+            inFlight = false;
           }
-        }, 3000);
+        }, 2000);
       }
     };
 
@@ -847,6 +892,22 @@
         <div class="inline-controls">${advToggleHtml()}</div>
       </div>
       <div id="updater-status-slot">${renderStatusCard(st)}</div>
+      <div class="card">
+        <h3 style="margin-bottom:6px">手动上传更新包（离线升级）</h3>
+        <div class="muted small" style="margin-bottom:12px">适用于无法直连 GitHub 或离线环境；上传后将自动执行 QPKG 完整性、包标识及版本号检查（默认仅允许升级到高于当前运行版本的更新包）。</div>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <input type="file" id="upd-upload-file" accept=".qpkg" style="max-width:340px">
+          <label class="checkbox-row small"><input type="checkbox" id="upd-allow-downgrade"> 允许覆盖同版本或降级安装</label>
+          <button type="button" class="btn primary small" id="btn-upd-upload">${st.qts && st.qts.is_qts ? '上传并安装更新包' : '上传并校验更新包'}</button>
+        </div>
+        <div id="upd-upload-progress" class="hidden" style="margin-top:12px">
+          <div style="height:8px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden">
+            <div id="upd-upload-bar" style="height:100%;width:0%;background:var(--accent);transition:width .15s ease"></div>
+          </div>
+          <div class="muted small" id="upd-upload-ptext" style="margin-top:6px">准备上传…</div>
+        </div>
+        <div id="upd-upload-result" class="hidden" style="margin-top:12px"></div>
+      </div>
       <div class="card ${state.showAdvanced ? 'show-advanced' : ''}">
         <h3 style="margin-bottom:8px">自动更新策略</h3>
         <form id="srv-upd-form">
@@ -890,6 +951,114 @@
     bindAdvToggle(root);
     bindStatusActions();
     startPollingIfNeeded(st);
+
+    const btnUpload = $('#btn-upd-upload', root);
+    if (btnUpload) {
+      btnUpload.onclick = () => {
+        const fileInp = $('#upd-upload-file', root);
+        const allowDownEl = $('#upd-allow-downgrade', root);
+        const progWrap = $('#upd-upload-progress', root);
+        const progBar = $('#upd-upload-bar', root);
+        const progText = $('#upd-upload-ptext', root);
+        const resBox = $('#upd-upload-result', root);
+        const file = fileInp?.files?.[0];
+        if (!file) {
+          toast('请先选择本地 .qpkg 更新包文件', false);
+          return;
+        }
+        if (!file.name.toLowerCase().endsWith('.qpkg')) {
+          toast('仅支持上传 .qpkg 格式的插件包', false);
+          return;
+        }
+        if (file.size <= 0 || file.size > 128 * 1024 * 1024) {
+          toast('更新包大小无效（须为非空且不超过 128 MB）', false);
+          return;
+        }
+        const isQts = Boolean(st.qts && st.qts.is_qts);
+        const allowDowngrade = Boolean(allowDownEl?.checked);
+        const fmtBytes = window.QI.formatBytes || ((n) => `${n} B`);
+        const msg = isQts
+          ? `确认上传并校验「${file.name}」（${fmtBytes(file.size)}）？\n当前运行版本：v${st.current_version}${allowDowngrade ? '\n注意：已勾选允许覆盖同版本或降级安装。' : ''}\n校验通过后将自动热备数据库并重启服务完成升级。`
+          : `确认上传并校验「${file.name}」（${fmtBytes(file.size)}）？\n当前非 QTS 环境，仅执行完整性与版本检查（不执行安装）。`;
+        if (!confirm(msg)) return;
+
+        btnUpload.disabled = true;
+        if (resBox) { resBox.classList.add('hidden'); resBox.className = 'hidden'; resBox.textContent = ''; }
+        if (progWrap) progWrap.classList.remove('hidden');
+        if (progBar) progBar.style.width = '0%';
+        if (progText) progText.textContent = `正在上传 ${file.name}… 0%`;
+
+        const qs = new URLSearchParams({
+          filename: file.name,
+          allow_downgrade: allowDowngrade ? 'true' : 'false',
+          download_only: isQts ? 'false' : 'true',
+        });
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/api/admin/updater/upload?${qs.toString()}`);
+        xhr.setRequestHeader('X-Emby-Token', state.token);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const p = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+            if (progBar) progBar.style.width = `${p}%`;
+            if (progText) {
+              progText.textContent = p >= 100
+                ? '上传完成，正在校验 QPKG 完整性、包标识与版本号…'
+                : `正在上传 ${file.name}… ${p}% (${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)})`;
+            }
+          }
+        };
+        xhr.onload = async () => {
+          btnUpload.disabled = false;
+          let payload = {};
+          try { payload = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+          if (xhr.status >= 200 && xhr.status < 300) {
+            st = payload;
+            const ver = payload.uploaded_version ? `v${payload.uploaded_version}` : '';
+            const relLabel = payload.version_relation === 'downgrade'
+              ? '（降级）'
+              : (payload.version_relation === 'same' ? '（同版本覆盖）' : '（升级）');
+            const okText = payload.phase === 'installing'
+              ? `更新包校验通过 ${ver}${relLabel}，正在热备数据库并安装重启…`
+              : `更新包校验通过 ${ver}${relLabel}`;
+            if (progText) progText.textContent = '校验完成';
+            if (progBar) progBar.style.width = '100%';
+            if (resBox) {
+              resBox.className = 'notice ok';
+              resBox.textContent = okText;
+            }
+            if (fileInp) fileInp.value = '';
+            toast(okText);
+            refreshStatusCard();
+            if (logOpen) fetchUpdaterLog().catch(() => {});
+          } else {
+            const errMsg = payload.error || `上传失败 (HTTP ${xhr.status})`;
+            if (progWrap) progWrap.classList.add('hidden');
+            if (resBox) {
+              resBox.className = 'notice err';
+              resBox.textContent = errMsg;
+            }
+            toast(errMsg, false);
+            st = await api('/api/admin/updater/status').catch(() => st);
+            refreshStatusCard();
+            if (logOpen) fetchUpdaterLog().catch(() => {});
+          }
+        };
+        xhr.onerror = async () => {
+          btnUpload.disabled = false;
+          const errMsg = '网络中断，上传失败';
+          if (progWrap) progWrap.classList.add('hidden');
+          if (resBox) {
+            resBox.className = 'notice err';
+            resBox.textContent = errMsg;
+          }
+          toast(errMsg, false);
+          st = await api('/api/admin/updater/status').catch(() => st);
+          refreshStatusCard();
+        };
+        xhr.send(file);
+      };
+    }
 
     $('#srv-upd-form', root).onsubmit = async (e) => {
       e.preventDefault();

@@ -638,6 +638,11 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/admin/updater/check", post(admin_ext::updater_check))
         .route("/api/admin/updater/install", post(admin_ext::updater_install))
         .route("/api/admin/updater/download", get(admin_ext::updater_download))
+        .route(
+            "/api/admin/updater/upload",
+            post(admin_ext::updater_upload)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route("/api/admin/updater/log", get(admin_ext::updater_log))
         // 原生 Plex API（XML/JSON + WS）
         .merge(plex_router())

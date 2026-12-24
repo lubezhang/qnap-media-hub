@@ -2,15 +2,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use chrono::DateTime;
 use futures_util::stream::{self, StreamExt};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
-use reqwest::Client;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, RETRY_AFTER};
+use reqwest::{Client, Method, StatusCode, Url};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use crate::core::tmdb::{
     build_bilingual_query_variants, levenshtein_distance, TmdbEpisodeMetadata, TmdbMetadata,
@@ -23,6 +24,583 @@ pub const DEFAULT_PLEX_METADATA_URL: &str = "https://metadata.provider.plex.tv";
 pub const PLEX_PROVIDER_VERSION: &str = "5.1";
 const FEATURE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_ARTWORK_CANDIDATES: usize = 12;
+
+// 对齐 Plex Media Server 1.43.5 静态分析实证参数
+pub const PLEX_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const PLEX_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+pub const PLEX_MAX_REDIRECTS: usize = 8;
+pub const PLEX_HTTP_POOL_IDLE_PER_HOST: usize = 5;
+pub const PLEX_ARTWORK_CONCURRENCY: usize = 4;
+pub const PLEX_AVATAR_CONCURRENCY: usize = 3;
+pub const PLEX_BACKOFF_STEP_SECS: u64 = 30;
+pub const PLEX_BACKOFF_MAX_SECS: u64 = 3600;
+const PLEX_REMOTE_MIN_INTERVAL: Duration = Duration::from_millis(200);
+const MATCH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const METADATA_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const RESPONSE_CACHE_MAX_ENTRIES: usize = 512;
+
+/// 严格对齐 Plex `sub_9a0f30` (`PMS MA PostProc`)：`hardware_concurrency >= 3 ? 3 : 1`
+pub fn compute_metadata_concurrency_for_cores(cores: usize) -> usize {
+    if cores >= 3 {
+        3
+    } else {
+        1
+    }
+}
+
+/// 获取当前宿主机对应的 Plex 元数据刮削并发上限（最高 3）
+pub fn compute_metadata_concurrency() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    compute_metadata_concurrency_for_cores(cores)
+}
+
+/// 对齐 Plex `sub_9a6a8c` 提供端退避公式：`min(30s * consecutive_failures, 3600s)`
+pub fn compute_plex_backoff_secs(consecutive_failures: u32) -> u64 {
+    u64::from(consecutive_failures.max(1))
+        .saturating_mul(PLEX_BACKOFF_STEP_SECS)
+        .min(PLEX_BACKOFF_MAX_SECS)
+}
+
+/// 解析 HTTP `Retry-After` 响应头（支持秒数或 RFC 2822 HTTP-date），钳制到 `[1s, 3600s]`
+pub fn parse_retry_after_header(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs.clamp(1, PLEX_BACKOFF_MAX_SECS)));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        let now = chrono::Utc::now();
+        let diff = dt.with_timezone(&chrono::Utc).signed_duration_since(now);
+        let secs = diff.num_seconds().max(1) as u64;
+        return Some(Duration::from_secs(secs.clamp(1, PLEX_BACKOFF_MAX_SECS)));
+    }
+    None
+}
+
+fn is_loopback_base_url(base_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower == "localhost" {
+        return true;
+    }
+    host_lower
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// 对齐 Plex `sub_9824e0` 云端 `metadata` 服务健康状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderHealthStatus {
+    Online,
+    Throttled,
+    Overloaded,
+    Unauthorized,
+    Offline,
+}
+
+impl ProviderHealthStatus {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Throttled => "throttled",
+            Self::Overloaded => "overloaded",
+            Self::Unauthorized => "unauthorized",
+            Self::Offline => "offline",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderStatusSnapshot {
+    pub status: ProviderHealthStatus,
+    pub consecutive_failures: u32,
+    pub retry_after_secs: u64,
+    pub metadata_concurrency_limit: usize,
+    pub artwork_concurrency_limit: usize,
+    pub last_error: Option<String>,
+}
+
+struct CachedJsonEntry {
+    value: Value,
+    fetched_at: Instant,
+    ttl: Duration,
+}
+
+struct ProviderRuntimeState {
+    status: ProviderHealthStatus,
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+    last_error: Option<String>,
+    features: Option<DiscoveredFeatures>,
+    response_cache: HashMap<String, CachedJsonEntry>,
+}
+
+impl Default for ProviderRuntimeState {
+    fn default() -> Self {
+        Self {
+            status: ProviderHealthStatus::Online,
+            consecutive_failures: 0,
+            retry_after: None,
+            last_error: None,
+            features: None,
+            response_cache: HashMap::new(),
+        }
+    }
+}
+
+struct PlexRuntimeController {
+    metadata_limit: usize,
+    artwork_limit: usize,
+    metadata_sem: Arc<Semaphore>,
+    artwork_sem: Arc<Semaphore>,
+    http_clients: std::sync::Mutex<HashMap<String, Client>>,
+    providers: std::sync::Mutex<HashMap<String, ProviderRuntimeState>>,
+    host_pacing: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<Option<Instant>>>>>,
+}
+
+impl PlexRuntimeController {
+    fn new() -> Self {
+        let metadata_limit = compute_metadata_concurrency();
+        let artwork_limit = PLEX_ARTWORK_CONCURRENCY;
+        Self {
+            metadata_limit,
+            artwork_limit,
+            metadata_sem: Arc::new(Semaphore::new(metadata_limit)),
+            artwork_sem: Arc::new(Semaphore::new(artwork_limit)),
+            http_clients: std::sync::Mutex::new(HashMap::new()),
+            providers: std::sync::Mutex::new(HashMap::new()),
+            host_pacing: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_or_build_http_client(&self, proxy: &str) -> Option<Client> {
+        let key = proxy.trim().to_string();
+        if let Ok(map) = self.http_clients.lock() {
+            if let Some(c) = map.get(&key) {
+                return Some(c.clone());
+            }
+        }
+        let mut builder = Client::builder()
+            .connect_timeout(PLEX_CONNECT_TIMEOUT)
+            .timeout(PLEX_REQUEST_TIMEOUT)
+            .pool_max_idle_per_host(PLEX_HTTP_POOL_IDLE_PER_HOST)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(format!("QnapMediaHub/{}", env!("CARGO_PKG_VERSION")));
+        if !key.is_empty() {
+            if let Ok(p) = reqwest::Proxy::all(&key) {
+                builder = builder.proxy(p);
+            }
+        }
+        let client = builder.build().ok()?;
+        if let Ok(mut map) = self.http_clients.lock() {
+            let entry = map.entry(key).or_insert_with(|| client.clone());
+            return Some(entry.clone());
+        }
+        Some(client)
+    }
+
+    fn check_cooldown(&self, base_url: &str) -> Result<(), String> {
+        let Ok(mut map) = self.providers.lock() else {
+            return Ok(());
+        };
+        let Some(st) = map.get_mut(base_url) else {
+            return Ok(());
+        };
+        if let Some(until) = st.retry_after {
+            let now = Instant::now();
+            if until > now {
+                let rem = until.duration_since(now).as_secs().max(1);
+                return Err(format!(
+                    "Plex 元数据服务处于 {} 冷却中，请 {} 秒后重试",
+                    st.status.as_label(),
+                    rem
+                ));
+            }
+            st.retry_after = None;
+        }
+        Ok(())
+    }
+
+    fn is_in_cooldown(&self, base_url: &str) -> bool {
+        self.check_cooldown(base_url).is_err()
+    }
+
+    fn record_success(&self, base_url: &str) {
+        if let Ok(mut map) = self.providers.lock() {
+            let st = map.entry(base_url.to_string()).or_default();
+            st.status = ProviderHealthStatus::Online;
+            st.consecutive_failures = 0;
+            st.retry_after = None;
+            st.last_error = None;
+        }
+    }
+
+    fn record_http_failure(
+        &self,
+        base_url: &str,
+        status_code: u16,
+        retry_after_hdr: Option<Duration>,
+        is_discovery: bool,
+        err_msg: &str,
+    ) -> bool {
+        let Ok(mut map) = self.providers.lock() else {
+            return false;
+        };
+        let st = map.entry(base_url.to_string()).or_default();
+        let now = Instant::now();
+        match status_code {
+            429 | 423 => {
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                st.status = ProviderHealthStatus::Throttled;
+                let cooldown = retry_after_hdr.unwrap_or_else(|| {
+                    Duration::from_secs(compute_plex_backoff_secs(st.consecutive_failures))
+                });
+                st.retry_after = Some(now + cooldown);
+                st.last_error = Some(err_msg.to_string());
+                tracing::warn!(
+                    base_url,
+                    status = status_code,
+                    retry_after_secs = cooldown.as_secs(),
+                    failures = st.consecutive_failures,
+                    "Plex 元数据服务限流，已进入冷却"
+                );
+                true
+            }
+            503 => {
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                st.status = ProviderHealthStatus::Overloaded;
+                let cooldown = retry_after_hdr.unwrap_or_else(|| {
+                    Duration::from_secs(compute_plex_backoff_secs(st.consecutive_failures))
+                });
+                st.retry_after = Some(now + cooldown);
+                st.last_error = Some(err_msg.to_string());
+                tracing::warn!(
+                    base_url,
+                    status = status_code,
+                    retry_after_secs = cooldown.as_secs(),
+                    failures = st.consecutive_failures,
+                    "Plex 元数据服务过载，已进入冷却"
+                );
+                true
+            }
+            401 | 403 => {
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                st.status = ProviderHealthStatus::Unauthorized;
+                let cooldown =
+                    Duration::from_secs(compute_plex_backoff_secs(st.consecutive_failures));
+                st.retry_after = Some(now + cooldown);
+                st.last_error = Some(err_msg.to_string());
+                tracing::warn!(
+                    base_url,
+                    status = status_code,
+                    retry_after_secs = cooldown.as_secs(),
+                    "Plex 元数据服务鉴权失败，已进入冷却"
+                );
+                true
+            }
+            500..=599 => {
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                st.last_error = Some(err_msg.to_string());
+                if is_discovery || st.consecutive_failures >= 3 {
+                    let cooldown =
+                        Duration::from_secs(compute_plex_backoff_secs(st.consecutive_failures));
+                    st.status = ProviderHealthStatus::Offline;
+                    st.retry_after = Some(now + cooldown);
+                    tracing::warn!(
+                        base_url,
+                        status = status_code,
+                        retry_after_secs = cooldown.as_secs(),
+                        failures = st.consecutive_failures,
+                        "Plex 元数据服务连续 5xx 失败，已进入冷却"
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn record_transport_failure(&self, base_url: &str, is_discovery: bool, err_msg: &str) -> bool {
+        let Ok(mut map) = self.providers.lock() else {
+            return false;
+        };
+        let st = map.entry(base_url.to_string()).or_default();
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        st.last_error = Some(err_msg.to_string());
+        if is_discovery || st.consecutive_failures >= 3 {
+            let cooldown = Duration::from_secs(compute_plex_backoff_secs(st.consecutive_failures));
+            st.status = ProviderHealthStatus::Offline;
+            st.retry_after = Some(Instant::now() + cooldown);
+            tracing::warn!(
+                base_url,
+                retry_after_secs = cooldown.as_secs(),
+                failures = st.consecutive_failures,
+                "Plex 元数据服务连接失败，已进入冷却"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset_provider(&self, base_url: &str) {
+        if let Ok(mut map) = self.providers.lock() {
+            if let Some(st) = map.get_mut(base_url) {
+                st.status = ProviderHealthStatus::Online;
+                st.consecutive_failures = 0;
+                st.retry_after = None;
+                st.last_error = None;
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn clear_provider_all(&self, base_url: &str) {
+        if let Ok(mut map) = self.providers.lock() {
+            map.remove(base_url);
+        }
+        if let Ok(mut pacing) = self.host_pacing.lock() {
+            pacing.remove(base_url);
+        }
+    }
+
+    fn status_snapshot(&self, base_url: &str) -> ProviderStatusSnapshot {
+        let Ok(mut map) = self.providers.lock() else {
+            return ProviderStatusSnapshot {
+                status: ProviderHealthStatus::Online,
+                consecutive_failures: 0,
+                retry_after_secs: 0,
+                metadata_concurrency_limit: self.metadata_limit,
+                artwork_concurrency_limit: self.artwork_limit,
+                last_error: None,
+            };
+        };
+        let Some(st) = map.get_mut(base_url) else {
+            return ProviderStatusSnapshot {
+                status: ProviderHealthStatus::Online,
+                consecutive_failures: 0,
+                retry_after_secs: 0,
+                metadata_concurrency_limit: self.metadata_limit,
+                artwork_concurrency_limit: self.artwork_limit,
+                last_error: None,
+            };
+        };
+        let now = Instant::now();
+        let retry_after_secs = match st.retry_after {
+            Some(until) if until > now => until.duration_since(now).as_secs().max(1),
+            Some(_) => {
+                st.retry_after = None;
+                0
+            }
+            None => 0,
+        };
+        ProviderStatusSnapshot {
+            status: st.status,
+            consecutive_failures: st.consecutive_failures,
+            retry_after_secs,
+            metadata_concurrency_limit: self.metadata_limit,
+            artwork_concurrency_limit: self.artwork_limit,
+            last_error: st.last_error.clone(),
+        }
+    }
+
+    fn get_cached_features(&self, base_url: &str) -> Option<DiscoveredFeatures> {
+        let map = self.providers.lock().ok()?;
+        let f = map.get(base_url)?.features.as_ref()?;
+        if f.fetched_at
+            .map(|t| t.elapsed() < FEATURE_CACHE_TTL)
+            .unwrap_or(false)
+        {
+            Some(f.clone())
+        } else {
+            None
+        }
+    }
+
+    fn set_cached_features(&self, base_url: &str, features: DiscoveredFeatures) {
+        if let Ok(mut map) = self.providers.lock() {
+            map.entry(base_url.to_string()).or_default().features = Some(features);
+        }
+    }
+
+    fn get_cached_json(&self, base_url: &str, key: &str) -> Option<Value> {
+        let mut map = self.providers.lock().ok()?;
+        let st = map.get_mut(base_url)?;
+        if let Some(entry) = st.response_cache.get(key) {
+            if entry.fetched_at.elapsed() < entry.ttl {
+                return Some(entry.value.clone());
+            }
+        }
+        st.response_cache.remove(key);
+        None
+    }
+
+    fn put_cached_json(&self, base_url: &str, key: String, value: Value, ttl: Duration) {
+        let Ok(mut map) = self.providers.lock() else {
+            return;
+        };
+        let st = map.entry(base_url.to_string()).or_default();
+        if st.response_cache.len() >= RESPONSE_CACHE_MAX_ENTRIES {
+            st.response_cache
+                .retain(|_, v| v.fetched_at.elapsed() < v.ttl);
+            if st.response_cache.len() >= RESPONSE_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = st
+                    .response_cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.fetched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    st.response_cache.remove(&oldest_key);
+                }
+            }
+        }
+        st.response_cache.insert(
+            key,
+            CachedJsonEntry {
+                value,
+                fetched_at: Instant::now(),
+                ttl,
+            },
+        );
+    }
+
+    async fn pace_request(&self, base_url: &str) {
+        if is_loopback_base_url(base_url) {
+            return;
+        }
+        let pacing_lock = {
+            let Ok(mut map) = self.host_pacing.lock() else {
+                return;
+            };
+            map.entry(base_url.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                .clone()
+        };
+        let mut last = pacing_lock.lock().await;
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < PLEX_REMOTE_MIN_INTERVAL {
+                tokio::time::sleep(PLEX_REMOTE_MIN_INTERVAL - elapsed).await;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+}
+
+static PLEX_RUNTIME: OnceLock<PlexRuntimeController> = OnceLock::new();
+
+fn plex_runtime() -> &'static PlexRuntimeController {
+    PLEX_RUNTIME.get_or_init(PlexRuntimeController::new)
+}
+
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .map(|h| h.to_ascii_lowercase())
+            .as_deref()
+            == b.host_str()
+                .map(|h| h.to_ascii_lowercase())
+                .as_deref()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// 发送 HTTP 请求并手工处理最多 `PLEX_MAX_REDIRECTS` (8) 跳重定向。
+/// 对齐 Plex `sub_11a6eec`：一旦发生跨域重定向，立即剥离所有 `X-Plex-*` 及 `Authorization` 请求头，防止令牌泄露。
+async fn send_with_safe_redirects(
+    http: &Client,
+    initial_method: Method,
+    initial_url: &str,
+    mut headers: HeaderMap,
+    json_body: Option<&Value>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut method = initial_method;
+    let mut current_url = initial_url.to_string();
+    let mut send_body = json_body.is_some();
+
+    for hop in 0..=PLEX_MAX_REDIRECTS {
+        let mut req = http.request(method.clone(), &current_url).headers(headers.clone());
+        if send_body && matches!(method, Method::POST | Method::PUT) {
+            if let Some(body) = json_body {
+                req = req.json(body);
+            }
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let is_redirect = matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        );
+        if !is_redirect || hop == PLEX_MAX_REDIRECTS {
+            return Ok(resp);
+        }
+        let Some(loc_raw) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+            return Ok(resp);
+        };
+        let Ok(base_parsed) = Url::parse(&current_url) else {
+            return Ok(resp);
+        };
+        let Ok(next_parsed) = base_parsed.join(loc_raw.trim()) else {
+            return Ok(resp);
+        };
+        if !matches!(next_parsed.scheme(), "http" | "https") {
+            return Ok(resp);
+        }
+        if !is_same_origin(&base_parsed, &next_parsed) {
+            let to_remove: Vec<reqwest::header::HeaderName> = headers
+                .keys()
+                .filter(|k| {
+                    let name = k.as_str().to_ascii_lowercase();
+                    name.starts_with("x-plex-") || *k == AUTHORIZATION
+                })
+                .cloned()
+                .collect();
+            if !to_remove.is_empty() {
+                tracing::debug!(
+                    from_host = ?base_parsed.host_str(),
+                    to_host = ?next_parsed.host_str(),
+                    dropped_count = to_remove.len(),
+                    "Dropping X-Plex-* headers due to cross-origin redirect"
+                );
+                for name in to_remove {
+                    headers.remove(name);
+                }
+            }
+        }
+        if matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+        ) && method == Method::POST
+        {
+            method = Method::GET;
+            send_body = false;
+            headers.remove(CONTENT_TYPE);
+        }
+        current_url = next_parsed.to_string();
+    }
+    unreachable!()
+}
+
+enum MetadataCallError {
+    Abort(String),
+    Retryable(String),
+}
 
 /// 合并全局设置、媒体库偏好与单条目覆盖后的有效 Plex 代理参数
 #[derive(Debug, Clone)]
@@ -271,7 +849,6 @@ pub struct PlexAgentClient {
     token: Option<String>,
     client_id: String,
     pub prefs: EffectivePlexPrefs,
-    features: Arc<RwLock<Option<DiscoveredFeatures>>>,
 }
 
 impl PlexAgentClient {
@@ -303,14 +880,8 @@ impl PlexAgentClient {
             return None;
         }
 
-        let mut builder = Client::builder().timeout(Duration::from_secs(15));
         let proxy = settings.http_proxy.trim();
-        if !proxy.is_empty() {
-            if let Ok(p) = reqwest::Proxy::all(proxy) {
-                builder = builder.proxy(p);
-            }
-        }
-        let http = builder.build().ok()?;
+        let http = plex_runtime().get_or_build_http_client(proxy)?;
         let base_host = extract_host(&base_url);
         let prefs = EffectivePlexPrefs::resolve(settings, lib, item_prefs);
         let cid = if client_id.trim().is_empty() {
@@ -326,12 +897,24 @@ impl PlexAgentClient {
             token,
             client_id: cid,
             prefs,
-            features: Arc::new(RwLock::new(None)),
         })
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn provider_status(&self) -> ProviderStatusSnapshot {
+        plex_runtime().status_snapshot(&self.base_url)
+    }
+
+    pub fn is_in_cooldown(&self) -> bool {
+        plex_runtime().is_in_cooldown(&self.base_url)
+    }
+
+    pub fn reset_provider_state(base_url: &str) {
+        let normalized = base_url.trim().trim_end_matches('/');
+        plex_runtime().clear_provider_all(normalized);
     }
 
     /// 构造对齐 Plex 1.43.5 `sub_104cd44` / `sub_e1905c` / `sub_9849bc` 的标准请求头
@@ -368,52 +951,169 @@ impl PlexAgentClient {
         h
     }
 
-    /// 请求 `GET <base_url>?includePreferences=1`，解析 `MediaProvider.Feature[]`
-    pub async fn discover(&self) -> Result<DiscoveredFeatures, String> {
-        {
-            let guard = self.features.read().await;
-            if let Some(ref f) = *guard {
-                if f.fetched_at
-                    .map(|t| t.elapsed() < FEATURE_CACHE_TTL)
-                    .unwrap_or(false)
-                {
-                    return Ok(f.clone());
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_metadata_json(
+        &self,
+        method: Method,
+        url: &str,
+        query: &[(&str, &str)],
+        json_body: Option<&Value>,
+        cache_key: Option<String>,
+        cache_ttl: Duration,
+        is_discovery: bool,
+        bypass_cache: bool,
+        op_label: &str,
+    ) -> Result<Value, MetadataCallError> {
+        let rt = plex_runtime();
+        if !bypass_cache {
+            if let Some(ref key) = cache_key {
+                if let Some(cached) = rt.get_cached_json(&self.base_url, key) {
+                    return Ok(cached);
                 }
             }
         }
 
-        let url = format!("{}/?includePreferences=1", self.base_url);
-        let resp = self
-            .http
-            .get(&url)
-            .headers(self.build_headers(false))
-            .send()
+        if let Err(msg) = rt.check_cooldown(&self.base_url) {
+            return Err(MetadataCallError::Abort(msg));
+        }
+
+        let _permit = rt
+            .metadata_sem
+            .acquire()
             .await
-            .map_err(|e| format!("Plex 元数据提供端发现失败: {e}"))?;
+            .map_err(|_| MetadataCallError::Abort("Plex 元数据并发闸门已关闭".to_string()))?;
+
+        // 获取信号量后二次检查冷却状态，避免排队请求继续撞向已被熔断的提供端
+        if let Err(msg) = rt.check_cooldown(&self.base_url) {
+            return Err(MetadataCallError::Abort(msg));
+        }
+
+        rt.pace_request(&self.base_url).await;
+
+        let final_url = if query.is_empty() {
+            url.to_string()
+        } else if let Ok(mut parsed) = Url::parse(url) {
+            {
+                let mut pairs = parsed.query_pairs_mut();
+                for (k, v) in query {
+                    pairs.append_pair(k, v);
+                }
+            }
+            parsed.to_string()
+        } else {
+            url.to_string()
+        };
+
+        let headers = self.build_headers(json_body.is_some());
+        let resp = match send_with_safe_redirects(&self.http, method, &final_url, headers, json_body)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("{op_label}失败: {e}");
+                let tripped = rt.record_transport_failure(&self.base_url, is_discovery, &msg);
+                return if tripped {
+                    Err(MetadataCallError::Abort(msg))
+                } else {
+                    Err(MetadataCallError::Retryable(msg))
+                };
+            }
+        };
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!("Plex 元数据提供端发现返回 HTTP {}", status.as_u16()));
+            let code = status.as_u16();
+            let retry_after_hdr = resp
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_header);
+            let msg = if let Some(ra) = retry_after_hdr {
+                format!("{op_label}返回 HTTP {code} (Retry-After: {}s)", ra.as_secs())
+            } else {
+                format!("{op_label}返回 HTTP {code}")
+            };
+            let tripped = rt.record_http_failure(
+                &self.base_url,
+                code,
+                retry_after_hdr,
+                is_discovery,
+                &msg,
+            );
+            return if tripped || matches!(code, 401 | 403 | 423 | 429 | 503) {
+                Err(MetadataCallError::Abort(msg))
+            } else {
+                Err(MetadataCallError::Retryable(msg))
+            };
         }
-        let body: Value = resp
+
+        let val: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Plex 元数据提供端响应解析失败: {e}"))?;
+            .map_err(|e| MetadataCallError::Retryable(format!("{op_label} JSON 解析失败: {e}")))?;
+
+        rt.record_success(&self.base_url);
+        if let Some(key) = cache_key {
+            rt.put_cached_json(&self.base_url, key, val.clone(), cache_ttl);
+        }
+        Ok(val)
+    }
+
+    /// 请求 `GET <base_url>?includePreferences=1`，解析 `MediaProvider.Feature[]`
+    pub async fn discover(&self) -> Result<DiscoveredFeatures, String> {
+        if let Some(f) = plex_runtime().get_cached_features(&self.base_url) {
+            return Ok(f);
+        }
+        self.discover_inner(false).await
+    }
+
+    /// 清除当前提供端冷却状态并强制发起实时连通性发现探测
+    pub async fn discover_fresh(&self) -> Result<DiscoveredFeatures, String> {
+        plex_runtime().reset_provider(&self.base_url);
+        self.discover_inner(true).await
+    }
+
+    async fn discover_inner(&self, bypass_cache: bool) -> Result<DiscoveredFeatures, String> {
+        let url = format!("{}/?includePreferences=1", self.base_url);
+        let body = self
+            .execute_metadata_json(
+                Method::GET,
+                &url,
+                &[],
+                None,
+                None,
+                FEATURE_CACHE_TTL,
+                true,
+                bypass_cache,
+                "Plex 元数据提供端发现",
+            )
+            .await
+            .map_err(|e| match e {
+                MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
+            })?;
 
         let mut features = parse_media_provider_features(&body);
         features.fetched_at = Some(Instant::now());
-
-        let mut guard = self.features.write().await;
-        *guard = Some(features.clone());
+        plex_runtime().set_cached_features(&self.base_url, features.clone());
         Ok(features)
     }
 
-    async fn ensure_features(&self) -> DiscoveredFeatures {
+    async fn ensure_features(&self) -> Result<DiscoveredFeatures, String> {
+        if let Some(f) = plex_runtime().get_cached_features(&self.base_url) {
+            return Ok(f);
+        }
+        if let Err(msg) = plex_runtime().check_cooldown(&self.base_url) {
+            return Err(msg);
+        }
         match self.discover().await {
-            Ok(f) => f,
+            Ok(f) => Ok(f),
             Err(e) => {
-                tracing::debug!(error = %e, "Plex 提供端自描述发现失败，回退默认 Feature 路径");
-                DiscoveredFeatures::default()
+                if plex_runtime().is_in_cooldown(&self.base_url) {
+                    Err(e)
+                } else {
+                    tracing::debug!(error = %e, "Plex 提供端自描述发现失败，回退默认 Feature 路径");
+                    Ok(DiscoveredFeatures::default())
+                }
             }
         }
     }
@@ -428,7 +1128,7 @@ impl PlexAgentClient {
         file_hash: Option<&str>,
         manual: bool,
     ) -> Result<Vec<TmdbSearchCandidate>, String> {
-        let features = self.ensure_features().await;
+        let features = self.ensure_features().await?;
         let url = join_provider_url(&self.base_url, &features.match_path);
         let variants = build_bilingual_query_variants(title);
         if variants.is_empty() && guid.is_none() {
@@ -455,28 +1155,38 @@ impl PlexAgentClient {
                 manual,
                 self.prefs.include_adult,
             );
-            let resp = match self
-                .http
-                .post(&url)
-                .headers(self.build_headers(true))
-                .json(&body)
-                .send()
+            let cache_key = (!manual).then(|| {
+                format!(
+                    "match:movie:{}:{}:{}:{}:{}:{}",
+                    qv.to_lowercase(),
+                    year.unwrap_or(0),
+                    guid.unwrap_or(""),
+                    self.prefs.language,
+                    self.prefs.country,
+                    self.prefs.include_adult
+                )
+            });
+            let json_val = match self
+                .execute_metadata_json(
+                    Method::POST,
+                    &url,
+                    &[],
+                    Some(&body),
+                    cache_key,
+                    MATCH_CACHE_TTL,
+                    false,
+                    manual,
+                    "Plex 电影匹配",
+                )
                 .await
             {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = Some(format!("Plex 电影匹配请求失败: {e}"));
-                    continue;
-                }
-            };
-            if !resp.status().is_success() {
-                last_err = Some(format!("Plex 电影匹配返回 HTTP {}", resp.status().as_u16()));
-                continue;
-            }
-            let json_val: Value = match resp.json().await {
                 Ok(v) => v,
-                Err(e) => {
-                    last_err = Some(format!("Plex 电影匹配 JSON 解析失败: {e}"));
+                Err(MetadataCallError::Abort(e)) => {
+                    // 限流/过载/鉴权失败/冷却态立即中止双语变体重试循环
+                    return Err(e);
+                }
+                Err(MetadataCallError::Retryable(e)) => {
+                    last_err = Some(e);
                     continue;
                 }
             };
@@ -515,7 +1225,7 @@ impl PlexAgentClient {
         filename: Option<&str>,
         manual: bool,
     ) -> Result<Vec<TmdbSearchCandidate>, String> {
-        let features = self.ensure_features().await;
+        let features = self.ensure_features().await?;
         let url = join_provider_url(&self.base_url, &features.match_path);
         let variants = build_bilingual_query_variants(title);
         if variants.is_empty() && guid.is_none() {
@@ -542,28 +1252,38 @@ impl PlexAgentClient {
                 self.prefs.include_adult,
                 &self.prefs.show_ordering,
             );
-            let resp = match self
-                .http
-                .post(&url)
-                .headers(self.build_headers(true))
-                .json(&body)
-                .send()
+            let cache_key = (!manual).then(|| {
+                format!(
+                    "match:tv:{}:{}:{}:{}:{}:{}:{}",
+                    qv.to_lowercase(),
+                    year.unwrap_or(0),
+                    guid.unwrap_or(""),
+                    self.prefs.language,
+                    self.prefs.country,
+                    self.prefs.show_ordering,
+                    self.prefs.include_adult
+                )
+            });
+            let json_val = match self
+                .execute_metadata_json(
+                    Method::POST,
+                    &url,
+                    &[],
+                    Some(&body),
+                    cache_key,
+                    MATCH_CACHE_TTL,
+                    false,
+                    manual,
+                    "Plex 剧集匹配",
+                )
                 .await
             {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = Some(format!("Plex 剧集匹配请求失败: {e}"));
-                    continue;
-                }
-            };
-            if !resp.status().is_success() {
-                last_err = Some(format!("Plex 剧集匹配返回 HTTP {}", resp.status().as_u16()));
-                continue;
-            }
-            let json_val: Value = match resp.json().await {
                 Ok(v) => v,
-                Err(e) => {
-                    last_err = Some(format!("Plex 剧集匹配 JSON 解析失败: {e}"));
+                Err(MetadataCallError::Abort(e)) => {
+                    return Err(e);
+                }
+                Err(MetadataCallError::Retryable(e)) => {
+                    last_err = Some(e);
                     continue;
                 }
             };
@@ -639,11 +1359,31 @@ impl PlexAgentClient {
         rating_key: &str,
         auto_collections: bool,
     ) -> Result<TmdbMetadata, String> {
+        self.fetch_movie_by_key_inner(rating_key, auto_collections, false)
+            .await
+    }
+
+    /// 电影详情（绕过本地短周期缓存，用于手动刷新/Fix Match，仍受并发闸门与熔断保护）
+    pub async fn fetch_movie_by_key_fresh(
+        &self,
+        rating_key: &str,
+        auto_collections: bool,
+    ) -> Result<TmdbMetadata, String> {
+        self.fetch_movie_by_key_inner(rating_key, auto_collections, true)
+            .await
+    }
+
+    async fn fetch_movie_by_key_inner(
+        &self,
+        rating_key: &str,
+        auto_collections: bool,
+        bypass_cache: bool,
+    ) -> Result<TmdbMetadata, String> {
         let clean_key = rating_key.trim();
         if !is_safe_rating_key(clean_key) {
             return Err("非法的 Plex ratingKey".to_string());
         }
-        let features = self.ensure_features().await;
+        let features = self.ensure_features().await?;
         let url = join_provider_url(
             &self.base_url,
             &format!("{}/{}", features.metadata_path.trim_end_matches('/'), clean_key),
@@ -652,21 +1392,26 @@ impl PlexAgentClient {
         if !auto_collections {
             params.push(("excludeElements", "Collection"));
         }
-        let resp = self
-            .http
-            .get(&url)
-            .headers(self.build_headers(false))
-            .query(&params)
-            .send()
+        let cache_key = Some(format!(
+            "meta:movie:{clean_key}:{}:{}:{auto_collections}",
+            self.prefs.language, self.prefs.country
+        ));
+        let val = self
+            .execute_metadata_json(
+                Method::GET,
+                &url,
+                &params,
+                None,
+                cache_key,
+                METADATA_CACHE_TTL,
+                false,
+                bypass_cache,
+                "Plex 获取电影详情",
+            )
             .await
-            .map_err(|e| format!("Plex 获取电影详情失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Plex 获取电影详情返回 HTTP {}", resp.status().as_u16()));
-        }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Plex 电影详情 JSON 解析失败: {e}"))?;
+            .map_err(|e| match e {
+                MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
+            })?;
         let meta = extract_metadata_array(&val)
             .into_iter()
             .next()
@@ -676,11 +1421,24 @@ impl PlexAgentClient {
 
     /// 剧集详情（对齐 `sub_9b6358`）
     pub async fn fetch_tv_by_key(&self, rating_key: &str) -> Result<TmdbMetadata, String> {
+        self.fetch_tv_by_key_inner(rating_key, false).await
+    }
+
+    /// 剧集详情（绕过本地短周期缓存，用于手动刷新/Fix Match，仍受并发闸门与熔断保护）
+    pub async fn fetch_tv_by_key_fresh(&self, rating_key: &str) -> Result<TmdbMetadata, String> {
+        self.fetch_tv_by_key_inner(rating_key, true).await
+    }
+
+    async fn fetch_tv_by_key_inner(
+        &self,
+        rating_key: &str,
+        bypass_cache: bool,
+    ) -> Result<TmdbMetadata, String> {
         let clean_key = rating_key.trim();
         if !is_safe_rating_key(clean_key) {
             return Err("非法的 Plex ratingKey".to_string());
         }
-        let features = self.ensure_features().await;
+        let features = self.ensure_features().await?;
         let url = join_provider_url(
             &self.base_url,
             &format!("{}/{}", features.metadata_path.trim_end_matches('/'), clean_key),
@@ -690,21 +1448,26 @@ impl PlexAgentClient {
             ("includeChildren", "1"),
             ("episodeOrder", self.prefs.show_ordering.as_str()),
         ];
-        let resp = self
-            .http
-            .get(&url)
-            .headers(self.build_headers(false))
-            .query(&params)
-            .send()
+        let cache_key = Some(format!(
+            "meta:show:{clean_key}:{}:{}:{}",
+            self.prefs.language, self.prefs.country, self.prefs.show_ordering
+        ));
+        let val = self
+            .execute_metadata_json(
+                Method::GET,
+                &url,
+                &params,
+                None,
+                cache_key,
+                METADATA_CACHE_TTL,
+                false,
+                bypass_cache,
+                "Plex 获取剧集详情",
+            )
             .await
-            .map_err(|e| format!("Plex 获取剧集详情失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Plex 获取剧集详情返回 HTTP {}", resp.status().as_u16()));
-        }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Plex 剧集详情 JSON 解析失败: {e}"))?;
+            .map_err(|e| match e {
+                MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
+            })?;
         let meta = extract_metadata_array(&val)
             .into_iter()
             .next()
@@ -722,28 +1485,30 @@ impl PlexAgentClient {
         if !is_safe_rating_key(clean_key) {
             return Err("非法的 Plex 剧集 ratingKey".to_string());
         }
-        let features = self.ensure_features().await;
+        let features = self.ensure_features().await?;
         let meta_base = features.metadata_path.trim_end_matches('/');
 
         let seasons_url = join_provider_url(&self.base_url, &format!("{meta_base}/{clean_key}/children"));
-        let seasons_resp = self
-            .http
-            .get(&seasons_url)
-            .headers(self.build_headers(false))
-            .query(&[("episodeOrder", self.prefs.show_ordering.as_str())])
-            .send()
+        let seasons_cache_key = Some(format!(
+            "meta:seasons:{clean_key}:{}:{}:{}",
+            self.prefs.language, self.prefs.country, self.prefs.show_ordering
+        ));
+        let seasons_val = self
+            .execute_metadata_json(
+                Method::GET,
+                &seasons_url,
+                &[("episodeOrder", self.prefs.show_ordering.as_str())],
+                None,
+                seasons_cache_key,
+                METADATA_CACHE_TTL,
+                false,
+                false,
+                "Plex 获取季列表",
+            )
             .await
-            .map_err(|e| format!("Plex 获取季列表失败: {e}"))?;
-        if !seasons_resp.status().is_success() {
-            return Err(format!(
-                "Plex 获取季列表返回 HTTP {}",
-                seasons_resp.status().as_u16()
-            ));
-        }
-        let seasons_val: Value = seasons_resp
-            .json()
-            .await
-            .map_err(|e| format!("Plex 季列表 JSON 解析失败: {e}"))?;
+            .map_err(|e| match e {
+                MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
+            })?;
 
         let season_node = extract_metadata_array(&seasons_val)
             .into_iter()
@@ -781,24 +1546,26 @@ impl PlexAgentClient {
 
         let eps_url =
             join_provider_url(&self.base_url, &format!("{meta_base}/{season_key}/children"));
-        let eps_resp = self
-            .http
-            .get(&eps_url)
-            .headers(self.build_headers(false))
-            .query(&[("episodeOrder", self.prefs.show_ordering.as_str())])
-            .send()
+        let eps_cache_key = Some(format!(
+            "meta:episodes:{season_key}:{}:{}:{}",
+            self.prefs.language, self.prefs.country, self.prefs.show_ordering
+        ));
+        let eps_val = self
+            .execute_metadata_json(
+                Method::GET,
+                &eps_url,
+                &[("episodeOrder", self.prefs.show_ordering.as_str())],
+                None,
+                eps_cache_key,
+                METADATA_CACHE_TTL,
+                false,
+                false,
+                "Plex 获取分集列表",
+            )
             .await
-            .map_err(|e| format!("Plex 获取分集列表失败: {e}"))?;
-        if !eps_resp.status().is_success() {
-            return Err(format!(
-                "Plex 获取分集列表返回 HTTP {}",
-                eps_resp.status().as_u16()
-            ));
-        }
-        let eps_val: Value = eps_resp
-            .json()
-            .await
-            .map_err(|e| format!("Plex 分集列表 JSON 解析失败: {e}"))?;
+            .map_err(|e| match e {
+                MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
+            })?;
 
         let mut episodes = Vec::new();
         for ep in extract_metadata_array(&eps_val) {
@@ -979,14 +1746,44 @@ impl PlexAgentClient {
                 let http = self.http.clone();
                 let headers = self.build_headers(false);
                 let dir = images_dir.to_path_buf();
+                let base_url = self.base_url.clone();
+                let base_host = self.base_host.clone();
                 async move {
                     if let Some((_, api_url)) = find_cached_person_avatar(&dir, &stem) {
                         return (idx, Some(api_url));
                     }
-                    let Ok(resp) = http.get(&url).headers(headers).send().await else {
+                    let same_host = base_host.is_some() && extract_host(&url) == base_host;
+                    let rt = plex_runtime();
+                    if same_host && rt.is_in_cooldown(&base_url) {
+                        return (idx, None);
+                    }
+                    let Ok(_permit) = rt.artwork_sem.acquire().await else {
+                        return (idx, None);
+                    };
+                    if same_host && rt.is_in_cooldown(&base_url) {
+                        return (idx, None);
+                    }
+                    let Ok(resp) =
+                        send_with_safe_redirects(&http, Method::GET, &url, headers, None).await
+                    else {
                         return (idx, None);
                     };
                     if !resp.status().is_success() {
+                        let code = resp.status().as_u16();
+                        if same_host && matches!(code, 429 | 423 | 503) {
+                            let ra = resp
+                                .headers()
+                                .get(RETRY_AFTER)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_retry_after_header);
+                            rt.record_http_failure(
+                                &base_url,
+                                code,
+                                ra,
+                                false,
+                                &format!("Plex 头像下载返回 HTTP {code}"),
+                            );
+                        }
                         return (idx, None);
                     }
                     let Ok(bytes) = resp.bytes().await else {
@@ -1005,7 +1802,7 @@ impl PlexAgentClient {
                     }
                 }
             })
-            .buffer_unordered(8)
+            .buffer_unordered(PLEX_AVATAR_CONCURRENCY)
             .collect()
             .await;
 
@@ -1031,14 +1828,40 @@ impl PlexAgentClient {
         if trimmed.is_empty() || !is_safe_image_url(trimmed, self.base_host.as_deref()) {
             return None;
         }
-        let resp = self
-            .http
-            .get(trimmed)
-            .headers(self.build_headers(false))
-            .send()
-            .await
-            .ok()?;
+        let same_host = self.base_host.is_some() && extract_host(trimmed) == self.base_host;
+        let rt = plex_runtime();
+        if same_host && rt.is_in_cooldown(&self.base_url) {
+            return None;
+        }
+        let _permit = rt.artwork_sem.acquire().await.ok()?;
+        if same_host && rt.is_in_cooldown(&self.base_url) {
+            return None;
+        }
+        let resp = send_with_safe_redirects(
+            &self.http,
+            Method::GET,
+            trimmed,
+            self.build_headers(false),
+            None,
+        )
+        .await
+        .ok()?;
         if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            if same_host && matches!(code, 429 | 423 | 503) {
+                let ra = resp
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after_header);
+                rt.record_http_failure(
+                    &self.base_url,
+                    code,
+                    ra,
+                    false,
+                    &format!("Plex 图片下载返回 HTTP {code}"),
+                );
+            }
             return None;
         }
         let bytes = resp.bytes().await.ok()?;
@@ -1820,5 +2643,28 @@ mod tests {
         s.plex_metadata_url = "http://127.0.0.1:18080".to_string();
         s.plex_metadata_token = String::new();
         assert!(PlexAgentClient::from_settings(&s, None, None, "cid").is_some());
+    }
+
+    #[test]
+    fn computes_plex_concurrency_and_backoff_formulas() {
+        assert_eq!(compute_metadata_concurrency_for_cores(1), 1);
+        assert_eq!(compute_metadata_concurrency_for_cores(2), 1);
+        assert_eq!(compute_metadata_concurrency_for_cores(3), 3);
+        assert_eq!(compute_metadata_concurrency_for_cores(16), 3);
+
+        assert_eq!(compute_plex_backoff_secs(0), 30);
+        assert_eq!(compute_plex_backoff_secs(1), 30);
+        assert_eq!(compute_plex_backoff_secs(2), 60);
+        assert_eq!(compute_plex_backoff_secs(120), 3600);
+        assert_eq!(compute_plex_backoff_secs(500), 3600);
+    }
+
+    #[test]
+    fn parses_retry_after_seconds_and_clamps() {
+        assert_eq!(parse_retry_after_header("0"), Some(Duration::from_secs(1)));
+        assert_eq!(parse_retry_after_header("45"), Some(Duration::from_secs(45)));
+        assert_eq!(parse_retry_after_header(" 99999 "), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_retry_after_header("invalid"), None);
+        assert_eq!(parse_retry_after_header(""), None);
     }
 }

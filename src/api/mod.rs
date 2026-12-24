@@ -119,6 +119,7 @@ pub async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
         "version": SERVER_VERSION,
         "build_version": crate::core::updater::current_version(),
         "git_sha": crate::core::updater::BUILD_GIT_SHA,
+        "started_at": state.started_at.to_rfc3339(),
         "jellyfin_compat": JELLYFIN_COMPAT_VERSION,
         "direct_play_only": true,
         "ffprobe_available": state.probe.has_ffprobe()
