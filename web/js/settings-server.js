@@ -284,7 +284,7 @@
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-allow-del" ${s.allow_media_deletion ? 'checked' : ''}> 开启</label></div>
       </div>
       <div class="setting-row adv-only">
-        <div class="setting-info"><strong>自动标记已看阈值 (%)</strong><div class="muted small">Jellyfin / Plex 播放进度超过该百分比自动标记已看并触发 scrobble Webhook</div></div>
+        <div class="setting-info"><strong>自动标记已看阈值 (%)</strong><div class="muted small">Jellyfin / Plex 播放进度超过该百分比自动标记已看</div></div>
         <div class="setting-control narrow"><input type="number" min="50" max="99" id="s-watched-pct" value="${s.watched_threshold_percent || 90}"></div>
       </div>
       <div class="setting-row adv-only">
@@ -308,17 +308,13 @@
 
   async function renderNetwork(root) {
     const s = await api('/api/admin/settings');
-    settingShell(root, '网络', 'GDM 局域网发现、HTTP 代理、局域网段与 Webhook 总开关', `
+    settingShell(root, '网络', 'GDM 局域网发现、HTTP 代理与局域网段配置', `
       <div class="setting-row">
         <div class="setting-info"><strong>开启 Plex GDM 局域网广播发现 (UDP 32414)</strong><div class="muted small">允许局域网内 Plex 兼容客户端自动发现本服务器</div></div>
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-gdm" ${s.gdm_enabled ? 'checked' : ''}> 开启</label></div>
       </div>
       <div class="setting-row">
-        <div class="setting-info"><strong>启用全局 Webhooks 分发</strong><div class="muted small">关闭后将暂停向所有已配置的 Webhook 推送播放/入库事件</div></div>
-        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-wh-en" ${s.webhooks_enabled !== false ? 'checked' : ''}> 开启</label></div>
-      </div>
-      <div class="setting-row">
-        <div class="setting-info"><strong>出站 HTTP / SOCKS5 代理</strong><div class="muted small">供 TMDB 刮削、代理测速与 Webhook 请求使用（如 <code>http://127.0.0.1:7890</code>）</div></div>
+        <div class="setting-info"><strong>出站 HTTP / SOCKS5 代理</strong><div class="muted small">供 TMDB 刮削与代理测速使用（如 <code>http://127.0.0.1:7890</code>）</div></div>
         <div class="setting-control"><input id="s-http-proxy" value="${escapeHtml(s.http_proxy || '')}" placeholder="http://127.0.0.1:7890"></div>
       </div>
       <div class="setting-row adv-only">
@@ -338,7 +334,6 @@
       e.preventDefault();
       await savePatch(s, {
         gdm_enabled: $('#s-gdm', root).checked,
-        webhooks_enabled: $('#s-wh-en', root).checked,
         http_proxy: $('#s-http-proxy', root).value.trim(),
         lan_networks: $('#s-lan', root).value.trim(),
         custom_connections: $('#s-custom-conn', root).value.trim(),

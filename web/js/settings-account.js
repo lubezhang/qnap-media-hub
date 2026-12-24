@@ -111,86 +111,6 @@
     });
   }
 
-  async function renderWebhooks(root) {
-    const whEvents = dict.list('webhook_events');
-    const hooks = await api('/api/admin/webhooks');
-    const openHookModal = (existing = null) => {
-      const sel = new Set(existing?.events || whEvents.map((x) => x.value));
-      const body = openModal(existing ? '编辑 Webhook' : '添加 Webhook', `
-        <form id="wh-form">
-          <label>名称 <input id="wh-name" value="${escapeHtml(existing?.name || '')}" placeholder="例如：飞书播放通知" required></label>
-          <label>目标 URL <input type="url" id="wh-url" value="${escapeHtml(existing?.url || '')}" placeholder="https://..." required></label>
-          <div class="field-block">
-            <span class="small muted">订阅事件</span>
-            <div class="actions" style="margin-top:0">
-              ${whEvents.map((ev) => `<label class="checkbox-row small"><input type="checkbox" class="wh-ev" value="${escapeHtml(ev.value)}" ${sel.has(ev.value) ? 'checked' : ''}> ${escapeHtml(ev.label)}</label>`).join('')}
-            </div>
-          </div>
-          <label class="checkbox-row"><input type="checkbox" id="wh-en" ${existing ? (existing.enabled ? 'checked' : '') : 'checked'}> 启用此 Webhook</label>
-          <div class="actions end">
-            <button type="button" class="btn" id="wh-cancel">取消</button>
-            <button type="submit" class="btn primary">保存</button>
-          </div>
-        </form>`, { size: 'small-modal' });
-      $('#wh-cancel', body).onclick = closeModal;
-      $('#wh-form', body).onsubmit = async (e) => {
-        e.preventDefault();
-        const payload = {
-          name: $('#wh-name', body).value.trim(),
-          url: $('#wh-url', body).value.trim(),
-          events: Array.from(body.querySelectorAll('.wh-ev:checked')).map((x) => x.value),
-          enabled: $('#wh-en', body).checked,
-        };
-        if (existing) await api(`/api/admin/webhooks/${encodeURIComponent(existing.id)}`, { method: 'PUT', body: JSON.stringify(payload) });
-        else await api('/api/admin/webhooks', { method: 'POST', body: JSON.stringify(payload) });
-        closeModal(); toast('已保存 Webhook'); renderWebhooks(root);
-      };
-    };
-
-    root.innerHTML = `
-      <div class="page-head">
-        <div>
-          <h2>Webhooks</h2>
-          <div class="page-subtitle">在播放状态变更与媒体库更新时向外部 URL 推送 Plex 兼容 JSON 事件</div>
-        </div>
-        <button class="btn primary" id="wh-add-btn">+ 添加 Webhook</button>
-      </div>
-      <div class="card-list">
-        ${hooks.length ? hooks.map((h) => `
-          <div class="row-card">
-            <div class="row-meta">
-              <div><strong>${escapeHtml(h.name)}</strong><span class="badge ${h.enabled ? 'ok' : ''}">${h.enabled ? '启用' : '停用'}</span>${h.last_status ? `<span class="badge ${h.last_status < 400 ? 'ok' : 'err'}">HTTP ${h.last_status}</span>` : ''}</div>
-              <div class="muted small"><code>${escapeHtml(h.url)}</code></div>
-              <div class="muted small">事件：${(h.events || []).map((ev) => escapeHtml(dict.label('webhook_events', ev, ev))).join('、')}${h.last_error ? ` · 最近错误：${escapeHtml(h.last_error)}` : ''}</div>
-            </div>
-            <div class="actions">
-              <button class="btn small" data-test-wh="${escapeHtml(h.id)}">发送测试</button>
-              <button class="btn small" data-edit-wh="${escapeHtml(h.id)}">编辑</button>
-              <button class="btn danger small" data-del-wh="${escapeHtml(h.id)}">删除</button>
-            </div>
-          </div>`).join('') : '<div class="card muted">暂无 Webhook，点击右上角「+ 添加 Webhook」。</div>'}
-      </div>`;
-    $('#wh-add-btn', root).onclick = () => openHookModal(null);
-    root.querySelectorAll('[data-edit-wh]').forEach((b) => {
-      b.onclick = () => openHookModal(hooks.find((x) => x.id === b.dataset.editWh));
-    });
-    root.querySelectorAll('[data-test-wh]').forEach((b) => {
-      b.onclick = async () => {
-        try {
-          const r = await api(`/api/admin/webhooks/${encodeURIComponent(b.dataset.testWh)}/test`, { method: 'POST' });
-          toast(`测试成功（HTTP ${r.status}）`); renderWebhooks(root);
-        } catch (e) { toast(`测试失败：${e.message}`, false); renderWebhooks(root); }
-      };
-    });
-    root.querySelectorAll('[data-del-wh]').forEach((b) => {
-      b.onclick = async () => {
-        if (!confirm('删除此 Webhook？')) return;
-        await api(`/api/admin/webhooks/${encodeURIComponent(b.dataset.delWh)}`, { method: 'DELETE' });
-        toast('已删除'); renderWebhooks(root);
-      };
-    });
-  }
-
   async function renderUsersAccess(root) {
     const [users, libs] = await Promise.all([api('/api/admin/users'), api('/api/admin/libraries')]);
     state.libraries = libs;
@@ -370,5 +290,5 @@
     }
   }
 
-  window.QnapAccount = { renderAccount, renderDevices, renderWebhooks, renderUsersAccess, renderWebSettings };
+  window.QnapAccount = { renderAccount, renderDevices, renderUsersAccess, renderWebSettings };
 })();

@@ -69,7 +69,6 @@
         <div class="nav-group-label">账户</div>
         ${item('#!/settings/account', 'user', '账户')}
         ${item('#!/settings/devices', 'devices', '已授权设备')}
-        ${item('#!/settings/webhooks', 'webhook', 'Webhooks')}
         ${isAdmin ? item('#!/settings/manage-library-access', 'users', '管理媒体库访问') : ''}
 
         <div class="nav-group-label">QnapMediaHub Web</div>
@@ -133,7 +132,6 @@
       // Account & Web
       if (currentHash === '#!/settings/account') return await window.QnapAccount.renderAccount(root);
       if (currentHash === '#!/settings/devices') return await window.QnapAccount.renderDevices(root);
-      if (currentHash === '#!/settings/webhooks') return await window.QnapAccount.renderWebhooks(root);
       if (currentHash === '#!/settings/manage-library-access') return await window.QnapAccount.renderUsersAccess(root);
       if (currentHash === '#!/settings/web/general') return window.QnapAccount.renderWebSettings(root, 'general');
       if (currentHash === '#!/settings/web/quality') return window.QnapAccount.renderWebSettings(root, 'quality');

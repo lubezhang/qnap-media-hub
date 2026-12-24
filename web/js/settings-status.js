@@ -211,7 +211,7 @@
         <div class="page-head">
           <div>
             <h2>警报</h2>
-            <div class="page-subtitle">实时捕获扫描异常、Webhook 投递失败、备份与维护通知</div>
+            <div class="page-subtitle">实时捕获扫描异常、备份与维护通知</div>
           </div>
           <div class="inline-controls">
             <select id="al-level">${dict.optionsHtml('alert_levels', levelFilter, { includeMissing: false })}</select>
