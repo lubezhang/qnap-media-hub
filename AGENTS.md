@@ -1,7 +1,7 @@
 # QnapMediaHub Agent Execution Guidelines
 
-This document defines long-lived execution rules and permission boundaries for Agents and contributors working in this repository. Refer to the linked documentation as needed for detailed conventions, architecture, module contracts, packaging steps, and design specs. Always treat the current source code, configuration, and confirmed contracts as the source of truth:
-- **Architecture & Release**: [System Architecture](docs/architecture/system-architecture.md) · [QNAP QPKG Packaging & Release](docs/architecture/qpkg-release.md)
+This document defines long-lived execution rules and permission boundaries for Agents and contributors working in this repository. Refer to the linked documentation as needed for detailed conventions, architecture, module contracts, and design specs. Always treat the current source code, configuration, and confirmed contracts as the source of truth:
+- **Architecture**: [System Architecture](docs/architecture/system-architecture.md)
 - **Engineering Standards & Guardrails**: [Development Guide](docs/dev/dev-guide.md)
 - **Requirements & Proposals**: [Requirements Directory](docs/requirements/)
 
@@ -9,12 +9,11 @@ This document defines long-lived execution rules and permission boundaries for A
 
 ## 1. Engineering Standards
 
-- Strictly follow [Development Guide](docs/dev/dev-guide.md) for layering, dependency boundaries, Rust/frontend conventions, and pre-commit verification gates (`cargo test`, `cargo build --release`, `sh -n`):
+- Strictly follow [Development Guide](docs/dev/dev-guide.md) for layering, dependency boundaries, Rust/frontend conventions, and pre-commit verification gates (`cargo test`, `cargo build --release`):
   - Use `{param}` and `/{*path}` for `axum 0.8` route parameters; never use `:param`.
   - Disable default OpenSSL features for `reqwest` and use `rustls-tls`; use `bundled` static linking with WAL mode for `rusqlite`.
   - Never write cache or temporary transcoding files to the QTS `/tmp` RAM disk; keep all temporary files under `${DATA_DIR}/tmp/`.
   - Keep the scanner ignoring system directories such as `.@__thumb`, `@Recycle`, `#recycle`, and `@Recently-Snapshot` by default.
-  - Upgrade and reinstall hooks must never delete the `${QPKG_DIR}/data/` user data directory.
   - Never commit `*.qpkg`, `*.db*`, plaintext passwords, or full tokens to Git, and never write credentials or tokens to logs.
   - Whenever Infuse / Plex / Admin APIs change, add or update end-to-end regression tests in [infuse_e2e.rs](tests/infuse_e2e.rs).
 - Always verify the real data source, call chain, and owning layer before making changes, and fix issues in the owning layer. Never mask upstream defects with hardcoding or fallback display values.
@@ -24,7 +23,7 @@ This document defines long-lived execution rules and permission boundaries for A
 ## 2. Documentation Standards
 
 - **Documentation layout**: Keep all project documentation under `docs/` ([README.md](README.md) holds only onboarding instructions and an index). Do not create stray temporary `.md` files:
-  - `docs/architecture/`: Layered system architecture, core flows, tech stack decisions, and QPKG build/release guides (e.g., `system-architecture.md`, `qpkg-release.md`).
+  - `docs/architecture/`: Layered system architecture, core flows, and tech stack decisions (e.g., `system-architecture.md`).
   - `docs/dev/`: General engineering conventions, environment setup, common playbooks, and verification gates (e.g., `dev-guide.md`).
   - `docs/requirements/`: Feature requirements, technical investigations, design docs, implementation plans, and verification notes.
 - **Requirement directory naming**:

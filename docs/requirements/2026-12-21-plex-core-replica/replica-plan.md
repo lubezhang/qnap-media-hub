@@ -1,6 +1,6 @@
 # QnapInfuse v1.0 分阶段实施计划
 
-> **配套文档**：[实施计划](./replica-plan.md) · [设计方案](./replica-design.md) · [QPKG 打包与发布](../../architecture/qpkg-release.md) · [开发规范](../../dev/dev-guide.md)  
+> **配套文档**：[实施计划](./replica-plan.md) · [设计方案](./replica-design.md) · [开发规范](../../dev/dev-guide.md)  
 > **执行原则**：按 Phase 1 → Phase 5 顺序逐批推进；每个 Phase 完成后必须通过 `cargo test` + `cargo build --release` + 对应实测验收，再进入下一阶段。
 
 ---

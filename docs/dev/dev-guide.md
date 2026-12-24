@@ -1,14 +1,14 @@
 # 开发规范与作业指南（`QnapMediaHub`）
 
 > **目标读者**：在本仓库中执行研发、重构、排错与审查的工程师及 AI Coding Agent。  
-> **使用原则**：修改代码前必须遵守本文红线与验证门禁；系统架构与打包规范见 [系统架构设计](../architecture/system-architecture.md) 与 [QPKG 打包与发布](../architecture/qpkg-release.md)。  
-> **配套文档**：[开发规范](./dev-guide.md) · [系统架构设计](../architecture/system-architecture.md) · [QPKG 打包与发布](../architecture/qpkg-release.md) · [AGENTS.md](../../AGENTS.md)
+> **使用原则**：修改代码前必须遵守本文红线与验证门禁；系统架构见 [系统架构设计](../architecture/system-architecture.md)。  
+> **配套文档**：[开发规范](./dev-guide.md) · [系统架构设计](../architecture/system-architecture.md) · [AGENTS.md](../../AGENTS.md)
 
 ---
 
 ## 1. 研发环境基线
 
-- **核心工具链**：Rust `1.92+`（本机 macOS `aarch64-apple-darwin`）、`Docker / OrbStack`（用于容器化编译 `aarch64-unknown-linux-musl` 与运行 QDK2 `qbuild`）。
+- **核心工具链**：Rust `1.92+`（本机 macOS `aarch64-apple-darwin`）。
 - **可选增强工具**：本机已安装 `ffmpeg` / `ffprobe 8.0`（用于 Phase 2 真实媒体探测与 HLS 转码联调验证）。
 - **本地开发调试**：
   ```bash
@@ -18,7 +18,7 @@
 
 ---
 
-## 2. 八条架构与安全红线（绝对禁止违反）
+## 2. 七条架构与安全红线（绝对禁止违反）
 
 | # | 红线规则 | 正确做法 |
 | :-: | :--- | :--- |
@@ -27,9 +27,8 @@
 | **R3** | **禁止绕过 SQLite WAL 与统一初始化 PRAGMA** | 所有数据库连接必须经过 `Database::open()`，保持 `page_size=4096`、`WAL`、`busy_timeout=5000`、`foreign_keys=ON`。 |
 | **R4** | **禁止向 QTS `/tmp` 内存盘写入临时文件或转码分片** | 一切缓存、日志、转码分片与 `TMPDIR` 必须收敛在 `${DATA_DIR}/tmp/`。 |
 | **R5** | **禁止扫描器收录 QNAP 系统噪音目录** | 保持忽略 `.@__thumb`、`@Recycle`、`#recycle`、`@Recently-Snapshot`、`._*` 与小体积 `sample`。 |
-| **R6** | **禁止升级或重装钩子删除 `${QPKG_DIR}/data/`** | `package_routines` 中只用 `mkdir -p` 补齐目录，保障无损升级与卷迁移。 |
-| **R7** | **禁止提交大体积 `.qpkg`、数据库文件或泄漏明文凭证** | `.gitignore` 忽略 `*.qpkg`、`*.db*`、`target/`、`dist/`；日志严禁打印密码明文或完整 Token。 |
-| **R8** | **禁止对参考包做破坏性操作或遗留临时解包文件** | `PlexMediaServer-1.43.5.11079-b3b13e506-aarch64.qpkg` 仅作只读静态分析，临时文件仅放会话 `scratch/`。 |
+| **R6** | **禁止提交大体积 `.qpkg`、数据库文件或泄漏明文凭证** | `.gitignore` 忽略 `*.qpkg`、`*.db*`、`target/`；日志严禁打印密码明文或完整 Token。 |
+| **R7** | **禁止对参考包做破坏性操作或遗留临时解包文件** | `PlexMediaServer-1.43.5.11079-b3b13e506-aarch64.qpkg` 仅作只读静态分析，临时文件仅放会话 `scratch/`。 |
 
 ---
 
@@ -74,9 +73,6 @@ cargo test
 # 2. Release 单二进制编译通过（无错误）
 cargo build --release
 
-# 3. QPKG Shell 脚本语法校验通过
-sh -n qpkg/shared/QnapMediaHub.sh && sh -n qpkg/package_routines && bash -n scripts/build-qpkg.sh
-
-# 4. （改动 Dockerfile / QPKG 模板时）执行容器打包验证
-./scripts/build-qpkg.sh
+# 3. 前端 JS 语法校验通过
+node --check web/player.js web/js/*.js
 ```

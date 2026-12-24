@@ -1,6 +1,6 @@
 # Plex ARM64 QPKG 深度静态分析报告（Craft Anything 证据版）
 
-> **配套文档**：[QPKG 实测分析](./qpkg-analysis.md) · [系统架构设计](../../architecture/system-architecture.md) · [QPKG 打包与发布](../../architecture/qpkg-release.md) · [开发规范](../../dev/dev-guide.md)  
+> **配套文档**：[QPKG 实测分析](./qpkg-analysis.md) · [系统架构设计](../../architecture/system-architecture.md) · [开发规范](../../dev/dev-guide.md)  
 > 本文档基于 **Craft Anything v0.7.0（Deep mode）** 对参考安装包 `PlexMediaServer-1.43.5.11079-b3b13e506-aarch64.qpkg`（位于仓库根目录，见 [.gitignore](../../../.gitignore) 忽略策略）的纯静态证据化分析结果编制，为 `QnapInfuse` 的架构选型、运行时隔离与打包设计提供实证依据。
 
 ---
@@ -30,7 +30,7 @@
 ## 3. 外层 QPKG 封装结构分析
 
 - **Observed**（`ev_264748746a63a4551ee8a06a15c359184338d88bb0cd440fab36b17e2a865b00`）：Craft Anything 内置内容探测器将 `.qpkg` 文件识别为 `unknown`（因头部为 POSIX Shell 脚本而非标准归档魔数）。
-- **Observed**（只读脚本头与 tar 偏移解析，详情亦见 [QPKG 打包与发布](../../architecture/qpkg-release.md)）：物理布局为 QDK v2 四段式自解压包：
+- **Observed**（只读脚本头与 tar 偏移解析）：物理布局为 QDK v2 四段式自解压包：
   1. **Shell 安装头**（`0..4379` B）：校验 `/mnt/HDA_ROOT` 挂载、`uname -m` 匹配 `aarch64`、读取 `/etc/config/smb.conf` 的 `Public` 定位 `QPKG_BASE`，成功返回 `exit 10`。
   2. **控制归档**（`+4379`，外层 tar `20,480` B）：内含 `control.tar.gz`（`built_info`、`qpkg.cfg`、`package_routines`、`qinstall.sh`）。
   3. **数据归档**（`+24,859`，`99,915,795` B）：`data.tar.gz`，共 `2,699` 个条目（其中 `lib/` 顶层共 `51` 个动态库）。

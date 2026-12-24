@@ -2,7 +2,7 @@
 
 > **项目定位**：面向 QNAP ARM64 NAS 的极致轻量级影视数据源插件（专为 Apple 生态 Infuse Direct Mode 优化）  
 > **架构模式**：**Rust 全静态单二进制（`aarch64-unknown-linux-musl`）+ SQLite WAL + 内嵌 Web 管理端（`rust-embed`）**  
-> **配套文档**：[系统架构](./system-architecture.md) · [QPKG 打包与发布](./qpkg-release.md) · [AGENTS.md](../../AGENTS.md) · [开发规范](../dev/dev-guide.md) · [Plex QPKG 实测分析](../requirements/2026-12-20-plex-qpkg-study/qpkg-analysis.md) · [v1.0 复刻设计](../requirements/2026-12-21-plex-core-replica/replica-design.md)
+> **配套文档**：[系统架构](./system-architecture.md) · [AGENTS.md](../../AGENTS.md) · [开发规范](../dev/dev-guide.md) · [Plex QPKG 实测分析](../requirements/2026-12-20-plex-qpkg-study/qpkg-analysis.md) · [v1.0 复刻设计](../requirements/2026-12-21-plex-core-replica/replica-design.md)
 
 ---
 
@@ -18,7 +18,6 @@ ARM 架构 QNAP NAS 通常配备 **2–4 GB 内存**、弱 CPU 与有限的硬�
 | **零转码高吞吐直连** | 默认向 Infuse 宣告 `Direct Play`，通过异步 HTTP `Range`（`206 Partial Content`）恒定低内存直传 4K Remux |
 | **零宿主机依赖** | Rust + `musl` 全静态链接，彻底规避不同 QTS 版本的 glibc 差异 |
 | **数据与程序彻底分离** | 升级、重装、QTS 卷迁移不丢失数据库与用户进度；严格保护 QTS `/tmp` 内存盘 |
-| **原生 QTS 体验** | 遵循 QDK v2 规范与 Plex 实测最佳实践，详见 [QPKG 打包与发布](./qpkg-release.md) |
 
 ### 1.2 与现有方案对比
 
@@ -239,8 +238,8 @@ PRAGMA temp_store = MEMORY;
 | :--- | :--- | :--- |
 | **破坏 NAS 硬盘休眠** | `inotify` 或高频扫盘唤醒机械硬盘 | 默认手动/低频定时扫描；实时监听按库显式开启 |
 | **QNAP 缩略图污染** | `.@__thumb` / `@Recycle` 文件被误入库 | 扫描器内置黑名单过滤 |
-| **QTS `/tmp` 爆满** | 约 64MB 内存盘写入大图或转码分片引发系统异常 | `QnapMediaHub.sh` 强制导出 `TMPDIR="${DATA_DIR}/tmp"` |
+| **QTS `/tmp` 爆满** | 约 64MB 内存盘写入大图或转码分片引发系统异常 | 运行时须将 `TMPDIR` 收敛至 `${DATA_DIR}/tmp` |
 | **4K Range 句柄耗尽** | 频繁拖拽 seek 触发 `Too many open files` | 启动脚本设置 `ulimit -n 8192` |
 | **国内 TMDB 访问受限** | 刮削超时、海报裂图 | 支持自定义 API 镜像、图片 CDN 与 HTTP/SOCKS5 代理，且本地 NFO 优先 |
 | **2GB ARM 设备 OOM** | 并发解码大图/拉起多个 `ffprobe`/`ffmpeg` | 探测并发 `1`、转码并发默认 `1–2`、流式固定 `256 KiB` 缓冲 |
-| **大体积 `.qpkg` 入库** | 参考包 95MB 污染 Git 历史 | `.gitignore` 严格忽略 `*.qpkg`、`target/`、`dist/`、`*.db*` |
+| **大体积 `.qpkg` 入库** | 参考包 95MB 污染 Git 历史 | `.gitignore` 严格忽略 `*.qpkg`、`target/`、`*.db*` |

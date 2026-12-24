@@ -17,9 +17,7 @@ qnap-media-hub/
 ├── src/                    # Rust server core (api/, auth/, core/, db/, config.rs, lib.rs, main.rs, web.rs)
 ├── web/                    # Embedded Web Admin Console (compiled into the binary via rust-embed)
 ├── tests/                  # End-to-end integration tests (infuse_e2e.rs, plex_e2e.rs, scraper_e2e.rs, plex_scraper_e2e.rs, scale_stability_e2e.rs)
-├── qpkg/                   # QNAP ARM64 QDK v2 package template (qpkg.cfg, package_routines, shared/QnapMediaHub.sh, icons/)
-├── scripts/                # Containerized ARM64 musl build/packaging & icon scripts (Dockerfile.build, build-qpkg.sh, gen-icons.py)
-├── docs/                   # Architecture, QPKG release, dev guide, and requirement docs
+├── docs/                   # Architecture, dev guide, and requirement docs
 ├── AGENTS.md               # Agent execution rules, engineering guardrails, and doc standards
 └── CHANGELOG.md            # Release changelog
 ```
@@ -35,13 +33,9 @@ cargo run --release -- --data-dir ./data --port 8620
 # 2. Run unit and end-to-end integration tests
 cargo test
 
-# 3. Verify release build, frontend JS syntax, and QPKG shell scripts
+# 3. Verify release build and frontend JS syntax
 cargo build --release
 node --check web/player.js web/js/*.js
-sh -n qpkg/shared/QnapMediaHub.sh && sh -n qpkg/package_routines && bash -n scripts/build-qpkg.sh
-
-# 4. Cross-compile and package the ARM64 .qpkg in Docker (requires OrbStack / Docker)
-./scripts/build-qpkg.sh
 ```
 
 > Default admin credentials: `admin` / `admin123` (please change the password under System Settings after first login).
@@ -55,15 +49,6 @@ sh -n qpkg/shared/QnapMediaHub.sh && sh -n qpkg/package_routines && bash -n scri
 | `--port` | `QNAP_MEDIA_HUB_PORT` | `8620` | HTTP listen port |
 | — | `QNAP_MEDIA_HUB_FFPROBE` | Auto-detect | Optional path to `ffprobe` (falls back gracefully if absent) |
 | — | `RUST_LOG` | `info` | Log filter (use `info,tower_http=debug` for debugging) |
-
-## QNAP ARM64 QPKG Installation
-
-1. In QTS **App Center → Settings → General**, enable **Allow installation of applications without a valid digital signature**.
-2. Manually upload `dist/QnapMediaHub_1.0.0_arm_64.qpkg`. Once installed, the service starts automatically on port `:8620`.
-3. Optionally create a `/share/QnapMediaHubData` shared folder to automatically `mount --bind` the data directory for convenient access to logs and backups.
-4. Manage the service via `/etc/init.d/QnapMediaHub.sh {start|stop|restart|status}` (upgrades and reinstalls never delete `${QPKG_DIR}/data/`).
-
-> For full packaging, tail-checksum verification, and SSH troubleshooting details, see [QNAP QPKG Packaging & Release](docs/architecture/qpkg-release.md).
 
 ## Client Setup
 
@@ -79,5 +64,5 @@ sh -n qpkg/shared/QnapMediaHub.sh && sh -n qpkg/package_routines && bash -n scri
 
 ## Documentation
 
-- **Architecture & Release**: [System Architecture](docs/architecture/system-architecture.md) · [QNAP QPKG Packaging & Release](docs/architecture/qpkg-release.md)
+- **Architecture**: [System Architecture](docs/architecture/system-architecture.md)
 - **Engineering Standards**: [AGENTS.md](AGENTS.md) · [Development Guide](docs/dev/dev-guide.md) · [CHANGELOG.md](CHANGELOG.md)

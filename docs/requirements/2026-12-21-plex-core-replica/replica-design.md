@@ -1,6 +1,6 @@
 # QnapInfuse v1.0 影音核心增强版设计方案
 
-> **配套文档**：[设计方案](./replica-design.md) · [实施计划](./replica-plan.md) · [系统架构设计](../../architecture/system-architecture.md) · [QPKG 打包与发布](../../architecture/qpkg-release.md) · [开发规范](../../dev/dev-guide.md)  
+> **配套文档**：[设计方案](./replica-design.md) · [实施计划](./replica-plan.md) · [系统架构设计](../../architecture/system-architecture.md) · [开发规范](../../dev/dev-guide.md)  
 > 复刻 **Plex Media Server** 核心电影/剧集能力，同时保留 **Infuse Direct Mode（Jellyfin/Emby 协议）** 原生体验与 Rust 极致轻量的 **QNAP ARM64** 单二进制优势。
 
 ---
