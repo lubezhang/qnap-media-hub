@@ -14,7 +14,7 @@ fn scan_refresh_semaphore() -> &'static Arc<Semaphore> {
 }
 
 use crate::config::AppPaths;
-use crate::core::events::{EventBus, ServerEvent};
+use crate::core::events::{EventBus, JobControl, ServerEvent};
 use crate::core::plex_agent::{normalized_library_agent, PlexAgentClient};
 use crate::core::plexignore::PlexIgnoreRules;
 use crate::core::probe::ProbeManager;
@@ -33,9 +33,18 @@ pub use maintenance::*;
 pub(super) const TICKS_PER_MINUTE: i64 = 60 * 10_000_000;
 pub(super) const TICKS_PER_MS: i64 = 10_000;
 
+struct ScanLibOutcome {
+    total: i64,
+    processed: i64,
+    matched: i64,
+    failed: i64,
+    stopped: bool,
+}
+
 struct ScanProgressReporter<'a> {
     db: &'a Database,
     events: Option<&'a EventBus>,
+    control: Option<Arc<JobControl>>,
     job_id: i64,
     library_id: Option<String>,
     library_name: Option<String>,
@@ -51,6 +60,7 @@ impl<'a> ScanProgressReporter<'a> {
     fn new(
         db: &'a Database,
         events: Option<&'a EventBus>,
+        control: Option<Arc<JobControl>>,
         job_id: i64,
         library_id: Option<String>,
         library_name: Option<String>,
@@ -59,6 +69,7 @@ impl<'a> ScanProgressReporter<'a> {
         Self {
             db,
             events,
+            control,
             job_id,
             library_id,
             library_name,
@@ -69,6 +80,73 @@ impl<'a> ScanProgressReporter<'a> {
             last_db_flush: past,
             last_event_flush: past,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn checkpoint(
+        &mut self,
+        stage: &str,
+        lib_total: i64,
+        lib_processed: i64,
+        lib_matched: i64,
+        lib_failed: i64,
+        current_item: Option<&str>,
+    ) -> bool {
+        let Some(ctrl) = self.control.clone() else {
+            return true;
+        };
+        if ctrl.is_stopped() {
+            return false;
+        }
+        if !ctrl.is_paused() {
+            return true;
+        }
+        let total = self.base_total + lib_total;
+        let processed = self.base_processed + lib_processed;
+        let matched = self.base_matched + lib_matched;
+        let failed = self.base_failed + lib_failed;
+        let _ = self
+            .db
+            .update_scan_job_progress(self.job_id, total, processed, matched, failed);
+        let _ = self.db.update_scan_job_status(self.job_id, "paused");
+        self.last_db_flush = Instant::now();
+        if let Some(ev) = self.events {
+            ev.publish(ServerEvent::ScanProgress {
+                job_id: Some(self.job_id),
+                library_id: self.library_id.clone(),
+                library_name: self.library_name.clone(),
+                status: "paused".to_string(),
+                stage: "paused".to_string(),
+                processed,
+                total,
+                matched,
+                failed,
+                current_item: current_item.map(str::to_string),
+                detail: Some("已暂停（点击继续可恢复刮削）".to_string()),
+            });
+            self.last_event_flush = Instant::now();
+        }
+        let keep_going = ctrl.wait_if_paused().await;
+        if keep_going {
+            let _ = self.db.update_scan_job_status(self.job_id, "running");
+            if let Some(ev) = self.events {
+                ev.publish(ServerEvent::ScanProgress {
+                    job_id: Some(self.job_id),
+                    library_id: self.library_id.clone(),
+                    library_name: self.library_name.clone(),
+                    status: "running".to_string(),
+                    stage: stage.to_string(),
+                    processed,
+                    total,
+                    matched,
+                    failed,
+                    current_item: current_item.map(str::to_string),
+                    detail: Some("已恢复扫描刮削…".to_string()),
+                });
+                self.last_event_flush = Instant::now();
+            }
+        }
+        keep_going
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -92,6 +170,14 @@ impl<'a> ScanProgressReporter<'a> {
                 .db
                 .update_scan_job_progress(self.job_id, total, processed, matched, failed);
             self.last_db_flush = Instant::now();
+        }
+        if self
+            .control
+            .as_ref()
+            .map(|c| c.is_paused())
+            .unwrap_or(false)
+        {
+            return;
         }
         if let Some(ev) = self.events {
             if force || self.last_event_flush.elapsed() >= Duration::from_millis(150) {
@@ -139,9 +225,11 @@ pub async fn scan_all_libraries_with_probe(
     let mut matched = 0i64;
     let mut failed = 0i64;
 
+    let _ctrl_guard = events.map(|ev| ev.register_job_control(&format!("scan-{job_id}")));
     let mut reporter = ScanProgressReporter::new(
         db,
         events,
+        _ctrl_guard.as_ref().map(|g| g.control()),
         job_id,
         None,
         Some("全部媒体库".to_string()),
@@ -157,6 +245,7 @@ pub async fn scan_all_libraries_with_probe(
         true,
     );
 
+    let mut stopped = false;
     for lib in libs {
         reporter.library_id = Some(lib.id.clone());
         reporter.library_name = Some(lib.name.clone());
@@ -164,12 +253,20 @@ pub async fn scan_all_libraries_with_probe(
         reporter.base_processed = processed;
         reporter.base_matched = matched;
         reporter.base_failed = failed;
+        if !reporter.checkpoint("discovering", 0, 0, 0, 0, None).await {
+            stopped = true;
+            break;
+        }
         match scan_single_library_inner(db, paths, &lib, probe, Some(&mut reporter)).await {
-            Ok((t, p, m, f)) => {
-                total += t;
-                processed += p;
-                matched += m;
-                failed += f;
+            Ok(out) => {
+                total += out.total;
+                processed += out.processed;
+                matched += out.matched;
+                failed += out.failed;
+                if out.stopped {
+                    stopped = true;
+                    break;
+                }
             }
             Err(e) => {
                 tracing::warn!(library = %lib.name, error = %e, "扫描媒体库失败");
@@ -177,20 +274,27 @@ pub async fn scan_all_libraries_with_probe(
             }
         }
     }
-    db.finish_scan_job(job_id, "completed", total, processed, matched, failed, None)?;
+    let final_status = if stopped { "stopped" } else { "completed" };
+    let final_err = if stopped { Some("用户手动停止") } else { None };
+    let final_detail = if stopped {
+        format!("已手动停止：已处理 {processed} / {total} 个文件，匹配 {matched}，失败 {failed}")
+    } else {
+        format!("全部扫描刮削完成：共 {total} 个文件，匹配 {matched}，失败 {failed}")
+    };
+    db.finish_scan_job(job_id, final_status, total, processed, matched, failed, final_err)?;
     if let Some(ev) = events {
         ev.publish(ServerEvent::ScanProgress {
             job_id: Some(job_id),
             library_id: None,
             library_name: Some("全部媒体库".to_string()),
-            status: "completed".to_string(),
-            stage: "completed".to_string(),
+            status: final_status.to_string(),
+            stage: final_status.to_string(),
             processed,
             total,
             matched,
             failed,
             current_item: None,
-            detail: Some(format!("全部扫描刮削完成：共 {total} 个文件，匹配 {matched}，失败 {failed}")),
+            detail: Some(final_detail),
         });
         ev.publish(ServerEvent::LibraryUpdated { library_id: None });
     }
@@ -200,14 +304,14 @@ pub async fn scan_all_libraries_with_probe(
         ScanJobRecord {
             id: job_id,
             library_id: None,
-            status: "completed".to_string(),
+            status: final_status.to_string(),
             total_files: total,
             processed_files: processed,
             matched_count: matched,
             failed_count: failed,
             started_at,
             finished_at: Some(now_iso()),
-            error_message: None,
+            error_message: final_err.map(str::to_string),
         },
     ))
 }
@@ -244,29 +348,49 @@ pub async fn run_library_scan_job(
             return Err(msg);
         }
     };
+    let _ctrl_guard = events.map(|ev| ev.register_job_control(&format!("scan-{job_id}")));
     let mut reporter = ScanProgressReporter::new(
         db,
         events,
+        _ctrl_guard.as_ref().map(|g| g.control()),
         job_id,
         Some(lib.id.clone()),
         Some(lib.name.clone()),
     );
     match scan_single_library_inner(db, paths, &lib, probe, Some(&mut reporter)).await {
-        Ok((t, p, m, f)) => {
-            db.finish_scan_job(job_id, "completed", t, p, m, f, None)?;
+        Ok(out) => {
+            let final_status = if out.stopped { "stopped" } else { "completed" };
+            let final_err = if out.stopped { Some("用户手动停止") } else { None };
+            let final_detail = if out.stopped {
+                format!("已手动停止：已处理 {} / {} 个文件", out.processed, out.total)
+            } else {
+                format!(
+                    "扫描刮削完成：共 {} 个文件，匹配 {}，失败 {}",
+                    out.total, out.matched, out.failed
+                )
+            };
+            db.finish_scan_job(
+                job_id,
+                final_status,
+                out.total,
+                out.processed,
+                out.matched,
+                out.failed,
+                final_err,
+            )?;
             if let Some(ev) = events {
                 ev.publish(ServerEvent::ScanProgress {
                     job_id: Some(job_id),
                     library_id: Some(lib.id.clone()),
                     library_name: Some(lib.name.clone()),
-                    status: "completed".to_string(),
-                    stage: "completed".to_string(),
-                    processed: p,
-                    total: t,
-                    matched: m,
-                    failed: f,
+                    status: final_status.to_string(),
+                    stage: final_status.to_string(),
+                    processed: out.processed,
+                    total: out.total,
+                    matched: out.matched,
+                    failed: out.failed,
                     current_item: None,
-                    detail: Some(format!("扫描刮削完成：共 {t} 个文件，匹配 {m}，失败 {f}")),
+                    detail: Some(final_detail),
                 });
                 ev.publish(ServerEvent::LibraryUpdated {
                     library_id: Some(library_id.to_string()),
@@ -278,14 +402,14 @@ pub async fn run_library_scan_job(
                 ScanJobRecord {
                     id: job_id,
                     library_id: Some(lib.id),
-                    status: "completed".to_string(),
-                    total_files: t,
-                    processed_files: p,
-                    matched_count: m,
-                    failed_count: f,
+                    status: final_status.to_string(),
+                    total_files: out.total,
+                    processed_files: out.processed,
+                    matched_count: out.matched,
+                    failed_count: out.failed,
                     started_at,
                     finished_at: Some(now_iso()),
-                    error_message: None,
+                    error_message: final_err.map(str::to_string),
                 },
             ))
         }
@@ -338,12 +462,23 @@ async fn scan_single_library_inner(
     lib: &LibraryRecord,
     probe: Option<&ProbeManager>,
     mut reporter: Option<&mut ScanProgressReporter<'_>>,
-) -> Result<(i64, i64, i64, i64), String> {
+) -> Result<ScanLibOutcome, String> {
     // 对齐 Plex `PMS ScanRefresh = 1`：仅在此处加锁，避免与 scan_all/run_library_scan_job 嵌套死锁
     let _scan_permit = scan_refresh_semaphore()
         .acquire()
         .await
         .map_err(|_| "扫描调度信号量已关闭".to_string())?;
+    if let Some(rep) = reporter.as_deref_mut() {
+        if !rep.checkpoint("discovering", 0, 0, 0, 0, None).await {
+            return Ok(ScanLibOutcome {
+                total: 0,
+                processed: 0,
+                matched: 0,
+                failed: 0,
+                stopped: true,
+            });
+        }
+    }
     let started_at = now_iso();
     let settings = db.get_settings()?;
     let agent_mode = normalized_library_agent(lib).to_ascii_lowercase();
@@ -437,6 +572,17 @@ async fn scan_single_library_inner(
     // 阶段 1：先收集所有待处理媒体文件，确保总文件数与进度百分比准确
     let mut collected_roots: Vec<(PathBuf, Vec<PathBuf>, HashMap<PathBuf, usize>)> = Vec::new();
     for root_str in &lib.paths {
+        if let Some(rep) = reporter.as_deref_mut() {
+            if !rep.checkpoint("discovering", total, 0, 0, 0, None).await {
+                return Ok(ScanLibOutcome {
+                    total,
+                    processed: 0,
+                    matched: 0,
+                    failed: 0,
+                    stopped: true,
+                });
+            }
+        }
         let root = Path::new(root_str);
         if !root.is_dir() {
             tracing::warn!(path = %root_str, "媒体库目录不存在或不可读");
@@ -517,13 +663,23 @@ async fn scan_single_library_inner(
     }
 
     // 阶段 2：逐文件处理与刮削，并实时上报进度
-    for (root, files, dir_counts) in collected_roots {
+    let mut stopped = false;
+    'outer: for (root, files, dir_counts) in collected_roots {
         for file_path in files {
             let fname = file_path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
+            if let Some(rep) = reporter.as_deref_mut() {
+                if !rep
+                    .checkpoint("scraping", total, processed, matched, failed, Some(&fname))
+                    .await
+                {
+                    stopped = true;
+                    break 'outer;
+                }
+            }
             let mut force_rescrape = false;
             if let Ok((_, _, fp)) = file_stat(&file_path) {
                 let path_str = file_path.to_string_lossy().to_string();
@@ -639,6 +795,21 @@ async fn scan_single_library_inner(
         }
     }
 
+    if !unchanged_paths.is_empty() {
+        db.batch_touch_media_files_seen(&unchanged_paths, &now_iso())?;
+    }
+
+    // 用户中途停止时绝不执行清理/回收站标记/去重，防止未遍历的文件被误判缺失
+    if stopped {
+        return Ok(ScanLibOutcome {
+            total,
+            processed,
+            matched,
+            failed,
+            stopped: true,
+        });
+    }
+
     if total > 0 {
         if let Some(rep) = reporter.as_deref_mut() {
             rep.report(
@@ -652,10 +823,6 @@ async fn scan_single_library_inner(
                 true,
             );
         }
-    }
-
-    if !unchanged_paths.is_empty() {
-        db.batch_touch_media_files_seen(&unchanged_paths, &now_iso())?;
     }
 
     if settings.auto_empty_trash {
@@ -678,7 +845,13 @@ async fn scan_single_library_inner(
             tracing::warn!(library = %lib.name, error = %e, "自动合并重复影视条目失败");
         }
     }
-    Ok((total, processed, matched, failed))
+    Ok(ScanLibOutcome {
+        total,
+        processed,
+        matched,
+        failed,
+        stopped: false,
+    })
 }
 
 pub(super) fn file_stat(path: &Path) -> Result<(i64, i64, String), String> {

@@ -53,13 +53,17 @@
     $('#ml-add-btn', root).onclick = () => window.QnapApp.openLibModal(null, () => renderManageLibraries(root));
     $('#ml-scan-all', root).onclick = async () => {
       const r = await api('/api/admin/scan', { method: 'POST' });
-      toast(`全部扫描完成：处理 ${r.processed_files} 个文件`);
+      toast(r.status === 'stopped'
+        ? `扫描已停止（已处理 ${r.processed_files} 个文件）`
+        : `全部扫描完成：处理 ${r.processed_files} 个文件`);
     };
     root.querySelectorAll('[data-scan-id]').forEach((b) => {
       b.onclick = async () => {
         try {
           const r = await api(`/api/admin/libraries/${encodeURIComponent(b.dataset.scanId)}/scan`, { method: 'POST' });
-          toast(`扫描完成：处理 ${r.processed_files} 个文件`);
+          toast(r.status === 'stopped'
+            ? `扫描已停止（已处理 ${r.processed_files} 个文件）`
+            : `扫描完成：处理 ${r.processed_files} 个文件`);
         } catch (e) { toast(e.message, false); }
       };
     });

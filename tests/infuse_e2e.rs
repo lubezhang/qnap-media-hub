@@ -1533,3 +1533,211 @@ async fn seasons_are_named_and_ordered_in_chinese_with_specials_last() {
         .collect();
     assert_eq!(jf_titles, vec!["第一季", "第二季", "第十季", "特别篇"]);
 }
+
+#[tokio::test]
+async fn job_pause_resume_and_stop_controls_preserve_unscanned_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tv_dir = tmp.path().join("tv");
+    let show_dir = tv_dir.join("KeepMeShow (2025)");
+    fs::create_dir_all(&show_dir).unwrap();
+    let keep_file = show_dir.join("KeepMeShow.S01E01.mp4");
+    fs::write(&keep_file, b"keep-video-1").unwrap();
+
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(cfg), Arc::new(paths.clone()), db.clone());
+    let events = state.events.clone();
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (st, _, tv_lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "剧集",
+                    "collection_type": "tvshows",
+                    "paths": [tv_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tv_lib_id = tv_lib["id"].as_str().unwrap().to_string();
+
+    // 先完成一次完整扫描，确保已有 E01 记录在库
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{tv_lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 删除磁盘文件后再模拟启动被暂停的扫描任务，验证中途停止不会误删/回收站标记未遍历记录
+    fs::remove_file(&keep_file).unwrap();
+    let job_id = db.create_scan_job(Some(&tv_lib_id)).unwrap();
+    let job_key = format!("scan-{job_id}");
+
+    let db_bg = db.clone();
+    let paths_bg = paths.clone();
+    let events_bg = events.clone();
+    let lib_bg = tv_lib_id.clone();
+    let scan_task = tokio::spawn(async move {
+        qnap_media_hub::core::scanner::run_library_scan_job(
+            &db_bg,
+            &paths_bg,
+            &lib_bg,
+            job_id,
+            None,
+            Some(&events_bg),
+        )
+        .await
+    });
+
+    // 等待控制句柄注册后测试 pause -> resume -> pause -> stop
+    let mut paused_ok = false;
+    for _ in 0..40 {
+        let (st, _, body) = send_json(
+            &app,
+            Request::post(format!("/api/admin/jobs/{job_key}/pause"))
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        if st == StatusCode::OK {
+            assert_eq!(body["job"]["status"], json!("paused"));
+            paused_ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(paused_ok || scan_task.is_finished(), "应能成功暂停任务或任务已快速完成");
+
+    if paused_ok {
+        let (st, _, jobs_resp) = send_json(
+            &app,
+            Request::get("/api/admin/jobs")
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let row = jobs_resp["scan_jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == json!(job_id))
+            .unwrap();
+        assert_eq!(row["status"], json!("paused"));
+        assert_eq!(row["job_id"], json!(job_key));
+
+        let (st, _, act_resp) = send_json(
+            &app,
+            Request::get("/api/admin/activity")
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(act_resp["running_jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["job_id"] == json!(job_key) && j["status"] == json!("paused")));
+
+        let (st, _, stop_resp) = send_json(
+            &app,
+            Request::post(format!("/api/admin/jobs/{job_key}/stop"))
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(stop_resp["status"], json!("stopped"));
+
+        let rec = scan_task.await.unwrap().unwrap();
+        assert_eq!(rec.status, "stopped");
+
+        // 未被扫描到的 E01 记录应完整保留且未进回收站
+        let (st, _, eps_resp) = send_json(
+            &app,
+            Request::get(format!("/api/admin/media?library_id={tv_lib_id}&types=Episode"))
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(eps_resp["items"].as_array().unwrap().len(), 1);
+    } else {
+        let _ = scan_task.await;
+    }
+
+    // 历史残留无内存句柄的 running 任务也可通过 stop API 兜底止损
+    let stale_id = db.create_scan_job(Some(&tv_lib_id)).unwrap();
+    let stale_key = format!("scan-{stale_id}");
+    let (st, _, stop_stale) = send_json(
+        &app,
+        Request::post(format!("/api/admin/jobs/{stale_key}/stop"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stop_stale["status"], json!("stopped"));
+    assert_eq!(db.get_scan_job(stale_id).unwrap().unwrap().status, "stopped");
+
+    // 补充通过独立任务验证 pause -> resume -> completed 状态切换
+    let manual_id = db.create_scan_job(Some(&tv_lib_id)).unwrap();
+    let manual_key = format!("scan-{manual_id}");
+    let _g = events.register_job_control(&manual_key);
+    let (st, _, p_resp) = send_json(
+        &app,
+        Request::post(format!("/api/admin/jobs/{manual_key}/pause"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_resp["job"]["status"], json!("paused"));
+
+    let (st, _, r_resp) = send_json(
+        &app,
+        Request::post(format!("/api/admin/jobs/{manual_key}/resume"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r_resp["job"]["status"], json!("running"));
+    assert_eq!(db.get_scan_job(manual_id).unwrap().unwrap().status, "running");
+}

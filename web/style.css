@@ -1540,3 +1540,22 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 @media (max-width: 560px) {
   .sub-form-checks { grid-template-columns: 1fr; }
 }
+.job-ops-cell {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  white-space: nowrap;
+}
+.activity-entry-card {
+  cursor: pointer;
+}
+.activity-job-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.activity-job-actions .btn.small {
+  padding: 2px 9px;
+  font-size: 11px;
+}

@@ -1,12 +1,161 @@
 use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 
 use crate::db::{now_iso, Database};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum JobControlState {
+    Running = 0,
+    Paused = 1,
+    Stopped = 2,
+}
+
+/// 无锁协作式任务控制句柄，支持暂停/继续与停止且避免丢唤醒。
+#[derive(Debug)]
+pub struct JobControl {
+    state: AtomicU8,
+    notify: Notify,
+}
+
+impl Default for JobControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JobControl {
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU8::new(JobControlState::Running as u8),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn state(&self) -> JobControlState {
+        match self.state.load(Ordering::SeqCst) {
+            1 => JobControlState::Paused,
+            2 => JobControlState::Stopped,
+            _ => JobControlState::Running,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state() == JobControlState::Paused
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.state() == JobControlState::Stopped
+    }
+
+    /// 尝试暂停任务；若已处于停止态则返回 `false`。
+    pub fn pause(&self) -> bool {
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            if cur == JobControlState::Stopped as u8 {
+                return false;
+            }
+            if cur == JobControlState::Paused as u8 {
+                return true;
+            }
+            match self.state.compare_exchange(
+                cur,
+                JobControlState::Paused as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.notify.notify_waiters();
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// 尝试恢复已暂停任务；若当前不是暂停态则返回 `false`。
+    pub fn resume(&self) -> bool {
+        let ok = self
+            .state
+            .compare_exchange(
+                JobControlState::Paused as u8,
+                JobControlState::Running as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        if ok {
+            self.notify.notify_waiters();
+        }
+        ok
+    }
+
+    /// 请求停止任务并立即唤醒处于暂停态的协程。
+    pub fn stop(&self) {
+        self.state
+            .store(JobControlState::Stopped as u8, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// 若当前处于暂停状态则异步等待直到恢复或停止。返回 `true` 表示继续，`false` 表示已停止。
+    pub async fn wait_if_paused(&self) -> bool {
+        loop {
+            match self.state() {
+                JobControlState::Running => return true,
+                JobControlState::Stopped => return false,
+                JobControlState::Paused => {
+                    let notified = self.notify.notified();
+                    if self.state() != JobControlState::Paused {
+                        continue;
+                    }
+                    notified.await;
+                }
+            }
+        }
+    }
+}
+
+/// RAII 任务控制守卫：退出作用域时自动注销控制句柄。
+pub struct JobControlGuard {
+    job_id: String,
+    ctrl: Arc<JobControl>,
+    controls: Arc<Mutex<HashMap<String, Arc<JobControl>>>>,
+}
+
+impl JobControlGuard {
+    pub fn control(&self) -> Arc<JobControl> {
+        self.ctrl.clone()
+    }
+}
+
+impl Deref for JobControlGuard {
+    type Target = JobControl;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ctrl
+    }
+}
+
+impl Drop for JobControlGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.controls.lock() {
+            if map
+                .get(&self.job_id)
+                .map(|c| Arc::ptr_eq(c, &self.ctrl))
+                .unwrap_or(false)
+            {
+                map.remove(&self.job_id);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveJobSnapshot {
@@ -113,7 +262,7 @@ impl ServerEvent {
                         "type": "activity",
                         "size": 1,
                         "ActivityNotification": [{
-                            "event": if status == "completed" || status == "failed" { "ended" } else { "updated" },
+                            "event": if status == "completed" || status == "failed" || status == "stopped" { "ended" } else { "updated" },
                             "uuid": uuid,
                             "Activity": {
                                 "type": "library.update.section",
@@ -233,6 +382,7 @@ impl ServerEvent {
 pub struct EventBus {
     tx: broadcast::Sender<ServerEvent>,
     active_jobs: Arc<Mutex<HashMap<String, ActiveJobSnapshot>>>,
+    job_controls: Arc<Mutex<HashMap<String, Arc<JobControl>>>>,
 }
 
 impl EventBus {
@@ -241,7 +391,245 @@ impl EventBus {
         Self {
             tx,
             active_jobs: Arc::new(Mutex::new(HashMap::new())),
+            job_controls: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn register_job_control(&self, job_id: &str) -> JobControlGuard {
+        let ctrl = Arc::new(JobControl::new());
+        if let Ok(mut map) = self.job_controls.lock() {
+            map.insert(job_id.to_string(), ctrl.clone());
+        }
+        JobControlGuard {
+            job_id: job_id.to_string(),
+            ctrl,
+            controls: self.job_controls.clone(),
+        }
+    }
+
+    fn parse_scan_job_id(job_id: &str) -> Option<i64> {
+        job_id.strip_prefix("scan-").and_then(|s| s.parse::<i64>().ok())
+    }
+
+    pub fn pause_job(&self, job_id: &str, db: &Database) -> Result<ActiveJobSnapshot, String> {
+        let ctrl = self
+            .job_controls
+            .lock()
+            .map_err(|_| "任务控制锁异常".to_string())?
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| "该任务未在运行中或不支持暂停".to_string())?;
+        if !ctrl.pause() {
+            return Err("该任务正在停止中，无法暂停".to_string());
+        }
+        let scan_id = Self::parse_scan_job_id(job_id);
+        if let Some(sid) = scan_id {
+            let _ = db.update_scan_job_status(sid, "paused");
+        }
+        let existing = self
+            .active_jobs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(job_id).cloned());
+        let now = now_iso();
+        let detail = "任务已暂停，可点击继续或停止".to_string();
+        let snap = if let Some(mut s) = existing {
+            s.status = "paused".to_string();
+            s.stage = "paused".to_string();
+            s.detail = Some(detail.clone());
+            s.updated_at = now;
+            s
+        } else {
+            ActiveJobSnapshot {
+                job_id: job_id.to_string(),
+                scan_job_id: scan_id,
+                job_type: if scan_id.is_some() {
+                    "library.scan".to_string()
+                } else {
+                    "job".to_string()
+                },
+                library_id: None,
+                library_name: None,
+                status: "paused".to_string(),
+                stage: "paused".to_string(),
+                processed: 0,
+                total: 0,
+                matched: 0,
+                failed: 0,
+                current_item: None,
+                detail: Some(detail.clone()),
+                started_at: now.clone(),
+                updated_at: now,
+            }
+        };
+        if snap.scan_job_id.is_some() || snap.job_type == "library.scan" {
+            self.publish(ServerEvent::ScanProgress {
+                job_id: snap.scan_job_id,
+                library_id: snap.library_id.clone(),
+                library_name: snap.library_name.clone(),
+                status: "paused".to_string(),
+                stage: "paused".to_string(),
+                processed: snap.processed,
+                total: snap.total,
+                matched: snap.matched,
+                failed: snap.failed,
+                current_item: snap.current_item.clone(),
+                detail: snap.detail.clone(),
+            });
+        } else {
+            self.publish(ServerEvent::JobUpdate {
+                job_id: snap.job_id.clone(),
+                job_type: snap.job_type.clone(),
+                library_id: snap.library_id.clone(),
+                status: "paused".to_string(),
+                processed: snap.processed,
+                total: snap.total,
+                detail: snap.detail.clone(),
+            });
+        }
+        Ok(snap)
+    }
+
+    pub fn resume_job(&self, job_id: &str, db: &Database) -> Result<ActiveJobSnapshot, String> {
+        let ctrl = self
+            .job_controls
+            .lock()
+            .map_err(|_| "任务控制锁异常".to_string())?
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| "该任务未在运行中或不支持继续".to_string())?;
+        if !ctrl.resume() {
+            return Err("该任务当前未处于暂停状态".to_string());
+        }
+        let scan_id = Self::parse_scan_job_id(job_id);
+        if let Some(sid) = scan_id {
+            let _ = db.update_scan_job_status(sid, "running");
+        }
+        let existing = self
+            .active_jobs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(job_id).cloned());
+        let now = now_iso();
+        let detail = "已恢复运行…".to_string();
+        let snap = if let Some(mut s) = existing {
+            s.status = "running".to_string();
+            s.stage = if s.scan_job_id.is_some() {
+                "scraping".to_string()
+            } else {
+                "running".to_string()
+            };
+            s.detail = Some(detail.clone());
+            s.updated_at = now;
+            s
+        } else {
+            ActiveJobSnapshot {
+                job_id: job_id.to_string(),
+                scan_job_id: scan_id,
+                job_type: if scan_id.is_some() {
+                    "library.scan".to_string()
+                } else {
+                    "job".to_string()
+                },
+                library_id: None,
+                library_name: None,
+                status: "running".to_string(),
+                stage: if scan_id.is_some() {
+                    "scraping".to_string()
+                } else {
+                    "running".to_string()
+                },
+                processed: 0,
+                total: 0,
+                matched: 0,
+                failed: 0,
+                current_item: None,
+                detail: Some(detail.clone()),
+                started_at: now.clone(),
+                updated_at: now,
+            }
+        };
+        if snap.scan_job_id.is_some() || snap.job_type == "library.scan" {
+            self.publish(ServerEvent::ScanProgress {
+                job_id: snap.scan_job_id,
+                library_id: snap.library_id.clone(),
+                library_name: snap.library_name.clone(),
+                status: "running".to_string(),
+                stage: snap.stage.clone(),
+                processed: snap.processed,
+                total: snap.total,
+                matched: snap.matched,
+                failed: snap.failed,
+                current_item: snap.current_item.clone(),
+                detail: snap.detail.clone(),
+            });
+        } else {
+            self.publish(ServerEvent::JobUpdate {
+                job_id: snap.job_id.clone(),
+                job_type: snap.job_type.clone(),
+                library_id: snap.library_id.clone(),
+                status: "running".to_string(),
+                processed: snap.processed,
+                total: snap.total,
+                detail: snap.detail.clone(),
+            });
+        }
+        Ok(snap)
+    }
+
+    pub fn stop_job(&self, job_id: &str, db: &Database) -> Result<String, String> {
+        let ctrl_opt = self
+            .job_controls
+            .lock()
+            .map_err(|_| "任务控制锁异常".to_string())?
+            .get(job_id)
+            .cloned();
+        if let Some(ctrl) = ctrl_opt {
+            let was_paused = ctrl.is_paused();
+            ctrl.stop();
+            if let Ok(mut map) = self.active_jobs.lock() {
+                if let Some(s) = map.get_mut(job_id) {
+                    s.detail = Some("正在停止任务…".to_string());
+                    s.updated_at = now_iso();
+                }
+            }
+            return Ok(if was_paused {
+                "stopped".to_string()
+            } else {
+                "stopping".to_string()
+            });
+        }
+        if let Some(sid) = Self::parse_scan_job_id(job_id) {
+            if let Some(job) = db.get_scan_job(sid)? {
+                if job.status == "running" || job.status == "paused" {
+                    let msg = "任务已手动停止（历史残留任务）";
+                    db.finish_scan_job(
+                        sid,
+                        "stopped",
+                        job.total_files,
+                        job.processed_files,
+                        job.matched_count,
+                        job.failed_count,
+                        Some(msg),
+                    )?;
+                    self.publish(ServerEvent::ScanProgress {
+                        job_id: Some(sid),
+                        library_id: job.library_id,
+                        library_name: None,
+                        status: "stopped".to_string(),
+                        stage: "stopped".to_string(),
+                        processed: job.processed_files,
+                        total: job.total_files,
+                        matched: job.matched_count,
+                        failed: job.failed_count,
+                        current_item: None,
+                        detail: Some(msg.to_string()),
+                    });
+                    return Ok("stopped".to_string());
+                }
+            }
+        }
+        Err("未找到运行中或已暂停的目标任务".to_string())
     }
 
     pub fn list_active_jobs(&self) -> Vec<ActiveJobSnapshot> {
@@ -273,7 +661,7 @@ impl EventBus {
                     .map(|id| format!("scan-{id}"))
                     .unwrap_or_else(|| format!("scan-{}", library_id.as_deref().unwrap_or("all")));
                 if let Ok(mut map) = self.active_jobs.lock() {
-                    if status == "running" {
+                    if status == "running" || status == "paused" {
                         let started_at = map
                             .get(&key)
                             .map(|j| j.started_at.clone())
@@ -313,7 +701,7 @@ impl EventBus {
                 detail,
             } => {
                 if let Ok(mut map) = self.active_jobs.lock() {
-                    if status == "running" {
+                    if status == "running" || status == "paused" {
                         let existing = map.get(job_id);
                         let started_at = existing
                             .map(|j| j.started_at.clone())
@@ -328,7 +716,11 @@ impl EventBus {
                                 library_id: library_id.clone(),
                                 library_name,
                                 status: status.clone(),
-                                stage: "running".to_string(),
+                                stage: if status == "paused" {
+                                    "paused".to_string()
+                                } else {
+                                    "running".to_string()
+                                },
                                 processed: *processed,
                                 total: *total,
                                 matched: *processed,
@@ -719,6 +1111,75 @@ mod tests {
             current_item: None,
             detail: Some("失败".to_string()),
         });
+        assert!(bus.list_active_jobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn job_control_pause_resume_and_stop_wake_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("ctrl.db")).unwrap();
+        let job_id = db.create_scan_job(None).unwrap();
+        let key = format!("scan-{job_id}");
+
+        let bus = EventBus::new(16);
+        let guard = bus.register_job_control(&key);
+        let ctrl = guard.control();
+
+        bus.publish(ServerEvent::ScanProgress {
+            job_id: Some(job_id),
+            library_id: None,
+            library_name: Some("动漫".to_string()),
+            status: "running".to_string(),
+            stage: "scraping".to_string(),
+            processed: 10,
+            total: 100,
+            matched: 10,
+            failed: 0,
+            current_item: Some("ep10.mp4".to_string()),
+            detail: None,
+        });
+
+        let paused = bus.pause_job(&key, &db).unwrap();
+        assert_eq!(paused.status, "paused");
+        assert!(ctrl.is_paused());
+        assert_eq!(bus.list_active_jobs().len(), 1);
+        assert_eq!(bus.list_active_jobs()[0].status, "paused");
+        assert_eq!(db.get_scan_job(job_id).unwrap().unwrap().status, "paused");
+
+        let c_resume = ctrl.clone();
+        let waiter = tokio::spawn(async move { c_resume.wait_if_paused().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let resumed = bus.resume_job(&key, &db).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert!(waiter.await.unwrap());
+        assert_eq!(db.get_scan_job(job_id).unwrap().unwrap().status, "running");
+
+        bus.pause_job(&key, &db).unwrap();
+        let c_stop = ctrl.clone();
+        let waiter_stop = tokio::spawn(async move { c_stop.wait_if_paused().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stop_state = bus.stop_job(&key, &db).unwrap();
+        assert_eq!(stop_state, "stopped");
+        assert!(!waiter_stop.await.unwrap());
+        bus.publish(ServerEvent::ScanProgress {
+            job_id: Some(job_id),
+            library_id: None,
+            library_name: Some("动漫".to_string()),
+            status: "stopped".to_string(),
+            stage: "stopped".to_string(),
+            processed: 10,
+            total: 100,
+            matched: 10,
+            failed: 0,
+            current_item: None,
+            detail: Some("已停止".to_string()),
+        });
+
+        drop(guard);
+        let stale_job_id = db.create_scan_job(None).unwrap();
+        let stale_key = format!("scan-{stale_job_id}");
+        assert_eq!(bus.stop_job(&stale_key, &db).unwrap(), "stopped");
+        assert_eq!(db.get_scan_job(stale_job_id).unwrap().unwrap().status, "stopped");
         assert!(bus.list_active_jobs().is_empty());
     }
 }

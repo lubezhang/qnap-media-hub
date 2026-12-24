@@ -522,7 +522,9 @@ fn build_catalog() -> DictionaryCatalog {
         ],
         job_statuses: vec![
             DictOption::with_badge("running", "运行中", "accent"),
+            DictOption::with_badge("paused", "已暂停", "info"),
             DictOption::with_badge("completed", "已完成", "ok"),
+            DictOption::with_badge("stopped", "已停止", ""),
             DictOption::with_badge("failed", "失败", "err"),
         ],
         protocols: vec![

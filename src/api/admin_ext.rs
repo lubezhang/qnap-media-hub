@@ -552,7 +552,7 @@ pub async fn get_activity(
         .list_recent_scan_jobs(20)
         .unwrap_or_default()
         .into_iter()
-        .filter(|j| j.status == "running")
+        .filter(|j| j.status == "running" || j.status == "paused")
         .collect();
     let mut seen_scan_ids = std::collections::HashSet::new();
     let mut running_jobs: Vec<serde_json::Value> = Vec::new();
@@ -578,8 +578,8 @@ pub async fn get_activity(
             "job_type": "library.scan",
             "library_id": j.library_id,
             "library_name": lib_name,
-            "status": j.status,
-            "stage": live.map(|l| l.stage.as_str()).unwrap_or("scraping"),
+            "status": live.map(|l| l.status.as_str()).unwrap_or(&j.status),
+            "stage": live.map(|l| l.stage.as_str()).unwrap_or(if j.status == "paused" { "paused" } else { "scraping" }),
             "total_files": total,
             "processed_files": processed,
             "matched_count": matched,
@@ -741,7 +741,7 @@ pub async fn list_jobs(
     let jobs: Vec<serde_json::Value> = raw_jobs
         .into_iter()
         .map(|j| {
-            let live = if j.status == "running" {
+            let live = if j.status == "running" || j.status == "paused" {
                 live_by_scan_id.get(&j.id).copied()
             } else {
                 None
@@ -759,8 +759,10 @@ pub async fn list_jobs(
                 });
             let mut v = serde_json::to_value(&j).unwrap_or_else(|_| json!({}));
             if let Some(obj) = v.as_object_mut() {
+                obj.insert("job_id".to_string(), json!(format!("scan-{}", j.id)));
                 obj.insert("library_name".to_string(), json!(lib_name));
                 if let Some(l) = live {
+                    obj.insert("status".to_string(), json!(l.status));
                     obj.insert("total_files".to_string(), json!(l.total.max(j.total_files)));
                     obj.insert(
                         "processed_files".to_string(),
@@ -784,6 +786,63 @@ pub async fn list_jobs(
         "active_sessions": state.sessions.list_active().len(),
     }))
     .into_response()
+}
+
+pub async fn pause_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.events.pause_job(job_id.trim(), &state.db) {
+        Ok(snap) => Json(json!({ "ok": true, "job": snap })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn resume_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.events.resume_job(job_id.trim(), &state.db) {
+        Ok(snap) => Json(json!({ "ok": true, "job": snap })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn stop_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.events.stop_job(job_id.trim(), &state.db) {
+        Ok(status) => Json(json!({ "ok": true, "status": status })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
 }
 
 pub async fn list_logs(

@@ -171,7 +171,34 @@ pub async fn refresh_library_metadata(
     let machine_id = db.get_or_create_machine_id();
     let plex_opt = PlexAgentClient::from_settings(&settings, lib_opt.as_ref(), None, &machine_id);
 
+    let job_id = format!("refresh-{library_id}");
+    let ctrl_guard = events.map(|ev| ev.register_job_control(&job_id));
+    let mut stopped = false;
+
     for (idx, item) in targets.iter().enumerate() {
+        if let Some(ref g) = ctrl_guard {
+            if g.is_stopped() {
+                stopped = true;
+                break;
+            }
+            if g.is_paused() {
+                if let Some(ev) = events {
+                    ev.publish(ServerEvent::JobUpdate {
+                        job_id: job_id.clone(),
+                        job_type: "library.refresh".to_string(),
+                        library_id: Some(library_id.to_string()),
+                        status: "paused".to_string(),
+                        processed: idx as i64,
+                        total,
+                        detail: Some(format!("已暂停刷新元数据：{}", item.title)),
+                    });
+                }
+                if !g.wait_if_paused().await {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
         let ref_id_opt = item
             .plex_guid
             .as_deref()
@@ -203,25 +230,33 @@ pub async fn refresh_library_metadata(
             refreshed += 1;
         }
         if let Some(ev) = events {
-            ev.publish(ServerEvent::JobUpdate {
-                job_id: format!("refresh-{library_id}"),
-                job_type: "library.refresh".to_string(),
-                library_id: Some(library_id.to_string()),
-                status: "running".to_string(),
-                processed: (idx + 1) as i64,
-                total,
-                detail: Some(format!("正在刷新元数据：{}", item.title)),
-            });
+            let is_paused = ctrl_guard.as_ref().map(|g| g.is_paused()).unwrap_or(false);
+            if !is_paused {
+                ev.publish(ServerEvent::JobUpdate {
+                    job_id: job_id.clone(),
+                    job_type: "library.refresh".to_string(),
+                    library_id: Some(library_id.to_string()),
+                    status: "running".to_string(),
+                    processed: (idx + 1) as i64,
+                    total,
+                    detail: Some(format!("正在刷新元数据：{}", item.title)),
+                });
+            }
         }
     }
     if let Some(ev) = events {
-        let detail = paused_reason.unwrap_or_else(|| format!("刷新完成：更新 {refreshed} 个条目"));
+        let final_status = if stopped { "stopped" } else { "completed" };
+        let detail = if stopped {
+            format!("已手动停止刷新：已更新 {refreshed} 个条目")
+        } else {
+            paused_reason.unwrap_or_else(|| format!("刷新完成：更新 {refreshed} 个条目"))
+        };
         ev.publish(ServerEvent::JobUpdate {
-            job_id: format!("refresh-{library_id}"),
+            job_id,
             job_type: "library.refresh".to_string(),
             library_id: Some(library_id.to_string()),
-            status: "completed".to_string(),
-            processed: total,
+            status: final_status.to_string(),
+            processed: if stopped { refreshed as i64 } else { total },
             total,
             detail: Some(detail),
         });
@@ -261,7 +296,34 @@ pub async fn refresh_all_libraries_periodic(
     let machine_id = db.get_or_create_machine_id();
     let plex_opt = PlexAgentClient::from_settings(&settings, None, None, &machine_id);
 
+    let job_id = "butler-refresh-metadata".to_string();
+    let ctrl_guard = events.map(|ev| ev.register_job_control(&job_id));
+    let mut stopped = false;
+
     for (idx, item) in targets.iter().enumerate() {
+        if let Some(ref g) = ctrl_guard {
+            if g.is_stopped() {
+                stopped = true;
+                break;
+            }
+            if g.is_paused() {
+                if let Some(ev) = events {
+                    ev.publish(ServerEvent::JobUpdate {
+                        job_id: job_id.clone(),
+                        job_type: "library.refresh".to_string(),
+                        library_id: Some(item.library_id.clone()),
+                        status: "paused".to_string(),
+                        processed: idx as i64,
+                        total,
+                        detail: Some(format!("已暂停 Butler 刷新：{}", item.title)),
+                    });
+                }
+                if !g.wait_if_paused().await {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
         let Some(ref_id) = item
             .plex_guid
             .as_deref()
@@ -286,26 +348,34 @@ pub async fn refresh_all_libraries_periodic(
             refreshed += 1;
         }
         if let Some(ev) = events {
-            ev.publish(ServerEvent::JobUpdate {
-                job_id: "butler-refresh-metadata".to_string(),
-                job_type: "library.refresh".to_string(),
-                library_id: Some(item.library_id.clone()),
-                status: "running".to_string(),
-                processed: (idx + 1) as i64,
-                total,
-                detail: Some(format!("Butler 定期刷新：{}", item.title)),
-            });
+            let is_paused = ctrl_guard.as_ref().map(|g| g.is_paused()).unwrap_or(false);
+            if !is_paused {
+                ev.publish(ServerEvent::JobUpdate {
+                    job_id: job_id.clone(),
+                    job_type: "library.refresh".to_string(),
+                    library_id: Some(item.library_id.clone()),
+                    status: "running".to_string(),
+                    processed: (idx + 1) as i64,
+                    total,
+                    detail: Some(format!("Butler 定期刷新：{}", item.title)),
+                });
+            }
         }
     }
     if let Some(ev) = events {
-        let detail = paused_reason
-            .unwrap_or_else(|| format!("Butler 定期刷新完成：更新 {refreshed} / {total} 个条目"));
+        let final_status = if stopped { "stopped" } else { "completed" };
+        let detail = if stopped {
+            format!("已手动停止 Butler 刷新：更新 {refreshed} / {total} 个条目")
+        } else {
+            paused_reason
+                .unwrap_or_else(|| format!("Butler 定期刷新完成：更新 {refreshed} / {total} 个条目"))
+        };
         ev.publish(ServerEvent::JobUpdate {
-            job_id: "butler-refresh-metadata".to_string(),
+            job_id,
             job_type: "library.refresh".to_string(),
             library_id: None,
-            status: "completed".to_string(),
-            processed: total,
+            status: final_status.to_string(),
+            processed: if stopped { refreshed as i64 } else { total },
             total,
             detail: Some(detail),
         });
@@ -330,31 +400,66 @@ pub async fn analyze_library(
         .collect();
     let total = targets.len() as i64;
     let mut probed = 0usize;
+    let job_id = format!("analyze-{library_id}");
+    let ctrl_guard = events.map(|ev| ev.register_job_control(&job_id));
+    let mut stopped = false;
     for (idx, item) in targets.iter().enumerate() {
+        if let Some(ref g) = ctrl_guard {
+            if g.is_stopped() {
+                stopped = true;
+                break;
+            }
+            if g.is_paused() {
+                if let Some(ev) = events {
+                    ev.publish(ServerEvent::JobUpdate {
+                        job_id: job_id.clone(),
+                        job_type: "library.analyze".to_string(),
+                        library_id: Some(library_id.to_string()),
+                        status: "paused".to_string(),
+                        processed: idx as i64,
+                        total,
+                        detail: Some(format!("已暂停轨道分析：{}", item.title)),
+                    });
+                }
+                if !g.wait_if_paused().await {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
         if let Ok(n) = probe_item(db, probe, &item.id).await {
             probed += n;
         }
         if let Some(ev) = events {
-            ev.publish(ServerEvent::JobUpdate {
-                job_id: format!("analyze-{library_id}"),
-                job_type: "library.analyze".to_string(),
-                library_id: Some(library_id.to_string()),
-                status: "running".to_string(),
-                processed: (idx + 1) as i64,
-                total,
-                detail: Some(format!("正在分析轨道：{}", item.title)),
-            });
+            let is_paused = ctrl_guard.as_ref().map(|g| g.is_paused()).unwrap_or(false);
+            if !is_paused {
+                ev.publish(ServerEvent::JobUpdate {
+                    job_id: job_id.clone(),
+                    job_type: "library.analyze".to_string(),
+                    library_id: Some(library_id.to_string()),
+                    status: "running".to_string(),
+                    processed: (idx + 1) as i64,
+                    total,
+                    detail: Some(format!("正在分析轨道：{}", item.title)),
+                });
+            }
         }
     }
     if let Some(ev) = events {
+        let final_status = if stopped { "stopped" } else { "completed" };
+        let detail = if stopped {
+            format!("已手动停止轨道分析：已探测 {probed} 个文件")
+        } else {
+            format!("轨道分析完成：共探测 {probed} 个文件")
+        };
         ev.publish(ServerEvent::JobUpdate {
-            job_id: format!("analyze-{library_id}"),
+            job_id,
             job_type: "library.analyze".to_string(),
             library_id: Some(library_id.to_string()),
-            status: "completed".to_string(),
-            processed: total,
+            status: final_status.to_string(),
+            processed: if stopped { probed as i64 } else { total },
             total,
-            detail: Some(format!("轨道分析完成：共探测 {probed} 个文件")),
+            detail: Some(detail),
         });
     }
     Ok(probed)

@@ -498,6 +498,9 @@ pub fn build_app(state: AppState) -> Router {
             get(admin_ext::list_alerts).delete(admin_ext::clear_alerts),
         )
         .route("/api/admin/jobs", get(admin_ext::list_jobs))
+        .route("/api/admin/jobs/{job_id}/pause", post(admin_ext::pause_job))
+        .route("/api/admin/jobs/{job_id}/resume", post(admin_ext::resume_job))
+        .route("/api/admin/jobs/{job_id}/stop", post(admin_ext::stop_job))
         .route("/api/admin/logs", get(admin_ext::list_logs))
         .route(
             "/api/admin/libraries/{id}/refresh-metadata",

@@ -244,6 +244,13 @@
 
   async function renderJobs(root) {
     const data = await api('/api/admin/jobs');
+    const otherActive = (data.active_jobs || []).filter((j) => j.job_type !== 'library.scan');
+    const jobTypeTitle = (jt) => {
+      if (jt === 'library.refresh') return '刷新元数据';
+      if (jt === 'library.analyze') return '轨道分析';
+      if (jt === 'subtitle.batch') return '批量下载字幕';
+      return jt || '后台任务';
+    };
     root.innerHTML = `
       <div class="page-head">
         <div>
@@ -255,6 +262,30 @@
       <div class="notice info">
         <strong>纯 Direct Play 零转码架构：</strong>本项目不包含服务端视频转码队列（Conversions）。所有客户端（Infuse / IINA / VLC / Safari）均通过异步 HTTP 206 范围流直连播放原盘画质，在 ARM64 2–4GB QNAP NAS 上实现极低 CPU 与常驻内存占用。
       </div>
+      ${otherActive.length ? `
+      <div class="card">
+        <h3>运行中的其他任务</h3>
+        ${otherActive.map((j) => {
+          const st = dict.item('job_statuses', j.status);
+          const pct = j.total > 0 ? Math.min(100, Math.round((j.processed / j.total) * 100)) : 0;
+          return `
+            <div class="job-row">
+              <div style="flex:1;min-width:220px">
+                <div>
+                  <strong>${escapeHtml(jobTypeTitle(j.job_type))}</strong>
+                  <span class="badge ${escapeHtml(st?.badge || 'accent')}">${escapeHtml(st?.label || j.status)}</span>
+                </div>
+                <div class="muted small" style="margin-top:4px">${j.processed} / ${j.total}${j.total > 0 ? ` (${pct}%)` : ''}${j.detail ? ` · ${escapeHtml(j.detail)}` : ''}</div>
+              </div>
+              <div class="job-ops-cell">
+                ${j.status === 'paused'
+                  ? `<button type="button" class="btn primary small" data-job-id="${escapeHtml(j.job_id)}" data-job-action="resume">继续</button>`
+                  : `<button type="button" class="btn small" data-job-id="${escapeHtml(j.job_id)}" data-job-action="pause">暂停</button>`}
+                <button type="button" class="btn danger small" data-job-id="${escapeHtml(j.job_id)}" data-job-action="stop">停止</button>
+              </div>
+            </div>`;
+        }).join('')}
+      </div>` : ''}
       <div class="card">
         <h3>Butler 计划任务</h3>
         ${(data.scheduled_tasks || []).map((t) => `
@@ -270,25 +301,58 @@
         <h3>最近扫描任务</h3>
         ${(data.scan_jobs || []).length ? `
           <table class="data-table">
-            <thead><tr><th>#</th><th>状态</th><th>媒体库</th><th>进度</th><th>匹配</th><th>失败</th><th>开始时间</th></tr></thead>
+            <thead><tr><th>#</th><th>状态</th><th>媒体库</th><th>进度</th><th>匹配</th><th>失败</th><th>开始时间</th><th>操作</th></tr></thead>
             <tbody>
-              ${data.scan_jobs.map((j) => `
+              ${data.scan_jobs.map((j) => {
+                const ctrlJobId = j.job_id || `scan-${j.id}`;
+                const st = dict.item('job_statuses', j.status);
+                const isRunning = j.status === 'running';
+                const isPaused = j.status === 'paused';
+                return `
                 <tr>
                   <td>${j.id}</td>
-                  <td>${(() => { const st = dict.item('job_statuses', j.status); return `<span class="badge ${escapeHtml(st?.badge || 'accent')}">${escapeHtml(st?.label || j.status)}</span>`; })()}</td>
+                  <td><span class="badge ${escapeHtml(st?.badge || '')}">${escapeHtml(st?.label || j.status)}</span></td>
                   <td>${escapeHtml(j.library_name || j.library_id || '全部媒体库')}</td>
                   <td>
                     <div>${j.processed_files} / ${j.total_files}${j.total_files > 0 ? ` <span class="muted small">(${Math.min(100, Math.round((j.processed_files / j.total_files) * 100))}%)</span>` : ''}</div>
-                    ${j.status === 'running' && j.detail ? `<div class="muted small">${escapeHtml(j.detail)}</div>` : ''}
+                    ${(isRunning || isPaused) && j.detail ? `<div class="muted small">${escapeHtml(j.detail)}</div>` : ''}
+                    ${j.status === 'stopped' && j.error_message ? `<div class="muted small">${escapeHtml(j.error_message)}</div>` : ''}
                   </td>
                   <td>${j.matched_count}</td>
                   <td>${j.failed_count}</td>
                   <td class="muted small">${formatTime(j.started_at)}</td>
-                </tr>`).join('')}
+                  <td>
+                    ${(isRunning || isPaused) ? `
+                      <div class="job-ops-cell">
+                        ${isPaused
+                          ? `<button type="button" class="btn primary small" data-job-id="${escapeHtml(ctrlJobId)}" data-job-action="resume">继续</button>`
+                          : `<button type="button" class="btn small" data-job-id="${escapeHtml(ctrlJobId)}" data-job-action="pause">暂停</button>`}
+                        <button type="button" class="btn danger small" data-job-id="${escapeHtml(ctrlJobId)}" data-job-action="stop">停止</button>
+                      </div>` : '<span class="muted small">—</span>'}
+                  </td>
+                </tr>`;
+              }).join('')}
             </tbody>
           </table>` : '<div class="muted">暂无扫描记录</div>'}
       </div>`;
     $('#jobs-refresh', root).onclick = () => renderJobs(root);
+    root.querySelectorAll('[data-job-action]').forEach((b) => {
+      b.onclick = async () => {
+        const jobId = b.dataset.jobId;
+        const action = b.dataset.jobAction;
+        if (!jobId || !action) return;
+        b.disabled = true;
+        try {
+          await api(`/api/admin/jobs/${encodeURIComponent(jobId)}/${action}`, { method: 'POST' });
+          const msg = action === 'pause' ? '已请求暂停任务' : (action === 'resume' ? '已恢复任务运行' : '已请求停止任务');
+          toast(msg);
+          setTimeout(() => renderJobs(root), 150);
+        } catch (e) {
+          toast(e.message || '操作失败', false);
+          b.disabled = false;
+        }
+      };
+    });
     root.querySelectorAll('[data-run-task]').forEach((b) => {
       b.onclick = async () => {
         try {

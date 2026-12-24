@@ -395,6 +395,7 @@ async fn run_batch_job(
     target_title: String,
     target_type: String,
 ) {
+    let ctrl_guard = events.register_job_control(&job_id);
     let settings = db.get_settings().unwrap_or_default();
     let target_lang = normalize_subtitle_lang(&options.language);
     let total = targets.len();
@@ -509,8 +510,33 @@ async fn run_batch_job(
         };
 
         for (sn, season_targets) in by_season {
+            if ctrl_guard.is_stopped() {
+                cancelled.store(true, Ordering::SeqCst);
+            }
             if cancelled.load(Ordering::SeqCst) || skip_providers.contains("assrt") {
                 break;
+            }
+            if ctrl_guard.is_paused() {
+                mgr.update_job(&job_id, |s| {
+                    s.status = "paused".to_string();
+                    s.detail = Some(format!("{target_title} · 已暂停"));
+                });
+                events.publish(ServerEvent::JobUpdate {
+                    job_id: job_id.clone(),
+                    job_type: "subtitle.batch".to_string(),
+                    library_id: Some(library_id.clone()),
+                    status: "paused".to_string(),
+                    processed: outcomes.len() as i64,
+                    total: total as i64,
+                    detail: Some(format!("{target_title} · 已暂停")),
+                });
+                if !ctrl_guard.wait_if_paused().await {
+                    cancelled.store(true, Ordering::SeqCst);
+                    break;
+                }
+                mgr.update_job(&job_id, |s| {
+                    s.status = "running".to_string();
+                });
             }
             if season_targets.len() < 2 {
                 continue;
@@ -635,6 +661,30 @@ async fn run_batch_job(
 
     let has_assrt = !settings.assrt_token.trim().is_empty();
     for (idx, t) in remaining.iter().enumerate() {
+        if ctrl_guard.is_stopped() {
+            cancelled.store(true, Ordering::SeqCst);
+        } else if ctrl_guard.is_paused() {
+            mgr.update_job(&job_id, |s| {
+                s.status = "paused".to_string();
+                s.detail = Some(format!("{target_title} · 已暂停"));
+            });
+            events.publish(ServerEvent::JobUpdate {
+                job_id: job_id.clone(),
+                job_type: "subtitle.batch".to_string(),
+                library_id: Some(library_id.clone()),
+                status: "paused".to_string(),
+                processed: outcomes.len() as i64,
+                total: total as i64,
+                detail: Some(format!("{target_title} · 已暂停")),
+            });
+            if !ctrl_guard.wait_if_paused().await {
+                cancelled.store(true, Ordering::SeqCst);
+            } else {
+                mgr.update_job(&job_id, |s| {
+                    s.status = "running".to_string();
+                });
+            }
+        }
         if cancelled.load(Ordering::SeqCst) {
             outcomes.push(EpisodeSubtitleOutcome {
                 item_id: t.item_id.clone(),
@@ -893,7 +943,7 @@ async fn run_batch_job(
         job_type: "subtitle.batch".to_string(),
         library_id: Some(library_id.clone()),
         status: if final_status == "cancelled" {
-            "completed"
+            "stopped"
         } else {
             final_status
         }

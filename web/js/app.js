@@ -421,7 +421,7 @@
     if (!ev || !state.user?.is_admin) return;
     if (ev.kind === 'scan_progress' || ev.kind === 'job_update') {
       const key = jobKeyFromEvent(ev);
-      if (ev.status === 'running') {
+      if (ev.status === 'running' || ev.status === 'paused') {
         const existing = liveJobsMap.get(key);
         const isScan = ev.kind === 'scan_progress';
         liveJobsMap.set(key, {
@@ -430,8 +430,8 @@
           job_type: isScan ? 'library.scan' : (ev.job_type || existing?.job_type || 'job'),
           library_id: ev.library_id ?? existing?.library_id ?? null,
           library_name: ev.library_name || existing?.library_name || findLibName(ev.library_id),
-          status: 'running',
-          stage: ev.stage || (isScan ? 'scraping' : 'running'),
+          status: ev.status,
+          stage: ev.stage || (ev.status === 'paused' ? 'paused' : (isScan ? 'scraping' : 'running')),
           total_files: Number(ev.total ?? existing?.total_files ?? 0),
           processed_files: Number(ev.processed ?? existing?.processed_files ?? 0),
           matched_count: Number(ev.matched ?? existing?.matched_count ?? 0),
@@ -451,7 +451,7 @@
           renderActivityMenu(activityCache);
         }
         syncActivityFallbackPoll();
-      } else if (ev.status === 'completed' || ev.status === 'failed') {
+      } else if (ev.status === 'completed' || ev.status === 'failed' || ev.status === 'stopped') {
         liveJobsMap.delete(key);
         state.activeJobs = liveJobsMap.size;
         updateActivityIndicator();
@@ -553,7 +553,7 @@
         }, 250);
       }
     }
-    if ((ev.kind === 'scan_progress' || ev.kind === 'job_update') && (ev.status === 'completed' || ev.status === 'failed')) {
+    if ((ev.kind === 'scan_progress' || ev.kind === 'job_update') && (ev.status === 'completed' || ev.status === 'failed' || ev.status === 'stopped')) {
       lastScrapeProcessed.delete(jobKeyFromEvent(ev));
     }
 
@@ -599,8 +599,8 @@
 
     const isDone = ev.kind === 'library_updated'
       || ev.kind === 'media_changed'
-      || (ev.kind === 'scan_progress' && ev.status === 'completed')
-      || (ev.kind === 'job_update' && ev.status === 'completed');
+      || (ev.kind === 'scan_progress' && (ev.status === 'completed' || ev.status === 'stopped'))
+      || (ev.kind === 'job_update' && (ev.status === 'completed' || ev.status === 'stopped'));
     if (!isDone) return;
     clearTimeout(libraryRefreshTimer);
     libraryRefreshTimer = setTimeout(() => {
@@ -662,6 +662,7 @@
       : '<div class="activity-empty muted small">当前无活跃播放</div>';
 
     const jobStageBadge = (j) => {
+      if (j.status === 'paused') return { text: '已暂停', cls: 'info' };
       if (j.job_type === 'library.refresh') return { text: '刷新中', cls: 'accent' };
       if (j.job_type === 'library.analyze') return { text: '分析中', cls: 'accent' };
       if (j.job_type === 'subtitle.batch') return { text: '字幕下载', cls: 'accent' };
@@ -688,12 +689,14 @@
         const failed = Number(j.failed_count || 0);
         const pct = total > 0 ? Math.min(100, Math.round((proc / total) * 100)) : 0;
         const badge = jobStageBadge(j);
-        const isIndeterminate = j.stage === 'discovering' && total === 0;
+        const isPaused = j.status === 'paused';
+        const isIndeterminate = !isPaused && j.stage === 'discovering' && total === 0;
         const progressMeta = isIndeterminate
           ? '正在扫描目录发现媒体文件…'
           : `已处理 ${proc} / ${total}${(matched > 0 || failed > 0) ? ` · 匹配 ${matched}${failed > 0 ? ` · 失败 ${failed}` : ''}` : ''} · ${pct}%`;
+        const ctrlJobId = j.job_id || (j.id != null ? `scan-${j.id}` : '');
         return `
-          <button type="button" class="activity-entry" data-act-nav="#!/settings/server/jobs">
+          <div class="activity-entry activity-entry-card" data-act-nav="#!/settings/server/jobs">
             <div class="activity-entry-top">
               <strong class="activity-entry-title">${escapeHtml(jobEntryTitle(j))}</strong>
               <span class="badge ${badge.cls}">${escapeHtml(badge.text)}</span>
@@ -701,7 +704,14 @@
             <div class="muted small">${escapeHtml(progressMeta)}</div>
             ${j.detail ? `<div class="activity-entry-detail muted small" title="${escapeHtml(j.detail)}">${escapeHtml(j.detail)}</div>` : ''}
             <div class="activity-progress"><div class="activity-progress-fill${isIndeterminate ? ' indeterminate' : ''}"${isIndeterminate ? '' : ` style="width:${pct}%"`}></div></div>
-          </button>`;
+            ${ctrlJobId ? `
+              <div class="activity-job-actions">
+                ${isPaused
+                  ? `<button type="button" class="btn primary small" data-act-job-id="${escapeHtml(ctrlJobId)}" data-act-job-action="resume">继续</button>`
+                  : `<button type="button" class="btn small" data-act-job-id="${escapeHtml(ctrlJobId)}" data-act-job-action="pause">暂停</button>`}
+                <button type="button" class="btn danger small" data-act-job-id="${escapeHtml(ctrlJobId)}" data-act-job-action="stop">停止</button>
+              </div>` : ''}
+          </div>`;
       }).join('');
     } else if (recentJobs.length) {
       jobsHtml = recentJobs.slice(0, 2).map((j) => {
@@ -758,8 +768,28 @@
       </div>
     `;
 
+    dd.querySelectorAll('[data-act-job-action]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const jobId = btn.dataset.actJobId;
+        const action = btn.dataset.actJobAction;
+        if (!jobId || !action) return;
+        btn.disabled = true;
+        try {
+          await api(`/api/admin/jobs/${encodeURIComponent(jobId)}/${action}`, { method: 'POST' });
+          const msg = action === 'pause' ? '已请求暂停任务' : (action === 'resume' ? '已恢复任务运行' : '已请求停止任务');
+          toast(msg);
+          await refreshActivitySummary({ silent: true });
+          if (currentHash === '#!/settings/server/jobs') renderRoute(currentHash);
+        } catch (err) {
+          toast(err.message || '操作失败', false);
+          btn.disabled = false;
+        }
+      };
+    });
     dd.querySelectorAll('[data-act-nav]').forEach((btn) => {
-      btn.onclick = () => {
+      btn.onclick = (e) => {
+        if (e.target.closest('[data-act-job-action]')) return;
         closeActivityMenu();
         navigate(btn.dataset.actNav);
       };
@@ -781,7 +811,9 @@
         scanBtn.disabled = true;
         try {
           const r = await api('/api/admin/scan', { method: 'POST' });
-          toast(`全部扫描完成：处理 ${r.processed_files} 个文件`);
+          toast(r.status === 'stopped'
+            ? `扫描已停止（已处理 ${r.processed_files} 个文件）`
+            : `全部扫描完成：处理 ${r.processed_files} 个文件`);
           await refreshActivitySummary({ silent: true });
         } catch (err) {
           toast(err.message || '启动扫描失败', false);

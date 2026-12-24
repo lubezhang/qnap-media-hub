@@ -169,8 +169,8 @@
             } else if (ev.kind === 'job_update' || ev.kind === 'scan_progress') {
               state.jobListeners.forEach((fn) => fn(ev));
               if (!state.jobListeners.length) {
-                if (ev.status === 'running') state.activeJobs = Math.max(1, state.activeJobs);
-                else if (ev.status === 'completed' || ev.status === 'failed') state.activeJobs = Math.max(0, state.activeJobs - 1);
+                if (ev.status === 'running' || ev.status === 'paused') state.activeJobs = Math.max(1, state.activeJobs);
+                else if (ev.status === 'completed' || ev.status === 'failed' || ev.status === 'stopped') state.activeJobs = Math.max(0, state.activeJobs - 1);
                 updateActivityIndicator();
               }
             } else if (ev.kind === 'library_updated' || ev.kind === 'media_changed') {

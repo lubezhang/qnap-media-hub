@@ -163,7 +163,9 @@
     ],
     job_statuses: [
       { value: 'running', label: '运行中', badge: 'accent' },
+      { value: 'paused', label: '已暂停', badge: 'info' },
       { value: 'completed', label: '已完成', badge: 'ok' },
+      { value: 'stopped', label: '已停止', badge: '' },
       { value: 'failed', label: '失败', badge: 'err' },
     ],
     protocols: [

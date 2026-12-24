@@ -283,6 +283,43 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_scan_job_status(&self, job_id: i64, status: &str) -> Result<bool, String> {
+        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE scan_jobs SET status = ?1 WHERE id = ?2 AND status IN ('running', 'paused')",
+                params![status, job_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn get_scan_job(&self, job_id: i64) -> Result<Option<ScanJobRecord>, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        conn.query_row(
+            "SELECT id, library_id, status, total_files, processed_files, matched_count, failed_count,
+                    started_at, finished_at, error_message
+             FROM scan_jobs WHERE id = ?1",
+            params![job_id],
+            |r| {
+                Ok(ScanJobRecord {
+                    id: r.get(0)?,
+                    library_id: r.get(1)?,
+                    status: r.get(2)?,
+                    total_files: r.get(3)?,
+                    processed_files: r.get(4)?,
+                    matched_count: r.get(5)?,
+                    failed_count: r.get(6)?,
+                    started_at: r.get(7)?,
+                    finished_at: r.get(8)?,
+                    error_message: r.get(9)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
     pub fn list_recent_scan_jobs(&self, limit: usize) -> Result<Vec<ScanJobRecord>, String> {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut stmt = conn
