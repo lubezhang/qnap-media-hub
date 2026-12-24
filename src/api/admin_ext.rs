@@ -824,7 +824,16 @@ pub async fn refresh_library_metadata(
     }
     match scanner::refresh_library_metadata(&state.db, &state.paths, &id, Some(&state.events)).await
     {
-        Ok(count) => Json(json!({ "ok": true, "refreshed": count })).into_response(),
+        Ok(count) => {
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::MediaChanged {
+                    library_id: Some(id),
+                    item_id: None,
+                    reason: "refreshed".to_string(),
+                });
+            Json(json!({ "ok": true, "refreshed": count })).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
@@ -843,7 +852,16 @@ pub async fn analyze_library(
         return r;
     }
     match scanner::analyze_library(&state.db, &state.probe, &id, Some(&state.events)).await {
-        Ok(count) => Json(json!({ "ok": true, "probed": count })).into_response(),
+        Ok(count) => {
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::MediaChanged {
+                    library_id: Some(id),
+                    item_id: None,
+                    reason: "analyzed".to_string(),
+                });
+            Json(json!({ "ok": true, "probed": count })).into_response()
+        }
         Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -862,7 +880,18 @@ pub async fn empty_library_trash(
         return r;
     }
     match state.db.empty_trash(Some(&id)) {
-        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Ok(removed) => {
+            if removed > 0 {
+                state
+                    .events
+                    .publish(crate::core::events::ServerEvent::MediaChanged {
+                        library_id: Some(id),
+                        item_id: None,
+                        reason: "deleted".to_string(),
+                    });
+            }
+            Json(json!({ "ok": true, "removed": removed })).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
@@ -884,7 +913,16 @@ pub async fn edit_media(
         return r;
     }
     match state.db.edit_media_item(&id, &patch) {
-        Ok(Some(item)) => Json(item).into_response(),
+        Ok(Some(item)) => {
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::MediaChanged {
+                    library_id: Some(item.library_id.clone()),
+                    item_id: Some(item.id.clone()),
+                    reason: "updated".to_string(),
+                });
+            Json(item).into_response()
+        }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "媒体条目不存在"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
@@ -904,7 +942,16 @@ pub async fn unmatch_media(
         return r;
     }
     match state.db.unmatch_media_item(&id) {
-        Ok(Some(item)) => Json(item).into_response(),
+        Ok(Some(item)) => {
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::MediaChanged {
+                    library_id: Some(item.library_id.clone()),
+                    item_id: Some(item.id.clone()),
+                    reason: "updated".to_string(),
+                });
+            Json(item).into_response()
+        }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "媒体条目不存在"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
@@ -984,6 +1031,13 @@ pub async fn set_media_artwork(
     if let Err(e) = state.db.update_item_image_paths(&id, &imgs) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
+    state
+        .events
+        .publish(crate::core::events::ServerEvent::MediaChanged {
+            library_id: Some(item.library_id.clone()),
+            item_id: Some(item.id.clone()),
+            reason: "updated".to_string(),
+        });
     Json(json!({ "ok": true, "image_paths": imgs })).into_response()
 }
 
@@ -1047,6 +1101,13 @@ pub async fn delete_media(
             }
         }
     }
+    state
+        .events
+        .publish(crate::core::events::ServerEvent::MediaChanged {
+            library_id: Some(item.library_id.clone()),
+            item_id: Some(item.id.clone()),
+            reason: "deleted".to_string(),
+        });
     Json(json!({ "ok": true, "files_removed": files_removed })).into_response()
 }
 
@@ -1117,12 +1178,23 @@ pub async fn maintenance_empty_trash(
         return r;
     }
     match state.db.empty_trash(None) {
-        Ok(removed) => Json(json!({
-            "ok": true,
-            "removed": removed,
-            "message": format!("已清空全局回收站，移除 {removed} 条失效记录")
-        }))
-        .into_response(),
+        Ok(removed) => {
+            if removed > 0 {
+                state
+                    .events
+                    .publish(crate::core::events::ServerEvent::MediaChanged {
+                        library_id: None,
+                        item_id: None,
+                        reason: "deleted".to_string(),
+                    });
+            }
+            Json(json!({
+                "ok": true,
+                "removed": removed,
+                "message": format!("已清空全局回收站，移除 {removed} 条失效记录")
+            }))
+            .into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }

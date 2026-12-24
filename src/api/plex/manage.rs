@@ -127,6 +127,7 @@ pub async fn set_prefs(
     if let Err(e) = state.db.save_settings(&s) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
+    let _ = state.watcher.reload(&state.db);
     StatusCode::OK.into_response()
 }
 

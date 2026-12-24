@@ -46,6 +46,11 @@ pub enum ServerEvent {
     LibraryUpdated {
         library_id: Option<String>,
     },
+    MediaChanged {
+        library_id: Option<String>,
+        item_id: Option<String>,
+        reason: String,
+    },
     PlaybackState {
         session_key: String,
         user_id: String,
@@ -121,7 +126,8 @@ impl ServerEvent {
                     }
                 })
             }
-            ServerEvent::LibraryUpdated { library_id } => json!({
+            ServerEvent::LibraryUpdated { library_id }
+            | ServerEvent::MediaChanged { library_id, .. } => json!({
                 "NotificationContainer": {
                     "type": "timeline",
                     "size": 1,

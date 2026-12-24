@@ -885,3 +885,243 @@ async fn library_add_and_update_auto_scrape_reports_activity() {
     assert_eq!(second_done["total_files"], 3);
     assert_eq!(second_done["processed_files"], 3);
 }
+
+#[tokio::test]
+async fn file_deletion_and_media_mutations_sync_library_and_emit_events() {
+    let tmp = TempDir::new().unwrap();
+    let movie_dir = tmp.path().join("movies");
+    let tv_dir = tmp.path().join("tv");
+    let show_dir = tv_dir.join("Demo Show").join("Season 01");
+    fs::create_dir_all(&movie_dir).unwrap();
+    fs::create_dir_all(&show_dir).unwrap();
+
+    let movie_file = movie_dir.join("Sample Movie (2022).mp4");
+    let ep1_file = show_dir.join("Demo.Show.S01E01.mp4");
+    let ep2_file = show_dir.join("Demo.Show.S01E02.mp4");
+    fs::write(&movie_file, b"movie-bytes").unwrap();
+    fs::write(&ep1_file, b"ep1-bytes").unwrap();
+    fs::write(&ep2_file, b"ep2-bytes").unwrap();
+
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(Arc::new(cfg), Arc::new(paths), db);
+    let mut rx = state.events.subscribe();
+    let app = build_app(state);
+
+    // 登录管理员
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    // 关闭自动清空回收站，验证软删除同样隐藏空 Series/Season
+    let (st, _, mut settings) = send_json(
+        &app,
+        Request::get("/api/admin/settings")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    settings["auto_empty_trash"] = json!(false);
+    let (st, _, _) = send_json(
+        &app,
+        Request::put("/api/admin/settings")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(settings.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 创建电影库与剧集库
+    let (st, _, mov_lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "测试电影",
+                    "collection_type": "movies",
+                    "paths": [movie_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mov_lib_id = mov_lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, tv_lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "测试剧集",
+                    "collection_type": "tvshows",
+                    "paths": [tv_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tv_lib_id = tv_lib["id"].as_str().unwrap().to_string();
+
+    // 首次扫描
+    let (st, _, _) = send_json(
+        &app,
+        Request::post("/api/admin/scan")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, media1) = send_json(
+        &app,
+        Request::get("/api/admin/media?types=Movie,Series&limit=50")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(media1["items"].as_array().unwrap().len(), 2);
+
+    // 删除磁盘文件后再次扫描（auto_empty_trash=false），Movie 与空 Series 都应从媒体列表隐藏
+    fs::remove_file(&movie_file).unwrap();
+    fs::remove_file(&ep1_file).unwrap();
+    fs::remove_file(&ep2_file).unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Request::post("/api/admin/scan")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, media2) = send_json(
+        &app,
+        Request::get("/api/admin/media?types=Movie,Series&limit=50")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        media2["items"].as_array().unwrap().len(),
+        0,
+        "删除全部文件后 Movie 与空 Series 均应被软删除隐藏"
+    );
+
+    // 恢复一集文件并重扫剧集库，Series 应自动重新出现
+    fs::write(&ep1_file, b"ep1-bytes-restored").unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{tv_lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, media3) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={tv_lib_id}&types=Series&limit=50"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let series_items = media3["items"].as_array().unwrap();
+    assert_eq!(series_items.len(), 1, "恢复剧集文件后 Series 应自动重新显示");
+    let series_id = series_items[0]["id"].as_str().unwrap().to_string();
+
+    // 清空历史事件，校验编辑与删除媒体会推送 MediaChanged 事件
+    while rx.try_recv().is_ok() {}
+    let (st, _, _) = send_json(
+        &app,
+        Request::put(format!("/api/admin/media/{series_id}"))
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "title": "演示剧集" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut saw_updated = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let qnap_media_hub::core::events::ServerEvent::MediaChanged {
+            library_id,
+            item_id,
+            reason,
+        } = ev
+        {
+            if library_id.as_deref() == Some(tv_lib_id.as_str())
+                && item_id.as_deref() == Some(series_id.as_str())
+                && reason == "updated"
+            {
+                saw_updated = true;
+            }
+        }
+    }
+    assert!(saw_updated, "编辑媒体后应广播 MediaChanged(updated)");
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::delete(format!("/api/admin/media/{series_id}"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut saw_deleted = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let qnap_media_hub::core::events::ServerEvent::MediaChanged {
+            library_id,
+            item_id,
+            reason,
+        } = ev
+        {
+            if library_id.as_deref() == Some(tv_lib_id.as_str())
+                && item_id.as_deref() == Some(series_id.as_str())
+                && reason == "deleted"
+            {
+                saw_deleted = true;
+            }
+        }
+    }
+    assert!(saw_deleted, "删除媒体后应广播 MediaChanged(deleted)");
+
+    let _ = mov_lib_id;
+}

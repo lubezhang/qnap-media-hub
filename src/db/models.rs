@@ -716,7 +716,7 @@ impl Default for AppSettings {
             remote_access_enabled: false,
             public_url: String::new(),
             public_port: 0,
-            auto_scan_on_change: false,
+            auto_scan_on_change: true,
             partial_scan_on_change: true,
             auto_empty_trash: true,
             allow_media_deletion: false,

@@ -96,70 +96,106 @@
     });
   }
 
+  function itemsFingerprint(items) {
+    return (items || []).map((i) => [
+      i.id,
+      i.updated_at || '',
+      i.title || '',
+      i.unwatched_count || 0,
+      i.file_count || 0,
+      i.user_data?.played ? 1 : 0,
+      Math.round(Number(i.user_data?.played_percentage || 0)),
+    ].join(':')).join('|');
+  }
+
   async function renderHome(root) {
-    const data = await api('/api/admin/home');
-    state.libraries = data.libraries || [];
-    window.QnapApp.refreshSidebar();
-    const visibleLibs = state.libraries.filter((l) => !l.hidden_from_home);
+    let lastFp = '';
+    const loadHome = async ({ silent = false } = {}) => {
+      const data = await api('/api/admin/home');
+      if (silent && !$('#home-latest', root)?.isConnected) return;
+      const libs = data.libraries || [];
+      const fp = [
+        libs.map((l) => `${l.id}:${l.name}:${l.hidden_from_home ? 1 : 0}:${l.collection_type}`).join(','),
+        itemsFingerprint(data.continue_watching),
+        itemsFingerprint(data.next_up),
+        itemsFingerprint(data.latest),
+        (data.collections || []).map((c) => `${c.id}:${c.name}:${c.item_count}`).join(','),
+      ].join('#');
+      if (silent && fp === lastFp) return;
+      lastFp = fp;
 
-    root.innerHTML = `
-      <div class="page-head">
-        <div>
-          <h2>海报墙首页</h2>
-          <div class="page-subtitle">纯 Direct Play 零转码 · 进度与 Infuse / Plex 实时互通</div>
-        </div>
-        <button class="btn" id="home-refresh-btn">刷新</button>
-      </div>
-      ${data.continue_watching?.length ? `
-        <div class="section-block">
-          <h3>继续观看</h3>
-          <div class="${densityClass()}" id="home-cw">${data.continue_watching.map((i) => renderPosterCard(i)).join('')}</div>
-        </div>` : ''}
-      ${data.next_up?.length ? `
-        <div class="section-block">
-          <h3>接下来看</h3>
-          <div class="${densityClass()}" id="home-nu">${data.next_up.map((i) => renderPosterCard(i)).join('')}</div>
-        </div>` : ''}
-      <div class="section-block">
-        <h3>我的媒体库</h3>
-        <div class="chip-grid" id="home-libs">
-          ${visibleLibs.length ? visibleLibs.map((l) => `
-            <div class="lib-chip" data-lib-nav="${escapeHtml(l.id)}">
-              <strong class="heading-with-icon">${libTypeIcon(l.collection_type)} ${escapeHtml(l.name)}</strong>
-              <span class="muted small">${libTypeLabel(l.collection_type)}</span>
-            </div>`).join('') : '<span class="muted">暂无可用媒体库</span>'}
-        </div>
-      </div>
-      <div class="section-block">
-        <h3>最新入库</h3>
-        <div class="${densityClass()}" id="home-latest">
-          ${data.latest?.length ? data.latest.map((i) => renderPosterCard(i)).join('') : '<div class="muted">还没有扫描到媒体内容</div>'}
-        </div>
-      </div>
-      ${data.collections?.length ? `
-        <div class="section-block">
-          <h3>精选合集</h3>
-          <div class="chip-grid" id="home-cols">
-            ${data.collections.map((c) => `
-              <div class="lib-chip" data-col-nav="${escapeHtml(c.id)}">
-                <strong class="heading-with-icon">${icon('collection', 'sm')} ${escapeHtml(c.name)}</strong>
-                <span class="muted small">${c.item_count} 部影片</span>
-              </div>`).join('')}
+      const prevScroll = root.scrollTop;
+      state.libraries = libs;
+      window.QnapApp.refreshSidebar();
+      const visibleLibs = state.libraries.filter((l) => !l.hidden_from_home);
+
+      root.innerHTML = `
+        <div class="page-head">
+          <div>
+            <h2>海报墙首页</h2>
+            <div class="page-subtitle">纯 Direct Play 零转码 · 进度与 Infuse / Plex 实时互通</div>
           </div>
-        </div>` : ''}
-    `;
+          <button class="btn" id="home-refresh-btn">刷新</button>
+        </div>
+        ${data.continue_watching?.length ? `
+          <div class="section-block">
+            <h3>继续观看</h3>
+            <div class="${densityClass()}" id="home-cw">${data.continue_watching.map((i) => renderPosterCard(i)).join('')}</div>
+          </div>` : ''}
+        ${data.next_up?.length ? `
+          <div class="section-block">
+            <h3>接下来看</h3>
+            <div class="${densityClass()}" id="home-nu">${data.next_up.map((i) => renderPosterCard(i)).join('')}</div>
+          </div>` : ''}
+        <div class="section-block">
+          <h3>我的媒体库</h3>
+          <div class="chip-grid" id="home-libs">
+            ${visibleLibs.length ? visibleLibs.map((l) => `
+              <div class="lib-chip" data-lib-nav="${escapeHtml(l.id)}">
+                <strong class="heading-with-icon">${libTypeIcon(l.collection_type)} ${escapeHtml(l.name)}</strong>
+                <span class="muted small">${libTypeLabel(l.collection_type)}</span>
+              </div>`).join('') : '<span class="muted">暂无可用媒体库</span>'}
+          </div>
+        </div>
+        <div class="section-block">
+          <h3>最新入库</h3>
+          <div class="${densityClass()}" id="home-latest">
+            ${data.latest?.length ? data.latest.map((i) => renderPosterCard(i)).join('') : '<div class="muted">还没有扫描到媒体内容</div>'}
+          </div>
+        </div>
+        ${data.collections?.length ? `
+          <div class="section-block">
+            <h3>精选合集</h3>
+            <div class="chip-grid" id="home-cols">
+              ${data.collections.map((c) => `
+                <div class="lib-chip" data-col-nav="${escapeHtml(c.id)}">
+                  <strong class="heading-with-icon">${icon('collection', 'sm')} ${escapeHtml(c.name)}</strong>
+                  <span class="muted small">${c.item_count} 部影片</span>
+                </div>`).join('')}
+            </div>
+          </div>` : ''}
+      `;
 
-    $('#home-refresh-btn', root).onclick = () => renderHome(root);
-    const homeItems = [...(data.continue_watching || []), ...(data.next_up || []), ...(data.latest || [])];
-    window.QnapMediaMenu?.setChangeHandler(() => renderHome(root));
-    window.QnapMediaMenu?.setContainerOrder(homeItems);
-    bindPosterClicks(root, homeItems);
-    root.querySelectorAll('[data-lib-nav]').forEach((el) => {
-      el.onclick = () => window.QnapApp.navigate(`#!/library/${encodeURIComponent(el.dataset.libNav)}`);
+      $('#home-refresh-btn', root).onclick = () => loadHome();
+      const homeItems = [...(data.continue_watching || []), ...(data.next_up || []), ...(data.latest || [])];
+      window.QnapMediaMenu?.setChangeHandler(() => loadHome({ silent: true }));
+      window.QnapMediaMenu?.setContainerOrder(homeItems);
+      bindPosterClicks(root, homeItems);
+      root.querySelectorAll('[data-lib-nav]').forEach((el) => {
+        el.onclick = () => window.QnapApp.navigate(`#!/library/${encodeURIComponent(el.dataset.libNav)}`);
+      });
+      root.querySelectorAll('[data-col-nav]').forEach((el) => {
+        el.onclick = () => window.QnapApp.navigate(`#!/collections/${encodeURIComponent(el.dataset.colNav)}`);
+      });
+      if (silent) root.scrollTop = prevScroll;
+    };
+
+    window.QnapApp?.setLiveRefreshHandler?.({
+      kind: 'home',
+      libraryId: '',
+      refresh: () => loadHome({ silent: true }),
     });
-    root.querySelectorAll('[data-col-nav]').forEach((el) => {
-      el.onclick = () => window.QnapApp.navigate(`#!/collections/${encodeURIComponent(el.dataset.colNav)}`);
-    });
+    await loadHome();
   }
 
   async function renderLibrary(root, libIdRaw = '') {
@@ -192,7 +228,10 @@
 
     let activeGenre = initGenre;
     let activePerson = initPerson;
-    const reload = async () => {
+    let lastGridFp = '';
+    const reload = async ({ silent = false } = {}) => {
+      const gridEl = $('#b-grid', root);
+      if (silent && (!gridEl || !gridEl.isConnected)) return;
       const [sort_by, order] = $('#b-sort', root).value.split(':');
       const params = new URLSearchParams({
         types: $('#b-type', root).value,
@@ -205,6 +244,8 @@
       const q = $('#b-search', root).value.trim();
       if (q) params.set('q', q);
       const data = await api(`/api/admin/media?${params}`);
+      const grid = $('#b-grid', root);
+      if (!grid || !grid.isConnected) return;
       let items = data.items || [];
       if (activeGenre) {
         items = items.filter((i) => (i.genres || []).some((g) => g.toLowerCase() === activeGenre.toLowerCase()));
@@ -213,13 +254,23 @@
       if (flt === 'unplayed') items = items.filter((i) => !i.user_data?.played);
       if (flt === 'played') items = items.filter((i) => i.user_data?.played);
       if (flt === 'favorite') items = items.filter((i) => i.user_data?.is_favorite);
-      const grid = $('#b-grid', root);
+      const fp = itemsFingerprint(items);
+      if (silent && fp === lastGridFp) return;
+      lastGridFp = fp;
+      const prevScroll = root.scrollTop;
       grid.className = densityClass();
       grid.innerHTML = items.length ? items.map((i) => renderPosterCard(i)).join('') : '<div class="muted">未找到匹配媒体</div>';
-      window.QnapMediaMenu?.setChangeHandler(reload);
+      window.QnapMediaMenu?.setChangeHandler(() => reload({ silent: true }));
       window.QnapMediaMenu?.setContainerOrder(items);
       bindPosterClicks(grid, items);
+      if (silent) root.scrollTop = prevScroll;
     };
+
+    window.QnapApp?.setLiveRefreshHandler?.({
+      kind: 'library',
+      libraryId: libId,
+      refresh: () => reload({ silent: true }),
+    });
 
     if ($('#b-clear-genre', root)) {
       $('#b-clear-genre', root).onclick = () => {
@@ -255,6 +306,15 @@
   }
 
   async function renderCollections(root, colId = '') {
+    window.QnapApp?.setLiveRefreshHandler?.({
+      kind: 'collections',
+      libraryId: '',
+      refresh: async () => {
+        const y = root.scrollTop;
+        await renderCollections(root, colId);
+        root.scrollTop = y;
+      },
+    });
     if (colId) {
       const d = await api(`/api/admin/collections/${encodeURIComponent(colId)}`);
       const c = d.collection;

@@ -276,8 +276,10 @@
       </div>`;
   }
 
-  async function renderDetail(root, itemId) {
-    root.innerHTML = '<div class="loading-box muted">加载详情中…</div>';
+  async function renderDetail(root, itemId, { silent = false } = {}) {
+    if (!silent) {
+      root.innerHTML = '<div class="loading-box muted">加载详情中…</div>';
+    }
     const d = await api(`/api/admin/media/${encodeURIComponent(itemId)}`);
     const item = d.item;
     const files = d.files || [];
@@ -310,7 +312,22 @@
     ].filter(Boolean);
 
     // Register refresh handler so modals/menus reload this detail page
-    M().setChangeHandler(() => renderDetail(root, itemId));
+    M().setChangeHandler(() => renderDetail(root, itemId, { silent: true }));
+    window.QnapApp?.setLiveRefreshHandler?.({
+      kind: 'detail',
+      libraryId: item.library_id || '',
+      itemId: item.id,
+      refresh: async () => {
+        const y = root.scrollTop;
+        try {
+          await renderDetail(root, itemId, { silent: true });
+          root.scrollTop = y;
+        } catch (_) {
+          if (item.library_id) window.QnapApp.navigate(`#!/library/${encodeURIComponent(item.library_id)}`);
+          else window.QnapApp.navigate('#!/home');
+        }
+      },
+    });
 
     const itemMap = new Map();
     itemMap.set(item.id, item);

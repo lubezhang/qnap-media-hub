@@ -1035,6 +1035,13 @@ pub async fn upload_artwork(
     if let Err(e) = state.db.update_item_image_paths(&id, &imgs) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
+    state
+        .events
+        .publish(crate::core::events::ServerEvent::MediaChanged {
+            library_id: Some(item.library_id.clone()),
+            item_id: Some(item.id.clone()),
+            reason: "updated".to_string(),
+        });
     Json(json!({ "ok": true, "image_paths": imgs })).into_response()
 }
 
@@ -1074,6 +1081,13 @@ pub async fn delete_artwork(
     if let Err(e) = state.db.update_item_image_paths_keep_lock(&id, &imgs) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
+    state
+        .events
+        .publish(crate::core::events::ServerEvent::MediaChanged {
+            library_id: Some(item.library_id.clone()),
+            item_id: Some(item.id.clone()),
+            reason: "updated".to_string(),
+        });
     Json(json!({ "ok": true, "image_paths": imgs })).into_response()
 }
 
@@ -1224,7 +1238,16 @@ pub async fn refresh_media(
         return r;
     }
     match scanner::refresh_single_item(&state.db, &state.paths, &id).await {
-        Ok(item) => Json(item).into_response(),
+        Ok(item) => {
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::MediaChanged {
+                    library_id: Some(item.library_id.clone()),
+                    item_id: Some(item.id.clone()),
+                    reason: "refreshed".to_string(),
+                });
+            Json(item).into_response()
+        }
         Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -1242,8 +1265,23 @@ pub async fn analyze_media(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
+    let lib_id = state
+        .db
+        .get_media_item(&id)
+        .ok()
+        .flatten()
+        .map(|it| it.library_id);
     match scanner::analyze_single_item(&state.db, &state.probe, &id).await {
-        Ok(n) => Json(json!({ "ok": true, "analyzed_files": n })).into_response(),
+        Ok(n) => {
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::MediaChanged {
+                    library_id: lib_id,
+                    item_id: Some(id),
+                    reason: "analyzed".to_string(),
+                });
+            Json(json!({ "ok": true, "analyzed_files": n })).into_response()
+        }
         Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -1261,8 +1299,23 @@ pub async fn split_media(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
+    let lib_id = state
+        .db
+        .get_media_item(&id)
+        .ok()
+        .flatten()
+        .map(|it| it.library_id);
     match state.db.split_media_item(&id) {
-        Ok(created) => Json(json!({ "ok": true, "created": created })).into_response(),
+        Ok(created) => {
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::MediaChanged {
+                    library_id: lib_id,
+                    item_id: Some(id),
+                    reason: "updated".to_string(),
+                });
+            Json(json!({ "ok": true, "created": created })).into_response()
+        }
         Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -1287,7 +1340,16 @@ pub async fn merge_media(
         return r;
     }
     match state.db.merge_media_items(&id, &req.item_ids) {
-        Ok(primary) => Json(json!({ "ok": true, "item": primary })).into_response(),
+        Ok(primary) => {
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::MediaChanged {
+                    library_id: Some(primary.library_id.clone()),
+                    item_id: Some(primary.id.clone()),
+                    reason: "updated".to_string(),
+                });
+            Json(json!({ "ok": true, "item": primary })).into_response()
+        }
         Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -1338,6 +1400,13 @@ pub async fn delete_media_file(
             disk_removed = true;
         }
     }
+    state
+        .events
+        .publish(crate::core::events::ServerEvent::MediaChanged {
+            library_id: Some(item.library_id.clone()),
+            item_id: Some(item.id.clone()),
+            reason: "deleted".to_string(),
+        });
     Json(json!({
         "ok": true,
         "item_deleted": item_deleted,
@@ -1576,6 +1645,13 @@ pub async fn batch_media(
             let sources = &req.item_ids[1..];
             match state.db.merge_media_items(primary, sources) {
                 Ok(it) => {
+                    state
+                        .events
+                        .publish(crate::core::events::ServerEvent::MediaChanged {
+                            library_id: Some(it.library_id.clone()),
+                            item_id: Some(it.id.clone()),
+                            reason: "merge".to_string(),
+                        });
                     return Json(json!({ "ok": true, "processed": req.item_ids.len(), "item": it }))
                         .into_response()
                 }
@@ -1619,6 +1695,20 @@ pub async fn batch_media(
             }
         }
         _ => return json_error(StatusCode::BAD_REQUEST, "不支持的批量操作"),
+    }
+    if processed > 0
+        && matches!(
+            action,
+            "refresh" | "analyze" | "delete" | "add_collection" | "mark_played" | "mark_unplayed"
+        )
+    {
+        state
+            .events
+            .publish(crate::core::events::ServerEvent::MediaChanged {
+                library_id: None,
+                item_id: None,
+                reason: action.to_string(),
+            });
     }
     Json(json!({ "ok": true, "processed": processed })).into_response()
 }

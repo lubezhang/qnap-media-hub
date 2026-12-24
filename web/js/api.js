@@ -173,7 +173,7 @@
                 else if (ev.status === 'completed' || ev.status === 'failed') state.activeJobs = Math.max(0, state.activeJobs - 1);
                 updateActivityIndicator();
               }
-            } else if (ev.kind === 'library_updated') {
+            } else if (ev.kind === 'library_updated' || ev.kind === 'media_changed') {
               state.jobListeners.forEach((fn) => fn(ev));
             } else if (ev.kind === 'playback_state' || ev.kind === 'session_terminated') {
               state.sessionListeners.forEach((fn) => fn(ev));

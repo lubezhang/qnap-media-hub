@@ -13,6 +13,11 @@
   let activityPollTimer = null;
   let activityWsBound = false;
   const liveJobsMap = new Map();
+  let liveRefreshHandler = null;
+  let liveRefreshInFlight = false;
+  let liveRefreshQueued = false;
+  let lastScrapeRefreshAt = 0;
+  const lastScrapeProcessed = new Map();
 
   function isSettingsRoute(hash) {
     return hash.startsWith('#!/settings');
@@ -109,6 +114,7 @@
     $('#toast')?.classList.add('hidden');
     const root = $('#main-content');
     currentHash = hash || '#!/home';
+    liveRefreshHandler = null;
     renderSidebar();
 
     try {
@@ -303,7 +309,7 @@
     );
     $('#lib-prefer-nfo').checked = existing ? Boolean(existing.prefer_nfo) : true;
     $('#lib-auto-col').checked = existing ? existing.auto_collections !== false : true;
-    $('#lib-enable-watch').checked = Boolean(existing?.enable_watch);
+    $('#lib-enable-watch').checked = existing ? Boolean(existing.enable_watch) : true;
     $('#lib-hidden-home').checked = Boolean(existing?.hidden_from_home);
     libModalPaths = existing?.paths?.length ? [...existing.paths] : [''];
     renderLibPaths();
@@ -456,10 +462,59 @@
 
   let libraryRefreshTimer = null;
   let jobsViewRefreshTimer = null;
+  function setLiveRefreshHandler(handler) {
+    liveRefreshHandler = handler || null;
+  }
+
+  function canRunSilentRefresh() {
+    const isOpen = (sel) => {
+      const el = $(sel);
+      return el && !el.classList.contains('hidden');
+    };
+    if (isOpen('#player-modal') || isOpen('#generic-modal') || isOpen('#rematch-modal') || isOpen('#lib-modal')) {
+      return false;
+    }
+    if (window.QnapMediaMenu?.hasSelection?.()) {
+      return false;
+    }
+    return true;
+  }
+
+  async function triggerLiveViewRefresh() {
+    if (!canRunSilentRefresh()) return;
+    if (liveRefreshInFlight) {
+      liveRefreshQueued = true;
+      return;
+    }
+    liveRefreshInFlight = true;
+    try {
+      if (liveRefreshHandler && typeof liveRefreshHandler.refresh === 'function') {
+        await liveRefreshHandler.refresh();
+      } else if (currentHash === '#!/settings/manage/libraries') {
+        await renderRoute(currentHash);
+      }
+    } catch (_) { /* ignore transient refresh errors */ }
+    finally {
+      liveRefreshInFlight = false;
+      if (liveRefreshQueued) {
+        liveRefreshQueued = false;
+        setTimeout(() => { triggerLiveViewRefresh(); }, 250);
+      }
+    }
+  }
+
+  async function syncLibrariesSidebar() {
+    try {
+      const libs = await api('/api/admin/libraries');
+      state.libraries = libs || [];
+      renderSidebar();
+    } catch (_) { /* ignore */ }
+  }
+
   function scheduleLibraryRefresh(ev) {
     if (!ev) return;
     const h = String(currentHash || '');
-    if (h === '#!/settings/server/jobs' && (ev.kind === 'scan_progress' || ev.kind === 'job_update' || ev.kind === 'library_updated')) {
+    if (h === '#!/settings/server/jobs' && (ev.kind === 'scan_progress' || ev.kind === 'job_update' || ev.kind === 'library_updated' || ev.kind === 'media_changed')) {
       const delay = ev.status === 'running' ? 900 : 250;
       clearTimeout(jobsViewRefreshTimer);
       jobsViewRefreshTimer = setTimeout(() => {
@@ -467,19 +522,65 @@
       }, delay);
       return;
     }
+    if (ev.kind === 'media_changed' && ev.reason === 'libraries_changed') {
+      syncLibrariesSidebar();
+      if (h === '#!/settings/manage/libraries') {
+        clearTimeout(libraryRefreshTimer);
+        libraryRefreshTimer = setTimeout(() => {
+          triggerLiveViewRefresh();
+        }, 250);
+      }
+    }
+    if (ev.kind === 'scan_progress' && (ev.status === 'completed' || ev.status === 'failed')) {
+      lastScrapeProcessed.delete(jobKeyFromEvent(ev));
+    }
+
+    const handler = liveRefreshHandler;
+    if (!handler) {
+      if (h === '#!/settings/manage/libraries' && ev.kind === 'media_changed' && ev.reason === 'libraries_changed') {
+        clearTimeout(libraryRefreshTimer);
+        libraryRefreshTimer = setTimeout(() => triggerLiveViewRefresh(), 250);
+      }
+      return;
+    }
+
+    const evLib = ev.library_id || '';
+    const matchesTarget = (() => {
+      if (handler.kind === 'home' || handler.kind === 'collections') return true;
+      if (handler.kind === 'library') return !handler.libraryId || !evLib || handler.libraryId === evLib;
+      if (handler.kind === 'detail') return !evLib || !handler.libraryId || handler.libraryId === evLib;
+      return false;
+    })();
+    if (!matchesTarget) return;
+
+    if (ev.kind === 'scan_progress' && ev.status === 'running') {
+      if (handler.kind === 'detail') return;
+      if (ev.stage !== 'scraping' && ev.stage !== 'cleaning') return;
+      const key = jobKeyFromEvent(ev);
+      const proc = Number(ev.processed || 0);
+      const prevProc = lastScrapeProcessed.get(key) || 0;
+      if (proc <= prevProc) return;
+      lastScrapeProcessed.set(key, proc);
+      const elapsed = Date.now() - lastScrapeRefreshAt;
+      const waitMs = elapsed >= 2000 ? 100 : (2000 - elapsed);
+      clearTimeout(libraryRefreshTimer);
+      libraryRefreshTimer = setTimeout(() => {
+        lastScrapeRefreshAt = Date.now();
+        triggerLiveViewRefresh();
+      }, waitMs);
+      return;
+    }
+
     const isDone = ev.kind === 'library_updated'
-      || (ev.kind === 'scan_progress' && ev.status === 'completed');
+      || ev.kind === 'media_changed'
+      || (ev.kind === 'scan_progress' && ev.status === 'completed')
+      || (ev.kind === 'job_update' && ev.status === 'completed');
     if (!isDone) return;
-    const targetLib = ev.library_id ? `#!/library/${encodeURIComponent(ev.library_id)}` : '';
-    const shouldReload = h === '#!/home'
-      || h === '#!/library'
-      || (targetLib && (h === targetLib || h === `#!/library/${ev.library_id}`))
-      || (!ev.library_id && h.startsWith('#!/library/'));
-    if (!shouldReload) return;
     clearTimeout(libraryRefreshTimer);
     libraryRefreshTimer = setTimeout(() => {
-      renderRoute(currentHash);
-    }, 500);
+      lastScrapeRefreshAt = Date.now();
+      triggerLiveViewRefresh();
+    }, 300);
   }
 
   function bindActivityWsListeners() {
@@ -666,11 +767,38 @@
   async function refreshActivitySummary({ silent = false } = {}) {
     if (!state.user?.is_admin) return;
     try {
+      const prevJobs = new Map();
+      liveJobsMap.forEach((v, k) => {
+        prevJobs.set(k, {
+          processed: Number(v.processed_files || 0),
+          library_id: v.library_id || null,
+        });
+      });
       const data = await api('/api/admin/activity');
       liveJobsMap.clear();
-      (data.running_jobs || []).forEach((j) => {
+      const nextJobs = data.running_jobs || [];
+      nextJobs.forEach((j) => {
         liveJobsMap.set(jobKeyFromRecord(j), j);
       });
+      if (state.ws?.readyState !== WebSocket.OPEN && prevJobs.size > 0) {
+        let progressed = false;
+        let finishedLibId = null;
+        prevJobs.forEach((prev, key) => {
+          const cur = liveJobsMap.get(key);
+          if (!cur) {
+            progressed = true;
+            finishedLibId = prev.library_id;
+          } else if (Number(cur.processed_files || 0) > prev.processed) {
+            progressed = true;
+          }
+        });
+        if (progressed) {
+          scheduleLibraryRefresh({
+            kind: 'library_updated',
+            library_id: finishedLibId,
+          });
+        }
+      }
       activityCache = data;
       state.activeSessions = (data.active_sessions || []).length;
       state.activeJobs = liveJobsMap.size;
@@ -1005,6 +1133,7 @@
     logout,
     refreshSidebar: renderSidebar,
     reloadCurrent: () => renderRoute(currentHash),
+    setLiveRefreshHandler,
     openLibModal,
     triggerRematchSearch: null,
   };

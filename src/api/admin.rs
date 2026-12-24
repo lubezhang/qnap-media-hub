@@ -315,6 +315,11 @@ pub async fn create_library(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
     let _ = state.watcher.reload(&state.db);
+    state.events.publish(ServerEvent::MediaChanged {
+        library_id: Some(lib.id.clone()),
+        item_id: None,
+        reason: "libraries_changed".to_string(),
+    });
     if req.auto_scan {
         spawn_auto_library_scan(&state, &lib, "create_library");
     }
@@ -382,6 +387,11 @@ pub async fn update_library(
     ) {
         Ok(Some(lib)) => {
             let _ = state.watcher.reload(&state.db);
+            state.events.publish(ServerEvent::MediaChanged {
+                library_id: Some(lib.id.clone()),
+                item_id: None,
+                reason: "libraries_changed".to_string(),
+            });
             if needs_rescan {
                 spawn_auto_library_scan(&state, &lib, "update_library");
             }
@@ -408,6 +418,11 @@ pub async fn delete_library(
     match state.db.delete_library(&id) {
         Ok(()) => {
             let _ = state.watcher.reload(&state.db);
+            state.events.publish(ServerEvent::MediaChanged {
+                library_id: Some(id),
+                item_id: None,
+                reason: "libraries_changed".to_string(),
+            });
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -1429,6 +1444,7 @@ pub async fn save_settings(
     match state.db.save_settings(&s) {
         Ok(()) => {
             state.logs.set_max_files(s.log_max_files);
+            let _ = state.watcher.reload(&state.db);
             Json(s).into_response()
         }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),

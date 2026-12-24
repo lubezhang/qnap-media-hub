@@ -350,6 +350,59 @@ impl Database {
             params![now, library_id, scan_started_at],
         )
         .map_err(|e| e.to_string())?;
+        // 同步软删除/恢复空 Season 与空 Series，避免剧集文件全部删光后海报墙仍残留空剧集
+        conn.execute(
+            "UPDATE media_items SET trashed_at = ?1, updated_at = ?1
+             WHERE library_id = ?2 AND item_type = 'Season'
+               AND trashed_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM media_items e
+                   WHERE e.parent_id = media_items.id
+                     AND e.item_type = 'Episode'
+                     AND e.trashed_at IS NULL
+               )",
+            params![now, library_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE media_items SET trashed_at = NULL, updated_at = ?1
+             WHERE library_id = ?2 AND item_type = 'Season'
+               AND trashed_at IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM media_items e
+                   WHERE e.parent_id = media_items.id
+                     AND e.item_type = 'Episode'
+                     AND e.trashed_at IS NULL
+               )",
+            params![now, library_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE media_items SET trashed_at = ?1, updated_at = ?1
+             WHERE library_id = ?2 AND item_type = 'Series'
+               AND trashed_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM media_items e
+                   WHERE e.series_id = media_items.id
+                     AND e.item_type = 'Episode'
+                     AND e.trashed_at IS NULL
+               )",
+            params![now, library_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE media_items SET trashed_at = NULL, updated_at = ?1
+             WHERE library_id = ?2 AND item_type = 'Series'
+               AND trashed_at IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM media_items e
+                   WHERE e.series_id = media_items.id
+                     AND e.item_type = 'Episode'
+                     AND e.trashed_at IS NULL
+               )",
+            params![now, library_id],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(marked)
     }
 

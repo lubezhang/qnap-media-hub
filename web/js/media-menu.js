@@ -1347,6 +1347,7 @@
     bindCardSelection,
     setContainerOrder,
     clearSelection,
+    hasSelection: () => selectionIds.size > 0,
     playItemById,
     playNextInTree,
     openPlayVersionModal,
