@@ -73,6 +73,7 @@ cargo test
 # 2. Release 单二进制编译通过（无错误）
 cargo build --release
 
-# 3. 前端 JS 语法校验通过
+# 3. 前端 JS 与 QPKG 模板脚本语法校验通过
 node --check web/player.js web/js/*.js
+sh -n .github/qpkg/shared/QnapMediaHub.sh && sh -n .github/qpkg/package_routines
 ```

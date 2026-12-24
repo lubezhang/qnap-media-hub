@@ -5,3 +5,7 @@
 *.db-shm
 .DS_Store
 /data
+.ci-cache/
+.ci-out/
+.ci-qpkg/
+.ci-dist/

@@ -17,6 +17,7 @@ qnap-media-hub/
 ├── src/                    # Rust server core (api/, auth/, core/, db/, config.rs, lib.rs, main.rs, web.rs)
 ├── web/                    # Embedded Web Admin Console (compiled into the binary via rust-embed)
 ├── tests/                  # End-to-end integration tests (infuse_e2e.rs, plex_e2e.rs, scraper_e2e.rs, plex_scraper_e2e.rs, scale_stability_e2e.rs)
+├── .github/                # GitHub Actions CI & QNAP QPKG packaging templates (workflows/build-qpkg.yml, qpkg/)
 ├── docs/                   # Architecture, dev guide, and requirement docs
 ├── AGENTS.md               # Agent execution rules, engineering guardrails, and doc standards
 └── CHANGELOG.md            # Release changelog
@@ -49,6 +50,16 @@ node --check web/player.js web/js/*.js
 | `--port` | `QNAP_MEDIA_HUB_PORT` | `8620` | HTTP listen port |
 | — | `QNAP_MEDIA_HUB_FFPROBE` | Auto-detect | Optional path to `ffprobe` (falls back gracefully if absent) |
 | — | `RUST_LOG` | `info` | Log filter (use `info,tower_http=debug` for debugging) |
+
+## Automated QPKG Builds (GitHub Actions)
+
+ARM64 QNAP packages (`.qpkg`) are built entirely on GitHub Actions using native `ubuntu-24.04-arm` runners (no local Docker packaging scripts required):
+
+- **Push to `main`**: runs quality gates, statically compiles `aarch64-unknown-linux-musl`, generates QTS icons from `web/favicon.svg`, packages and verifies the `.qpkg` with QDK2, uploads a 30-day **Workflow Artifact**, and updates the rolling **`main-latest` pre-release** (pruning old assets so only the latest package remains).
+- **Push a `v*` tag**: builds with the clean tag version (e.g. `1.1.0`) and publishes a formal GitHub Release with auto-generated release notes.
+- **Manual trigger (`workflow_dispatch`)**: supports overriding `QPKG_VER` and optionally updating `main-latest`.
+
+To install on QNAP QTS, enable **Allow installation of applications without a valid digital signature** in **App Center → Settings → General**, verify the download against `SHA256SUMS.txt`, and upload the `.qpkg` manually. Full CI design details: [GitHub QPKG CI Design](docs/requirements/2026-12-24-github-qpkg-ci/ci-design.md).
 
 ## Client Setup
 
