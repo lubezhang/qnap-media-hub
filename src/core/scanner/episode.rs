@@ -6,7 +6,7 @@ use crate::core::plex_agent::{parse_plex_id, PlexAgentClient};
 use crate::core::plexmatch::PlexMatchHints;
 use crate::core::probe::ProbeManager;
 use crate::core::public_meta::PublicMetadataClient;
-use crate::core::tmdb::{TmdbClient, TmdbSeasonMetadata};
+use crate::core::tmdb::{TmdbClient, TmdbEpisodeMetadata, TmdbSeasonMetadata};
 use crate::core::{nfo, parser};
 use crate::db::{now_iso, stable_id, Database, LibraryRecord, MediaFileRecord, MediaItemRecord};
 
@@ -26,15 +26,18 @@ pub(super) async fn process_episode(
     probe: Option<&ProbeManager>,
     seen_series: &mut HashMap<String, (String, Option<String>, Option<String>)>,
     season_cache: &mut HashMap<(String, i32), Option<TmdbSeasonMetadata>>,
+    force_rescrape: bool,
 ) -> Result<bool, String> {
     let path_str = video_path.to_string_lossy().to_string();
     let (size, mtime_ms, fingerprint) = file_stat(video_path)?;
     let seen_at = now_iso();
 
-    if let Some(existing) = db.get_media_file_by_path(&path_str)? {
-        if existing.fingerprint == fingerprint {
-            db.touch_media_file_seen(&path_str, &seen_at)?;
-            return Ok(true);
+    if !force_rescrape {
+        if let Some(existing) = db.get_media_file_by_path(&path_str)? {
+            if existing.fingerprint == fingerprint {
+                db.touch_media_file_seen(&path_str, &seen_at)?;
+                return Ok(true);
+            }
         }
     }
 
@@ -570,17 +573,50 @@ pub(super) async fn process_episode(
         }
     }
 
-    // 匹配 TMDB 单集（日期剧按 air_date 匹配，常规剧按 episode_number 匹配）
-    let matched_tmdb_ep = tmdb_season_meta.and_then(|sm| {
+    let s1_max_ep = tmdb_season_meta
+        .filter(|sm| !sm.episodes.is_empty())
+        .and_then(|sm| sm.episodes.iter().map(|e| e.episode_number).max());
+    let season_poster_opt = tmdb_season_meta.and_then(|sm| sm.poster_path.clone());
+    let season_name_opt = tmdb_season_meta.and_then(|sm| sm.name.clone());
+    let season_overview_opt = tmdb_season_meta.and_then(|sm| sm.overview.clone());
+
+    // 匹配单集元数据（日期剧按 air_date 匹配，常规剧按 episode_number 匹配；
+    // 若为 S01 且绝对集号超过第 1 季最大集号，则顺延累加各季正片集数映射到真实季集的元数据）
+    let mut matched_tmdb_ep: Option<TmdbEpisodeMetadata> = tmdb_season_meta.and_then(|sm| {
         if let Some(ref ad) = parsed.air_date {
-            if let Some(ep) = sm.episodes.iter().find(|e| e.air_date.as_deref() == Some(ad.as_str())) {
+            if let Some(ep) = sm
+                .episodes
+                .iter()
+                .find(|e| e.air_date.as_deref() == Some(ad.as_str()))
+            {
                 season_num = sm.season_number;
                 ep_num = ep.episode_number;
-                return Some(ep);
+                return Some(ep.clone());
             }
         }
-        sm.episodes.iter().find(|e| e.episode_number == ep_num)
+        sm.episodes
+            .iter()
+            .find(|e| e.episode_number == ep_num)
+            .cloned()
     });
+    let _ = tmdb_season_meta;
+
+    if matched_tmdb_ep.is_none() && season_num == 1 && ep_num > 0 {
+        if let Some(max_ep) = s1_max_ep {
+            if ep_num > max_ep {
+                matched_tmdb_ep = resolve_absolute_episode_meta(
+                    ep_num,
+                    plex_agent,
+                    series_plex_guid.as_deref(),
+                    tmdb,
+                    public_meta,
+                    series_tmdb_id.as_deref(),
+                    season_cache,
+                )
+                .await;
+            }
+        }
+    }
 
     let season_id = stable_id(&format!("season:{series_id}:{season_num}"));
     let season_nfo = if allow_local_assets {
@@ -592,29 +628,23 @@ pub(super) async fn process_episode(
     let mut season_imgs =
         nfo::discover_season_images_with_dir(&series_dir, season_dir_opt, season_num);
     if season_from_plex {
-        if let (Some(pa), Some(sm)) = (plex_agent, tmdb_season_meta) {
-            if let Some(ref pp) = sm.poster_path {
-                pa.cache_still_image(&paths.images_dir, &season_id, pp, &mut season_imgs)
-                    .await;
-            }
-        }
-    } else if let (Some(client), Some(sm)) = (tmdb, tmdb_season_meta) {
-        if let Some(ref pp) = sm.poster_path {
-            client
-                .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
+        if let (Some(pa), Some(ref pp)) = (plex_agent, season_poster_opt.as_ref()) {
+            pa.cache_still_image(&paths.images_dir, &season_id, pp, &mut season_imgs)
                 .await;
         }
-    } else if let (Some(pub_client), Some(sm)) = (public_meta, tmdb_season_meta) {
-        if let Some(ref pp) = sm.poster_path {
-            pub_client
-                .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
-                .await;
-        }
+    } else if let (Some(client), Some(ref pp)) = (tmdb, season_poster_opt.as_ref()) {
+        client
+            .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
+            .await;
+    } else if let (Some(pub_client), Some(ref pp)) = (public_meta, season_poster_opt.as_ref()) {
+        pub_client
+            .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
+            .await;
     }
     let season_title = season_nfo
         .as_ref()
         .and_then(|n| n.title.clone())
-        .or_else(|| tmdb_season_meta.and_then(|s| s.name.clone()))
+        .or(season_name_opt)
         .unwrap_or_else(|| {
             if season_num == 0 {
                 "特别篇".to_string()
@@ -625,7 +655,7 @@ pub(super) async fn process_episode(
     let season_overview = season_nfo
         .as_ref()
         .and_then(|n| n.overview.clone())
-        .or_else(|| tmdb_season_meta.and_then(|s| s.overview.clone()));
+        .or(season_overview_opt);
 
     db.upsert_media_item(&MediaItemRecord {
         id: season_id.clone(),
@@ -672,19 +702,19 @@ pub(super) async fn process_episode(
     };
     let mut ep_images = nfo::discover_episode_images(video_path);
     if season_from_plex {
-        if let (Some(pa), Some(tep)) = (plex_agent, matched_tmdb_ep) {
+        if let (Some(pa), Some(ref tep)) = (plex_agent, matched_tmdb_ep.as_ref()) {
             if let Some(ref sp) = tep.still_path {
                 pa.cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)
                     .await;
             }
         }
-    } else if let (Some(client), Some(tep)) = (tmdb, matched_tmdb_ep) {
+    } else if let (Some(client), Some(ref tep)) = (tmdb, matched_tmdb_ep.as_ref()) {
         if let Some(ref sp) = tep.still_path {
             client
                 .cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)
                 .await;
         }
-    } else if let (Some(pub_client), Some(tep)) = (public_meta, matched_tmdb_ep) {
+    } else if let (Some(pub_client), Some(ref tep)) = (public_meta, matched_tmdb_ep.as_ref()) {
         if let Some(ref sp) = tep.still_path {
             pub_client
                 .cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)
@@ -695,26 +725,26 @@ pub(super) async fn process_episode(
     let ep_title = ep_nfo
         .as_ref()
         .and_then(|n| n.title.clone())
-        .or_else(|| matched_tmdb_ep.and_then(|e| e.name.clone()))
+        .or_else(|| matched_tmdb_ep.as_ref().and_then(|e| e.name.clone()))
         .or(parsed.episode_title)
         .unwrap_or_else(|| format!("第 {ep_num} 集"));
     let ep_overview = ep_nfo
         .as_ref()
         .and_then(|n| n.overview.clone())
-        .or_else(|| matched_tmdb_ep.and_then(|e| e.overview.clone()));
+        .or_else(|| matched_tmdb_ep.as_ref().and_then(|e| e.overview.clone()));
     let ep_premiere = ep_nfo
         .as_ref()
         .and_then(|n| n.premiere_date.clone())
-        .or_else(|| matched_tmdb_ep.and_then(|e| e.air_date.clone()))
+        .or_else(|| matched_tmdb_ep.as_ref().and_then(|e| e.air_date.clone()))
         .or(parsed.air_date);
     let ep_rating = ep_nfo
         .as_ref()
         .and_then(|n| n.rating)
-        .or_else(|| matched_tmdb_ep.and_then(|e| e.rating));
+        .or_else(|| matched_tmdb_ep.as_ref().and_then(|e| e.rating));
     let ep_runtime = ep_nfo
         .as_ref()
         .and_then(|n| n.runtime_minutes)
-        .or_else(|| matched_tmdb_ep.and_then(|e| e.runtime_minutes))
+        .or_else(|| matched_tmdb_ep.as_ref().and_then(|e| e.runtime_minutes))
         .map(|m| m * TICKS_PER_MINUTE);
 
     db.upsert_media_item(&MediaItemRecord {
@@ -809,5 +839,75 @@ pub(super) async fn process_episode(
     let subs = parser::discover_external_subtitles(video_path, sub_start);
     db.replace_streams_and_subs(&file_id, &streams, &subs)?;
     Ok(true)
+}
+
+/// 当用户文件使用长篇绝对集号（如 `One.Piece.S01E0005` / `E005`）且超过第 1 季集数上限时，
+/// 复用 `season_cache` 顺序累加各季正片集数（上限 30 季，遇空季立即终止），
+/// 保留用户原本的 `(season_num, ep_num)` 仅借用对应在线单集的标题/简介/剧照/日期。
+async fn resolve_absolute_episode_meta(
+    abs_ep: i32,
+    plex_agent: Option<&PlexAgentClient>,
+    series_plex_guid: Option<&str>,
+    tmdb: Option<&TmdbClient>,
+    public_meta: Option<&PublicMetadataClient>,
+    series_tmdb_id: Option<&str>,
+    season_cache: &mut HashMap<(String, i32), Option<TmdbSeasonMetadata>>,
+) -> Option<TmdbEpisodeMetadata> {
+    let mut offset = 0i32;
+    for s in 1..=30 {
+        let mut fetched_season: Option<&TmdbSeasonMetadata> = None;
+
+        if let (Some(pa), Some(pguid)) = (plex_agent, series_plex_guid) {
+            if let Some((_, skey)) = parse_plex_id(pguid) {
+                let key = (format!("plex:{skey}"), s);
+                if !season_cache.contains_key(&key) {
+                    let val = pa.fetch_tv_season(&skey, s).await.ok();
+                    season_cache.insert(key.clone(), val);
+                }
+                fetched_season = season_cache.get(&key).and_then(|o| o.as_ref());
+            }
+        }
+        if fetched_season.is_none() {
+            if let (Some(client), Some(tid)) = (tmdb, series_tmdb_id) {
+                let key = (tid.to_string(), s);
+                if !season_cache.contains_key(&key) {
+                    let val = client.fetch_tv_season(tid, s).await.ok();
+                    season_cache.insert(key.clone(), val);
+                }
+                fetched_season = season_cache.get(&key).and_then(|o| o.as_ref());
+            } else if let (Some(pub_client), Some(tid)) = (public_meta, series_tmdb_id) {
+                if tid.starts_with("tvmaze:") {
+                    let key = (tid.to_string(), s);
+                    if !season_cache.contains_key(&key) {
+                        let val = pub_client.fetch_tv_season(tid, s).await.ok();
+                        season_cache.insert(key.clone(), val);
+                    }
+                    fetched_season = season_cache.get(&key).and_then(|o| o.as_ref());
+                }
+            }
+        }
+
+        let Some(sm) = fetched_season else {
+            break;
+        };
+        if sm.episodes.is_empty() {
+            break;
+        }
+        let count = sm.episodes.len() as i32;
+        if abs_ep <= offset + count {
+            let local_ep = abs_ep - offset;
+            if let Some(ep) = sm
+                .episodes
+                .iter()
+                .find(|e| e.episode_number == local_ep)
+                .or_else(|| sm.episodes.get((local_ep - 1).max(0) as usize))
+            {
+                return Some(ep.clone());
+            }
+            return None;
+        }
+        offset += count;
+    }
+    None
 }
 

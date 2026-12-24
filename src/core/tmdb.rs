@@ -532,6 +532,83 @@ impl TmdbClient {
             }
         }
 
+        // 若传入年份（如季播年份）导致 TMDB 硬过滤返回空结果，去掉 first_air_date_year 重试一轮
+        if best_by_id.is_empty() && year.is_some() {
+            for (vi, qv) in variants.iter().enumerate() {
+                if vi > 0 {
+                    let top_score = best_by_id.values().map(|c| c.score).max().unwrap_or(0);
+                    if top_score >= 75 {
+                        break;
+                    }
+                }
+                let params = vec![
+                    ("query", qv.as_str()),
+                    ("language", self.language.as_str()),
+                ];
+                let resp: SearchResponse = match self
+                    .get_json("/search/tv", &params, "TMDB 剧集无年份兜底搜索失败")
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+
+                let q_lower = qv.to_lowercase();
+                for m in resp.results {
+                    let title = m.name.or(m.title).unwrap_or_default();
+                    let orig = m.original_name.or(m.original_title);
+                    let title_l = title.to_lowercase();
+                    let mut dist = levenshtein_distance(&title_l, &q_lower)
+                        .min(levenshtein_distance(&title_l, &orig_lower));
+                    if let Some(ref ot) = orig {
+                        let ot_l = ot.to_lowercase();
+                        dist = dist
+                            .min(levenshtein_distance(&ot_l, &q_lower))
+                            .min(levenshtein_distance(&ot_l, &orig_lower));
+                    }
+                    let mut score = 90i32 - dist as i32;
+                    let rel_year = m
+                        .first_air_date
+                        .as_deref()
+                        .and_then(|s| s.get(..4))
+                        .and_then(|s| s.parse::<i32>().ok());
+                    if rel_year.is_some() {
+                        score += 5;
+                    } else {
+                        score -= 5;
+                    }
+                    if score <= 0 {
+                        continue;
+                    }
+                    let tid = m.id.to_string();
+                    let poster_url = m
+                        .poster_path
+                        .as_deref()
+                        .map(|p| self.image_url("w185", p));
+                    let cand = TmdbSearchCandidate {
+                        tmdb_id: tid.clone(),
+                        media_type: "tv".to_string(),
+                        title,
+                        original_title: orig,
+                        year: rel_year,
+                        overview: m.overview.filter(|s| !s.trim().is_empty()),
+                        poster_url,
+                        score,
+                        source: Some("tmdb".to_string()),
+                    };
+                    match best_by_id.get(&tid) {
+                        Some(prev) if prev.score >= cand.score => {}
+                        _ => {
+                            best_by_id.insert(tid, cand);
+                        }
+                    }
+                }
+            }
+        }
+
         if best_by_id.is_empty() {
             if let Some(err) = last_err {
                 return Err(err);
@@ -1328,5 +1405,49 @@ mod tests {
         assert_eq!(people[2].person_type, "Director");
         assert_eq!(people[2].thumb.as_deref(), Some("/lana.jpg"));
         assert_eq!(people[3].person_type, "Writer");
+    }
+
+    #[tokio::test]
+    async fn search_tv_scored_retries_without_year_when_season_year_filters_out() {
+        use axum::extract::Query as AxumQuery;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        let router = Router::new().route(
+            "/search/tv",
+            get(|AxumQuery(q): AxumQuery<HashMap<String, String>>| async move {
+                if q.contains_key("first_air_date_year") {
+                    return Json(serde_json::json!({ "results": [] }));
+                }
+                Json(serde_json::json!({
+                    "results": [{
+                        "id": 1429,
+                        "name": "进击的巨人",
+                        "original_name": "進撃の巨人",
+                        "first_air_date": "2013-04-07",
+                        "overview": "巨人世界"
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = TmdbClient {
+            http: Client::new(),
+            api_base: format!("http://{addr}"),
+            api_key: "test-key".to_string(),
+            image_base: format!("http://{addr}/img"),
+            language: "zh-CN".to_string(),
+        };
+        let cands = client.search_tv_scored("进击的巨人", Some(2018)).await.unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].tmdb_id, "1429");
+        assert_eq!(cands[0].title, "进击的巨人");
+        assert_eq!(cands[0].year, Some(2013));
     }
 }

@@ -1240,8 +1240,11 @@ impl PlexAgentClient {
         let mut last_err: Option<String> = None;
 
         for (vi, qv) in query_list.iter().enumerate() {
-            if vi > 0 && !best_by_key.is_empty() {
-                break;
+            if vi > 0 {
+                let top_score = best_by_key.values().map(|c| c.score).max().unwrap_or(0);
+                if top_score >= 75 {
+                    break;
+                }
             }
             let body = build_tv_match_body(
                 qv,
@@ -1299,6 +1302,71 @@ impl PlexAgentClient {
                     _ => {
                         best_by_key.insert(cand.tmdb_id.clone(), cand);
                     }
+                }
+            }
+        }
+
+        // 若传入年份（如季播年份）导致完全无候选，去掉年份对前 2 个变体兜底重试
+        if best_by_key.is_empty() && year.is_some() {
+            for (vi, qv) in query_list.iter().take(2).enumerate() {
+                let body = build_tv_match_body(
+                    qv,
+                    None,
+                    guid,
+                    if vi == 0 { filename } else { None },
+                    manual,
+                    self.prefs.include_adult,
+                    &self.prefs.show_ordering,
+                );
+                let cache_key = (!manual).then(|| {
+                    format!(
+                        "match:tv:{}:0:{}:{}:{}:{}:{}",
+                        qv.to_lowercase(),
+                        guid.unwrap_or(""),
+                        self.prefs.language,
+                        self.prefs.country,
+                        self.prefs.show_ordering,
+                        self.prefs.include_adult
+                    )
+                });
+                let json_val = match self
+                    .execute_metadata_json(
+                        Method::POST,
+                        &url,
+                        &[],
+                        Some(&body),
+                        cache_key,
+                        MATCH_CACHE_TTL,
+                        false,
+                        manual,
+                        "Plex 剧集无年份兜底匹配",
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(MetadataCallError::Abort(e)) => {
+                        return Err(e);
+                    }
+                    Err(MetadataCallError::Retryable(e)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let items = extract_metadata_array(&json_val);
+                let q_lower = qv.to_lowercase();
+                for (rank, m) in items.iter().enumerate() {
+                    let Some(cand) = parse_search_candidate(m, "show", &q_lower, None, rank) else {
+                        continue;
+                    };
+                    match best_by_key.get(&cand.tmdb_id) {
+                        Some(prev) if prev.score >= cand.score => {}
+                        _ => {
+                            best_by_key.insert(cand.tmdb_id.clone(), cand);
+                        }
+                    }
+                }
+                if best_by_key.values().map(|c| c.score).max().unwrap_or(0) >= 75 {
+                    break;
                 }
             }
         }

@@ -1371,3 +1371,289 @@ async fn movie_scan_overwrites_filename_like_nfo_title_and_heals_on_rescan() {
 
     qnap_media_hub::core::plex_agent::PlexAgentClient::reset_provider_state(&mock_url);
 }
+
+#[tokio::test]
+async fn anime_absolute_episode_and_season_year_fallback_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let media_dir = tmp.path().join("anime");
+    let one_piece_dir = media_dir.join("海贼王.One.Piece");
+    fs::create_dir_all(&one_piece_dir).unwrap();
+    // 绝对集号 E0005：第 1 季仅 3 集，应跨季映射到第 2 季第 2 集的标题「海上餐厅」
+    fs::write(
+        one_piece_dir.join("One.Piece.S01E0005.1999.2160p.WEB-DL.H265.AAC-HHWEB.mp4"),
+        b"fake-op-ep5",
+    )
+    .unwrap();
+    // 季播年份 2018：Mock 仅在 year 为空时返回「进击的巨人」，验证无年份兜底与季号剥离
+    fs::write(
+        media_dir.join("[进击的巨人 第三季].Attack.on.Titan.2018.S03E01.1080p.30fps.KKTV.WEB-DL.AVC.AAC-QHstudio.mp4"),
+        b"fake-aot-s3e1",
+    )
+    .unwrap();
+
+    let mock_router = Router::new()
+        .route(
+            "/",
+            get(|| async move {
+                Json(json!({
+                    "MediaProvider": {
+                        "title": "Mock Plex Anime",
+                        "identifier": "tv.plex.provider.metadata",
+                        "Feature": [
+                            { "type": "match", "key": "/tv/matches" },
+                            { "type": "metadata", "key": "/tv/metadata" }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/tv/matches",
+            post(|Json(body): Json<Value>| async move {
+                let title = body
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let has_year = body.get("year").is_some();
+                if title.contains("one piece") || title.contains("海贼王") {
+                    return Json(json!({
+                        "MediaContainer": {
+                            "Metadata": [{
+                                "ratingKey": "op100",
+                                "guid": "plex://show/op100",
+                                "type": "show",
+                                "title": "航海王",
+                                "originalTitle": "One Piece",
+                                "year": 1999
+                            }]
+                        }
+                    }));
+                }
+                if (title.contains("attack on titan") || title.contains("进击的巨人")) && !has_year {
+                    return Json(json!({
+                        "MediaContainer": {
+                            "Metadata": [{
+                                "ratingKey": "aot200",
+                                "guid": "plex://show/aot200",
+                                "type": "show",
+                                "title": "进击的巨人",
+                                "originalTitle": "Attack on Titan",
+                                "year": 2013
+                            }]
+                        }
+                    }));
+                }
+                Json(json!({ "MediaContainer": { "Metadata": [] } }))
+            }),
+        )
+        .route(
+            "/tv/metadata/{key}",
+            get(|AxumPath(key): AxumPath<String>| async move {
+                let meta = if key == "op100" {
+                    json!({
+                        "ratingKey": "op100",
+                        "guid": "plex://show/op100",
+                        "type": "show",
+                        "title": "航海王",
+                        "originalTitle": "One Piece",
+                        "year": 1999,
+                        "summary": "草帽一伙的冒险",
+                        "Guid": [{ "id": "tmdb://37854" }]
+                    })
+                } else {
+                    json!({
+                        "ratingKey": "aot200",
+                        "guid": "plex://show/aot200",
+                        "type": "show",
+                        "title": "进击的巨人",
+                        "originalTitle": "Attack on Titan",
+                        "year": 2013,
+                        "summary": "人类对抗巨人的故事",
+                        "Guid": [{ "id": "tmdb://1429" }]
+                    })
+                };
+                Json(json!({ "MediaContainer": { "Metadata": [meta] } }))
+            }),
+        )
+        .route(
+            "/tv/metadata/{key}/children",
+            get(|AxumPath(key): AxumPath<String>| async move {
+                let items = match key.as_str() {
+                    "op100" => vec![
+                        json!({ "ratingKey": "op_s1", "index": 1, "title": "第 1 季" }),
+                        json!({ "ratingKey": "op_s2", "index": 2, "title": "第 2 季" }),
+                    ],
+                    "op_s1" => vec![
+                        json!({ "ratingKey": "op_e1", "index": 1, "title": "我是路飞" }),
+                        json!({ "ratingKey": "op_e2", "index": 2, "title": "大剑豪现身" }),
+                        json!({ "ratingKey": "op_e3", "index": 3, "title": "蒙卡vs路飞" }),
+                    ],
+                    "op_s2" => vec![
+                        json!({ "ratingKey": "op_e4", "index": 1, "title": "路飞的过去" }),
+                        json!({ "ratingKey": "op_e5", "index": 2, "title": "海上餐厅" }),
+                        json!({ "ratingKey": "op_e6", "index": 3, "title": "黑足山治" }),
+                    ],
+                    "aot200" => vec![
+                        json!({ "ratingKey": "aot_s3", "index": 3, "title": "王政篇" }),
+                    ],
+                    "aot_s3" => vec![
+                        json!({ "ratingKey": "aot_s3e1", "index": 1, "title": "狼烟" }),
+                    ],
+                    _ => vec![],
+                };
+                Json(json!({ "MediaContainer": { "Metadata": items } }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let data_dir = tmp.path().join("data");
+    let paths = AppPaths::from_data_dir(&data_dir);
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
+    let state = AppState::with_probe(
+        Arc::new(AppConfig { port: 8622, ..cfg }),
+        Arc::new(paths.clone()),
+        db,
+        probe,
+    );
+    let app = build_app(state);
+
+    let (st, login) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "login failed: {login}");
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (st, cur_settings) = send_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/admin/settings")
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut updated = cur_settings;
+    updated["plex_metadata_enabled"] = json!(true);
+    updated["plex_metadata_url"] = json!(mock_url);
+    updated["plex_metadata_token"] = json!("tok-anime-e2e");
+    updated["prefer_local_assets"] = json!(true);
+    updated["enable_public_fallback"] = json!(false);
+    updated["tmdb_api_key"] = json!("");
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri("/api/admin/settings")
+            .header("x-emby-token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(updated.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, lib_res) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "Anime",
+                    "collection_type": "tvshows",
+                    "paths": [media_dir.to_string_lossy()],
+                    "prefer_nfo": true,
+                    "agent": "tv.plex.agents.series"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create lib failed: {lib_res}");
+    let lib_id = lib_res["id"].as_str().unwrap().to_string();
+
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/admin/libraries/{lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, series_res) = send_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/admin/media?library_id={lib_id}&types=Series"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let series_titles: Vec<&str> = series_res["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|it| it["title"].as_str())
+        .collect();
+    assert!(series_titles.contains(&"航海王"), "series={series_titles:?}");
+    assert!(series_titles.contains(&"进击的巨人"), "series={series_titles:?}");
+
+    let (st, eps_res) = send_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/admin/media?library_id={lib_id}&types=Episode"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let eps = eps_res["items"].as_array().unwrap();
+    assert!(
+        eps.iter().any(|e| {
+            e["season_number"] == json!(1)
+                && e["episode_number"] == json!(5)
+                && e["title"] == json!("海上餐厅")
+        }),
+        "expected mapped S01E05 -> 海上餐厅, got {eps:?}"
+    );
+    assert!(
+        eps.iter().any(|e| {
+            e["season_number"] == json!(3)
+                && e["episode_number"] == json!(1)
+                && e["title"] == json!("狼烟")
+        }),
+        "expected AOT S03E01 -> 狼烟, got {eps:?}"
+    );
+
+    qnap_media_hub::core::plex_agent::PlexAgentClient::reset_provider_state(&mock_url);
+}

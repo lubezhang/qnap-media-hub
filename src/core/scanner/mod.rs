@@ -585,6 +585,7 @@ async fn scan_single_library_inner(
                     active_probe,
                     &mut seen_series,
                     &mut season_cache,
+                    force_rescrape,
                 )
                 .await
             } else if lib.collection_type == "other" {
