@@ -57,7 +57,7 @@
 
 ### Playbook D：文档新增与维护
 
-严格遵守 [AGENTS.md §2](../../AGENTS.md#2-文档创建与维护规范)：
+严格遵守 [AGENTS.md §2](../../AGENTS.md#2-documentation-standards)：
 - 架构/发布 → `docs/architecture/`；
 - 开发规范 → `docs/dev/`；
 - 专题需求/调研/计划 → `docs/requirements/YYYY-MM-DD-<最多3英文词>/`，文件去日期前缀且最多 3 个英文词；
