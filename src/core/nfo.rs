@@ -305,13 +305,17 @@ pub fn looks_like_raw_filename_title(title: &str) -> bool {
     for (i, &c) in chars.iter().enumerate() {
         match c {
             '.' => {
-                dots += 1;
-                if i > 0
-                    && i + 1 < chars.len()
-                    && !chars[i - 1].is_whitespace()
-                    && !chars[i + 1].is_whitespace()
-                {
-                    dot_joins += 1;
+                let prev_is_dot = i > 0 && chars[i - 1] == '.';
+                let next_is_dot = i + 1 < chars.len() && chars[i + 1] == '.';
+                if !prev_is_dot && !next_is_dot {
+                    dots += 1;
+                    if i > 0
+                        && i + 1 < chars.len()
+                        && !chars[i - 1].is_whitespace()
+                        && !chars[i + 1].is_whitespace()
+                    {
+                        dot_joins += 1;
+                    }
                 }
             }
             ' ' => spaces += 1,
@@ -583,6 +587,8 @@ mod tests {
         assert!(!looks_like_raw_filename_title("Ne Zha 2"));
         assert!(!looks_like_raw_filename_title("封神第一部：朝歌风云"));
         assert!(!looks_like_raw_filename_title("云南虫谷"));
+        assert!(!looks_like_raw_filename_title("这...是怎么回事"));
+        assert!(!looks_like_raw_filename_title("Wait...What"));
 
         assert!(is_filename_like_title("Dune.2021", "Dune.2021"));
         assert!(!is_filename_like_title("沙丘", "Dune.2021"));

@@ -170,6 +170,20 @@ pub fn is_video_file(path: &Path) -> bool {
     true
 }
 
+/// 仅基于文件名与扩展名判断是否为视频文件（不访问磁盘，适用于目录监听的删除/重命名事件）。
+pub fn has_video_extension(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if file_name.starts_with('.') {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
 pub fn container_from_path(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())

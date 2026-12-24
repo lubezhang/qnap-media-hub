@@ -12,6 +12,7 @@ const FILE_BATCH_CHUNK: usize = 500;
 pub struct LibraryFileScanState {
     pub fingerprint: String,
     pub item_title: String,
+    pub series_title: Option<String>,
     pub metadata_locked: bool,
     pub has_online_id: bool,
 }
@@ -839,12 +840,17 @@ impl Database {
         let conn = self.read_lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT mf.path, mf.fingerprint, mi.title, mi.metadata_locked,
+                "SELECT mf.path, mf.fingerprint, mi.title, ms.title,
+                        (CASE WHEN mi.metadata_locked != 0 OR COALESCE(ms.metadata_locked, 0) != 0 THEN 1 ELSE 0 END),
                         (CASE WHEN COALESCE(mi.plex_guid, '') != ''
                                 OR COALESCE(mi.tmdb_id, '') != ''
-                                OR COALESCE(mi.imdb_id, '') != '' THEN 1 ELSE 0 END)
+                                OR COALESCE(mi.imdb_id, '') != ''
+                                OR COALESCE(ms.plex_guid, '') != ''
+                                OR COALESCE(ms.tmdb_id, '') != ''
+                                OR COALESCE(ms.imdb_id, '') != '' THEN 1 ELSE 0 END)
                  FROM media_files mf
                  JOIN media_items mi ON mi.id = mf.item_id
+                 LEFT JOIN media_items ms ON ms.id = mi.series_id
                  WHERE mi.library_id = ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -855,8 +861,9 @@ impl Database {
                     LibraryFileScanState {
                         fingerprint: r.get(1)?,
                         item_title: r.get(2)?,
-                        metadata_locked: r.get::<_, i32>(3)? != 0,
-                        has_online_id: r.get::<_, i32>(4)? != 0,
+                        series_title: r.get(3)?,
+                        metadata_locked: r.get::<_, i32>(4)? != 0,
+                        has_online_id: r.get::<_, i32>(5)? != 0,
                     },
                 ))
             })
@@ -923,5 +930,128 @@ impl Database {
         tx.commit()
             .map_err(|e| format!("提交批量刷新事务失败: {e}"))?;
         Ok(updated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{LibraryAgentPrefs, MediaItemRecord};
+
+    #[test]
+    fn episode_scan_state_inherits_series_online_id_title_and_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&tmp.path().join("test.db")).unwrap();
+        let lib = db
+            .create_library_full(
+                "动漫",
+                "tvshows",
+                &[tmp.path().to_string_lossy().to_string()],
+                true,
+                false,
+                None,
+                true,
+                false,
+                "tv.plex.agents.series",
+                &LibraryAgentPrefs::default(),
+            )
+            .unwrap();
+        let now = now_iso();
+        db.upsert_media_item(&MediaItemRecord {
+            id: "series-1".to_string(),
+            library_id: lib.id.clone(),
+            parent_id: None,
+            series_id: None,
+            item_type: "Series".to_string(),
+            title: "鬼灭之刃".to_string(),
+            original_title: None,
+            sort_title: "鬼灭之刃".to_string(),
+            year: Some(2019),
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: None,
+            episode_number: None,
+            tmdb_id: None,
+            imdb_id: None,
+            plex_guid: Some("plex://show/123".to_string()),
+            metadata_locked: true,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: crate::db::ImagePaths::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        db.upsert_media_item(&MediaItemRecord {
+            id: "ep-1".to_string(),
+            library_id: lib.id.clone(),
+            parent_id: Some("series-1".to_string()),
+            series_id: Some("series-1".to_string()),
+            item_type: "Episode".to_string(),
+            title: "残酷".to_string(),
+            original_title: None,
+            sort_title: "0001-0001".to_string(),
+            year: Some(2019),
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: Some(1),
+            episode_number: Some(1),
+            tmdb_id: None,
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: false,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: crate::db::ImagePaths::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        let ep_path = "/media/anime/DemonSlayer/S01E01.mkv";
+        db.upsert_media_file(&MediaFileRecord {
+            id: "file-1".to_string(),
+            item_id: "ep-1".to_string(),
+            path: ep_path.to_string(),
+            size: 1024,
+            mtime_ms: 123456,
+            fingerprint: "1024:123456".to_string(),
+            container: "mkv".to_string(),
+            duration_ms: None,
+            bitrate: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            probe_status: "light".to_string(),
+            chapters_json: "[]".to_string(),
+            probed_at: None,
+            last_seen_at: now,
+            version_label: None,
+        })
+        .unwrap();
+
+        let states = db.list_library_file_scan_states(&lib.id).unwrap();
+        let st = states.get(ep_path).expect("episode scan state should exist");
+        assert!(st.has_online_id, "should inherit series plex_guid");
+        assert_eq!(st.series_title.as_deref(), Some("鬼灭之刃"));
+        assert!(st.metadata_locked, "should inherit series metadata_locked");
     }
 }

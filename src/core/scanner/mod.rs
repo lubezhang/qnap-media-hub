@@ -1,16 +1,151 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use tokio::sync::Semaphore;
 use walkdir::WalkDir;
 
 static SCAN_REFRESH_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static ACTIVE_SCAN_REGISTRY: OnceLock<Mutex<ActiveScanRegistry>> = OnceLock::new();
 
 fn scan_refresh_semaphore() -> &'static Arc<Semaphore> {
     SCAN_REFRESH_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(1)))
+}
+
+fn active_scan_registry() -> &'static Mutex<ActiveScanRegistry> {
+    ACTIVE_SCAN_REGISTRY.get_or_init(|| Mutex::new(ActiveScanRegistry::default()))
+}
+
+#[derive(Default)]
+struct ActiveScanRegistry {
+    by_db: HashMap<String, DbActiveScans>,
+}
+
+#[derive(Default)]
+struct DbActiveScans {
+    all_job_id: Option<i64>,
+    libraries: HashMap<String, i64>,
+}
+
+/// 同数据库实例内按库/全库去重的扫描占位守卫，释放时自动注销。
+pub struct ActiveScanGuard {
+    db_key: String,
+    library_id: Option<String>,
+}
+
+impl ActiveScanGuard {
+    pub fn set_job_id(&self, job_id: i64) {
+        if let Ok(mut reg) = active_scan_registry().lock() {
+            if let Some(entry) = reg.by_db.get_mut(&self.db_key) {
+                if let Some(ref lib_id) = self.library_id {
+                    if entry.libraries.contains_key(lib_id) {
+                        entry.libraries.insert(lib_id.clone(), job_id);
+                    }
+                } else {
+                    entry.all_job_id = Some(job_id);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ActiveScanGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = active_scan_registry().lock() {
+            let remove_db = if let Some(entry) = reg.by_db.get_mut(&self.db_key) {
+                if let Some(ref lib_id) = self.library_id {
+                    entry.libraries.remove(lib_id);
+                } else {
+                    entry.all_job_id = None;
+                }
+                entry.all_job_id.is_none() && entry.libraries.is_empty()
+            } else {
+                false
+            };
+            if remove_db {
+                reg.by_db.remove(&self.db_key);
+            }
+        }
+    }
+}
+
+fn db_registry_key(paths: &AppPaths) -> String {
+    paths.db_path.to_string_lossy().to_string()
+}
+
+pub fn try_reserve_library_scan(
+    paths: &AppPaths,
+    library_id: &str,
+) -> Result<ActiveScanGuard, Option<i64>> {
+    let db_key = db_registry_key(paths);
+    let mut reg = active_scan_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = reg.by_db.entry(db_key.clone()).or_default();
+    if entry.all_job_id.is_some() {
+        return Err(entry.all_job_id);
+    }
+    if let Some(&existing_id) = entry.libraries.get(library_id) {
+        return Err(Some(existing_id));
+    }
+    entry.libraries.insert(library_id.to_string(), 0);
+    Ok(ActiveScanGuard {
+        db_key,
+        library_id: Some(library_id.to_string()),
+    })
+}
+
+pub fn try_reserve_all_scan(paths: &AppPaths) -> Result<ActiveScanGuard, Option<i64>> {
+    let db_key = db_registry_key(paths);
+    let mut reg = active_scan_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = reg.by_db.entry(db_key.clone()).or_default();
+    if entry.all_job_id.is_some() {
+        return Err(entry.all_job_id);
+    }
+    entry.all_job_id = Some(0);
+    Ok(ActiveScanGuard {
+        db_key,
+        library_id: None,
+    })
+}
+
+pub fn is_library_scan_active(paths: &AppPaths, library_id: &str) -> bool {
+    let db_key = db_registry_key(paths);
+    let Ok(reg) = active_scan_registry().lock() else {
+        return false;
+    };
+    reg.by_db
+        .get(&db_key)
+        .map(|entry| entry.all_job_id.is_some() || entry.libraries.contains_key(library_id))
+        .unwrap_or(false)
+}
+
+fn existing_scan_job_or_placeholder(
+    db: &Database,
+    existing_id: Option<i64>,
+    library_id: Option<&str>,
+) -> ScanJobRecord {
+    if let Some(id) = existing_id.filter(|&id| id > 0) {
+        if let Ok(Some(job)) = db.get_scan_job(id) {
+            return job;
+        }
+    }
+    ScanJobRecord {
+        id: existing_id.unwrap_or(0),
+        library_id: library_id.map(str::to_string),
+        status: "running".to_string(),
+        total_files: 0,
+        processed_files: 0,
+        matched_count: 0,
+        failed_count: 0,
+        started_at: now_iso(),
+        finished_at: None,
+        error_message: None,
+    }
 }
 
 use crate::config::AppPaths;
@@ -217,8 +352,16 @@ pub async fn scan_all_libraries_with_probe(
     probe: Option<&ProbeManager>,
     events: Option<&EventBus>,
 ) -> Result<ScanJobRecord, String> {
+    let _guard = match try_reserve_all_scan(paths) {
+        Ok(g) => g,
+        Err(existing_id) => {
+            tracing::info!(existing_job_id = ?existing_id, "已有全库扫描任务运行中，跳过重复创建");
+            return Ok(existing_scan_job_or_placeholder(db, existing_id, None));
+        }
+    };
     let libs = db.list_libraries()?;
     let job_id = db.create_scan_job(None)?;
+    _guard.set_job_id(job_id);
     let started_at = now_iso();
     let mut total = 0i64;
     let mut processed = 0i64;
@@ -323,6 +466,35 @@ pub async fn run_library_scan_job(
     job_id: i64,
     probe: Option<&ProbeManager>,
     events: Option<&EventBus>,
+) -> Result<ScanJobRecord, String> {
+    let guard = try_reserve_library_scan(paths, library_id).ok().map(|g| {
+        g.set_job_id(job_id);
+        g
+    });
+    run_library_scan_job_inner(db, paths, library_id, job_id, probe, events, guard).await
+}
+
+pub async fn run_library_scan_job_with_guard(
+    db: &Database,
+    paths: &AppPaths,
+    library_id: &str,
+    job_id: i64,
+    probe: Option<&ProbeManager>,
+    events: Option<&EventBus>,
+    guard: ActiveScanGuard,
+) -> Result<ScanJobRecord, String> {
+    guard.set_job_id(job_id);
+    run_library_scan_job_inner(db, paths, library_id, job_id, probe, events, Some(guard)).await
+}
+
+async fn run_library_scan_job_inner(
+    db: &Database,
+    paths: &AppPaths,
+    library_id: &str,
+    job_id: i64,
+    probe: Option<&ProbeManager>,
+    events: Option<&EventBus>,
+    _guard: Option<ActiveScanGuard>,
 ) -> Result<ScanJobRecord, String> {
     let started_at = now_iso();
     let lib = match db.get_library(library_id)? {
@@ -452,8 +624,19 @@ pub async fn scan_library_with_probe(
     if db.get_library(library_id)?.is_none() {
         return Err("媒体库不存在".to_string());
     }
+    let guard = match try_reserve_library_scan(paths, library_id) {
+        Ok(g) => g,
+        Err(existing_id) => {
+            tracing::info!(
+                library_id,
+                existing_job_id = ?existing_id,
+                "该媒体库已有扫描任务运行中，跳过重复创建"
+            );
+            return Ok(existing_scan_job_or_placeholder(db, existing_id, Some(library_id)));
+        }
+    };
     let job_id = db.create_scan_job(Some(library_id))?;
-    run_library_scan_job(db, paths, library_id, job_id, probe, events).await
+    run_library_scan_job_with_guard(db, paths, library_id, job_id, probe, events, guard).await
 }
 
 async fn scan_single_library_inner(
@@ -527,7 +710,6 @@ async fn scan_single_library_inner(
         HashMap::new();
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
     let mut ignore_cache: HashMap<PathBuf, PlexIgnoreRules> = HashMap::new();
-    let has_online_agent = plex_agent.is_some() || tmdb.is_some() || public_meta.is_some();
     let existing_states = db.list_library_file_scan_states(&lib.id).unwrap_or_default();
     let mut unchanged_paths: Vec<String> = Vec::new();
 
@@ -685,10 +867,16 @@ async fn scan_single_library_inner(
                 let path_str = file_path.to_string_lossy().to_string();
                 if let Some(st) = existing_states.get(&path_str) {
                     if st.fingerprint == fp {
+                        let raw_title =
+                            crate::core::nfo::looks_like_raw_filename_title(&st.item_title)
+                                || st
+                                    .series_title
+                                    .as_deref()
+                                    .map(crate::core::nfo::looks_like_raw_filename_title)
+                                    .unwrap_or(false);
                         let needs_title_heal = !st.metadata_locked
                             && lib.collection_type != "other"
-                            && (crate::core::nfo::looks_like_raw_filename_title(&st.item_title)
-                                || (has_online_agent && !st.has_online_id));
+                            && raw_title;
                         if !needs_title_heal {
                             unchanged_paths.push(path_str);
                             processed += 1;

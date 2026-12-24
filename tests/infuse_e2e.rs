@@ -1741,3 +1741,207 @@ async fn job_pause_resume_and_stop_controls_preserve_unscanned_files() {
     assert_eq!(r_resp["job"]["status"], json!("running"));
     assert_eq!(db.get_scan_job(manual_id).unwrap().unwrap().status, "running");
 }
+
+#[tokio::test]
+async fn tv_incremental_scan_skips_unchanged_episodes_and_deduplicates_concurrent_scans() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::{routing::any, Router};
+
+    let mock_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_route = mock_hits.clone();
+    let mock_app = Router::new().fallback(any(move || {
+        let hits = hits_for_route.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::NOT_FOUND, "not found")
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_url = format!("http://{mock_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let anime_dir = tmp.path().join("anime");
+    let show_dir = anime_dir.join("Demon Slayer (2019)").join("Season 01");
+    fs::create_dir_all(&show_dir).unwrap();
+    let ep_file = show_dir.join("Demon.Slayer.S01E01.mkv");
+    fs::write(&ep_file, b"anime-ep1-bytes").unwrap();
+
+    let paths = Arc::new(AppPaths::from_data_dir(tmp.path().join("data")));
+    let cfg = Arc::new(paths.load_or_create_config().unwrap());
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = AppState::new(cfg, paths.clone(), db.clone());
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    // 先以 localmedia 创建动漫库并扫描，确保 Episode 无在线 ID、仅在父 Series 上写入 plex_guid
+    let (st, _, tv_lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "动漫",
+                    "collection_type": "tvshows",
+                    "paths": [anime_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tv_lib_id = tv_lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, first_scan) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{tv_lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(first_scan["status"], json!("completed"));
+
+    // 为父级 Series 写入 plex_guid 与正常中文标题，模拟真实已刮削动漫库（Episode 自身无在线 ID）
+    let (series_id, ep_id, ep_updated_before) = {
+        let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+        let series_id: String = conn
+            .query_row(
+                "SELECT id FROM media_items WHERE library_id = ?1 AND item_type = 'Series' LIMIT 1",
+                [&tv_lib_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE media_items SET title = '鬼灭之刃', plex_guid = 'plex://show/demo-anime' WHERE id = ?1",
+            [&series_id],
+        )
+        .unwrap();
+        let (ep_id, ep_updated): (String, String) = conn
+            .query_row(
+                "SELECT id, updated_at FROM media_items WHERE library_id = ?1 AND item_type = 'Episode' LIMIT 1",
+                [&tv_lib_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE media_items SET title = '残酷', plex_guid = NULL, tmdb_id = NULL, imdb_id = NULL WHERE id = ?1",
+            [&ep_id],
+        )
+        .unwrap();
+        (series_id, ep_id, ep_updated)
+    };
+    let _ = series_id;
+
+    // 1) 校验扫描状态查询已从父 Series 继承 has_online_id
+    let states = db.list_library_file_scan_states(&tv_lib_id).unwrap();
+    let ep_state = states
+        .get(ep_file.to_string_lossy().as_ref())
+        .expect("episode scan state should exist");
+    assert!(
+        ep_state.has_online_id,
+        "episode scan state should inherit online id from parent series"
+    );
+
+    // 2) 切换为在线 Plex 代理（指向本地计数的 mock 服务），二次增量扫描必须直接跳过未变更集
+    let mut settings = db.get_settings().unwrap();
+    settings.plex_metadata_enabled = true;
+    settings.plex_metadata_url = mock_url.clone();
+    db.save_settings(&settings).unwrap();
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::put(format!("/api/admin/libraries/{tv_lib_id}"))
+            .header("x-emby-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "动漫",
+                    "paths": [anime_dir.to_string_lossy()],
+                    "agent": "tv.plex.agents.series",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, second_scan) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{tv_lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(second_scan["status"], json!("completed"));
+    assert_eq!(
+        mock_hits.load(Ordering::SeqCst),
+        0,
+        "unchanged episode must be skipped without hitting online metadata server"
+    );
+    let ep_updated_after: String = {
+        let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+        conn.query_row(
+            "SELECT updated_at FROM media_items WHERE id = ?1",
+            [&ep_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        ep_updated_after, ep_updated_before,
+        "skipped episode updated_at should remain unchanged"
+    );
+
+    // 3) 同一媒体库已有扫描占位时，再次触发扫描应复用既有任务且不新增 scan_jobs 行
+    let before_count = db.list_recent_scan_jobs(50).unwrap().len();
+    let existing_job_id = db.create_scan_job(Some(&tv_lib_id)).unwrap();
+    let guard = qnap_media_hub::core::scanner::try_reserve_library_scan(&paths, &tv_lib_id)
+        .expect("should reserve library scan");
+    guard.set_job_id(existing_job_id);
+
+    let (st, _, dup_scan) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{tv_lib_id}/scan"))
+            .header("x-emby-token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dup_scan["id"], json!(existing_job_id));
+    let after_count = db.list_recent_scan_jobs(50).unwrap().len();
+    assert_eq!(
+        after_count,
+        before_count + 1,
+        "duplicate scan request must not insert another scan_jobs row"
+    );
+    drop(guard);
+    let _ = db.finish_scan_job(existing_job_id, "stopped", 0, 0, 0, 0, Some("test cleanup"));
+
+    qnap_media_hub::core::plex_agent::PlexAgentClient::reset_provider_state(&mock_url);
+}

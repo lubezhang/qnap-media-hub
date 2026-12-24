@@ -218,6 +218,19 @@ fn default_true() -> bool {
 }
 
 fn spawn_auto_library_scan(state: &AppState, lib: &crate::db::LibraryRecord, reason: &str) {
+    let guard = match scanner::try_reserve_library_scan(&state.paths, &lib.id) {
+        Ok(g) => g,
+        Err(existing_id) => {
+            tracing::info!(
+                library_id = %lib.id,
+                existing_job_id = ?existing_id,
+                reason,
+                "该媒体库已有扫描任务运行中，转入监听防抖队列等待补扫"
+            );
+            state.watcher.enqueue_library(&lib.id);
+            return;
+        }
+    };
     let job_id = match state.db.create_scan_job(Some(&lib.id)) {
         Ok(id) => id,
         Err(e) => {
@@ -225,6 +238,7 @@ fn spawn_auto_library_scan(state: &AppState, lib: &crate::db::LibraryRecord, rea
             return;
         }
     };
+    guard.set_job_id(job_id);
     state.events.publish(ServerEvent::ScanProgress {
         job_id: Some(job_id),
         library_id: Some(lib.id.clone()),
@@ -245,13 +259,14 @@ fn spawn_auto_library_scan(state: &AppState, lib: &crate::db::LibraryRecord, rea
     let lib_id = lib.id.clone();
     let reason_owned = reason.to_string();
     tokio::spawn(async move {
-        if let Err(e) = scanner::run_library_scan_job(
+        if let Err(e) = scanner::run_library_scan_job_with_guard(
             &db,
             &paths,
             &lib_id,
             job_id,
             Some(&probe),
             Some(&events),
+            guard,
         )
         .await
         {

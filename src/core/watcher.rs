@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::config::AppPaths;
@@ -36,7 +37,23 @@ impl LibraryWatcher {
     }
 
     pub fn default_watcher() -> Self {
-        Self::new(Duration::from_secs(5))
+        Self::new(Duration::from_secs(15))
+    }
+
+    /// 清理早于或等于指定时间点的防抖标记，保留扫描启动后新产生的真实变更。
+    pub fn clear_pending_before(&self, library_id: &str, cutoff: Instant) {
+        if let Ok(mut map) = self.pending.lock() {
+            if map.get(library_id).map(|&t| t <= cutoff).unwrap_or(false) {
+                map.remove(library_id);
+            }
+        }
+    }
+
+    /// 无条件移除指定媒体库的待扫标记（例如用户手动停止当前扫描任务后）。
+    pub fn clear_pending(&self, library_id: &str) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(library_id);
+        }
     }
 
     /// 记录指定媒体库产生变更，供防抖后台任务合并后触发增量扫描。
@@ -95,12 +112,11 @@ impl LibraryWatcher {
         let mut watcher = RecommendedWatcher::new(
             move |res: Result<Event, notify::Error>| {
                 let Ok(ev) = res else { return };
-                match ev.kind {
-                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {}
-                    _ => return,
+                if !is_relevant_event_kind(&ev.kind) {
+                    return;
                 }
                 for path in ev.paths {
-                    if should_ignore_path(&path) {
+                    if !is_watch_relevant_path(&path, &ev.kind) {
                         continue;
                     }
                     let check_path = resolve_path_with_ancestor(&path);
@@ -150,15 +166,38 @@ impl LibraryWatcher {
                 ticker.tick().await;
                 let ready = watcher.take_ready();
                 for lib_id in ready {
+                    if scanner::is_library_scan_active(&paths, &lib_id) {
+                        tracing::debug!(library_id = %lib_id, "媒体库扫描仍在运行，延期防抖重扫");
+                        watcher.enqueue_library(&lib_id);
+                        continue;
+                    }
+                    let scan_started_at = Instant::now();
                     tracing::info!(library_id = %lib_id, "目录监听触发防抖增量扫描");
-                    if let Ok(job) =
-                        scanner::scan_library_with_probe(&db, &paths, &lib_id, Some(&probe), Some(&events)).await
+                    match scanner::scan_library_with_probe(
+                        &db,
+                        &paths,
+                        &lib_id,
+                        Some(&probe),
+                        Some(&events),
+                    )
+                    .await
                     {
-                        tracing::info!(
-                            library_id = %lib_id,
-                            processed = job.processed_files,
-                            "监听增量扫描完成"
-                        );
+                        Ok(job) => {
+                            if job.status == "stopped" {
+                                watcher.clear_pending(&lib_id);
+                            } else {
+                                watcher.clear_pending_before(&lib_id, scan_started_at);
+                            }
+                            tracing::info!(
+                                library_id = %lib_id,
+                                status = %job.status,
+                                processed = job.processed_files,
+                                "监听增量扫描完成"
+                            );
+                        }
+                        Err(_) => {
+                            watcher.clear_pending_before(&lib_id, scan_started_at);
+                        }
                     }
                 }
             }
@@ -183,6 +222,50 @@ fn resolve_path_with_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn is_relevant_event_kind(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_))
+            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+    )
+}
+
+fn is_watch_relevant_path(path: &Path, kind: &EventKind) -> bool {
+    if should_ignore_path(path) {
+        return false;
+    }
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        let lower = fname.to_ascii_lowercase();
+        if lower == ".plexmatch" || lower == ".plexignore" {
+            return true;
+        }
+        if fname.starts_with('.') {
+            return false;
+        }
+    }
+    if parser::has_video_extension(path) {
+        return true;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("nfo"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let is_dir_structural_event = matches!(
+        kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
+    if is_dir_structural_event && (path.is_dir() || (!path.exists() && path.extension().is_none())) {
+        return true;
+    }
+    false
+}
+
 fn should_ignore_path(path: &Path) -> bool {
     for comp in path.components() {
         let name = comp.as_os_str().to_string_lossy();
@@ -198,6 +281,7 @@ fn should_ignore_path(path: &Path) -> bool {
             || lower.ends_with(".tmp")
             || lower.ends_with(".crdownload")
             || lower.ends_with(".!qb")
+            || lower.ends_with(".aria2")
         {
             return true;
         }
@@ -267,5 +351,83 @@ mod tests {
         db.save_settings(&s).unwrap();
         let active_off = w.reload(&db).unwrap();
         assert_eq!(active_off, 0, "should not watch when both global and per-library watch are off");
+    }
+
+    #[test]
+    fn event_kind_filter_ignores_metadata_and_accepts_content_changes() {
+        use notify::event::{CreateKind, DataChange, MetadataKind, RemoveKind, RenameMode};
+
+        assert!(is_relevant_event_kind(&EventKind::Create(CreateKind::File)));
+        assert!(is_relevant_event_kind(&EventKind::Remove(RemoveKind::File)));
+        assert!(is_relevant_event_kind(&EventKind::Modify(ModifyKind::Data(
+            DataChange::Content
+        ))));
+        assert!(is_relevant_event_kind(&EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both
+        ))));
+        assert!(is_relevant_event_kind(&EventKind::Access(AccessKind::Close(
+            AccessMode::Write
+        ))));
+
+        assert!(!is_relevant_event_kind(&EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::Any)
+        )));
+        assert!(!is_relevant_event_kind(&EventKind::Modify(ModifyKind::Any)));
+        assert!(!is_relevant_event_kind(&EventKind::Modify(ModifyKind::Other)));
+        assert!(!is_relevant_event_kind(&EventKind::Access(AccessKind::Open(
+            AccessMode::Read
+        ))));
+        assert!(!is_relevant_event_kind(&EventKind::Access(AccessKind::Close(
+            AccessMode::Read
+        ))));
+        assert!(!is_relevant_event_kind(&EventKind::Any));
+        assert!(!is_relevant_event_kind(&EventKind::Other));
+    }
+
+    #[test]
+    fn path_filter_accepts_media_and_ignores_subtitles_and_temp_files() {
+        use notify::event::{CreateKind, DataChange, RemoveKind};
+        let create = EventKind::Create(CreateKind::File);
+        let remove = EventKind::Remove(RemoveKind::File);
+        let modify_data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+
+        assert!(is_watch_relevant_path(Path::new("/media/Show/S01E01.mkv"), &create));
+        assert!(is_watch_relevant_path(Path::new("/media/Show/deleted.mp4"), &remove));
+        assert!(is_watch_relevant_path(Path::new("/media/Show/tvshow.nfo"), &modify_data));
+        assert!(is_watch_relevant_path(Path::new("/media/Show/.plexmatch"), &create));
+        assert!(is_watch_relevant_path(Path::new("/media/Show/.plexignore"), &create));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let new_dir = tmp.path().join("Season 01");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        assert!(is_watch_relevant_path(&new_dir, &EventKind::Create(CreateKind::Folder)));
+        assert!(!is_watch_relevant_path(&new_dir, &modify_data));
+        assert!(is_watch_relevant_path(&tmp.path().join("RemovedSeason"), &remove));
+
+        assert!(!is_watch_relevant_path(Path::new("/media/Show/S01E01.zh.ass"), &create));
+        assert!(!is_watch_relevant_path(Path::new("/media/Show/S01E01.srt"), &create));
+        assert!(!is_watch_relevant_path(Path::new("/media/Show/poster.jpg"), &create));
+        assert!(!is_watch_relevant_path(Path::new("/media/Show/notes.txt"), &create));
+        assert!(!is_watch_relevant_path(Path::new("/media/Show/download.aria2"), &create));
+        assert!(!is_watch_relevant_path(Path::new("/media/Show/.hidden.mkv"), &create));
+        assert!(!is_watch_relevant_path(Path::new("/media/@Recycle/S01E01.mkv"), &create));
+    }
+
+    #[test]
+    fn clear_pending_before_preserves_newer_events() {
+        let w = LibraryWatcher::new(Duration::from_millis(20));
+        w.enqueue_library("lib-1");
+        let cutoff = Instant::now();
+        w.clear_pending_before("lib-1", cutoff);
+        assert!(w.pending.lock().unwrap().is_empty());
+
+        let old_cutoff = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        w.enqueue_library("lib-1");
+        w.clear_pending_before("lib-1", old_cutoff);
+        assert!(w.pending.lock().unwrap().contains_key("lib-1"));
+
+        w.clear_pending("lib-1");
+        assert!(w.pending.lock().unwrap().is_empty());
     }
 }
