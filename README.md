@@ -1,83 +1,83 @@
 # QnapMediaHub
 
-面向 **QNAP ARM64 NAS** 的轻量级影音数据源服务（Rust 全静态单二进制，零宿主机 glibc / OpenSSL 依赖，**纯 Direct Play 零转码**），同时兼容 **Infuse Direct Mode（Jellyfin / Emby 协议）** 与 **原生 Plex API（XML / JSON + WebSocket + GDM）**。
+A lightweight media data server for **QNAP ARM64 NAS** devices, compiled as a single statically linked Rust binary with zero host glibc / OpenSSL dependencies and **pure Direct Play (zero transcoding)**. It supports both **Infuse Direct Mode (Jellyfin / Emby protocol)** and the **native Plex API (XML / JSON + WebSocket + GDM)**.
 
-## 核心特性
+## Key Features
 
-- **轻量单二进制**：基于 Rust（`tokio` + `axum 0.8` + `rusqlite bundled` + `rustls`）编译，Release 体积约 `11 MB`，零宿主机动态库依赖，适配 2–4 GB 内存的 ARM64 QNAP NAS。
-- **纯 Direct Play 双协议互通**：异步 HTTP `206 Range` 原盘直连；同时兼容 Infuse Direct Mode（Jellyfin / Emby，挂载根路径、`/emby` 与 `/jellyfin` 前缀）与原生 Plex API（XML / JSON 协商 + WebSocket 实时事件 + 可选 GDM UDP `32414` 局域网发现），续播进度与已看状态全端实时互通。
-- **多源刮削与媒体管理**：支持本地 NFO、`.plexignore`、`.plexmatch`、Plex 默认刮削服务、TMDB API v3 及开箱即用零 Key 公开聚合源（IMDb Suggest + Wikidata / Wikipedia + Bangumi + TVMaze）；支持匹配修正（Fix Match）、演职员头像、合集 / 播放列表、回收站软删除、可选 `ffprobe` HDR / 杜比视界轨道探测，以及纯 Rust SRT / ASS → WebVTT 字幕转换。
-- **内嵌 Web 管理控制台**：通过 `rust-embed` 将深色工作台内嵌进单二进制（默认端口 `8620`，`/web` 直达），提供海报墙、HTML5 直连播放器、多用户与媒体库 ACL 隔离、实时日志 / 告警、Webhook、Butler 定时维护任务与 SQLite 热备份。
-- **大库稳定性与 QNAP 隔离**：SQLite WAL 读写池隔离 + FTS5 全文检索 + 缩略图缓存 LRU 容量上限；扫描器默认过滤 `.@__thumb`、`@Recycle`、`#recycle`、`@Recently-Snapshot` 等系统目录，所有缓存与临时文件统一收敛在 `${DATA_DIR}/tmp/`，绝不写入 QTS `/tmp` 内存盘。
+- **Lightweight single binary**: Built with Rust (`tokio` + `axum 0.8` + `rusqlite bundled` + `rustls`), producing an ~`11 MB` release binary with zero host shared-library dependencies, ideal for 2–4 GB RAM ARM64 QNAP NAS units.
+- **Pure Direct Play & dual-protocol sync**: Serves original media over asynchronous HTTP `206 Range` streaming. Supports Infuse Direct Mode (Jellyfin / Emby on root, `/emby`, and `/jellyfin` prefixes) and the native Plex API (XML / JSON negotiation + WebSocket events + optional GDM UDP `32414` LAN discovery), keeping playback progress and watched state synchronized across all clients.
+- **Multi-source scraping & media management**: Supports local NFO files, `.plexignore`, `.plexmatch`, the Plex default metadata agent, TMDB API v3, and zero-key public aggregation sources (IMDb Suggest + Wikidata / Wikipedia + Bangumi + TVMaze). Includes Fix Match, cast avatars, collections/playlists, soft-delete trash, optional `ffprobe` HDR / Dolby Vision track probing, and pure Rust SRT / ASS → WebVTT subtitle conversion.
+- **Embedded Web Admin Console**: Bundles a dark-mode console via `rust-embed` (default port `8620`, accessible at `/web`) featuring a poster wall, HTML5 direct player, multi-user library ACL isolation, live logs/alerts, webhooks, scheduled Butler maintenance tasks, and hot SQLite backups.
+- **Large-library stability & QNAP isolation**: Uses SQLite WAL read/write pool separation, FTS5 full-text search, and LRU-bounded thumbnail caching. The scanner filters out `.@__thumb`, `@Recycle`, `#recycle`, `@Recently-Snapshot`, and similar system folders by default, keeping all caches and temp files under `${DATA_DIR}/tmp/` instead of the QTS `/tmp` RAM disk.
 
-## 目录结构
+## Project Structure
 
 ```text
 qnap-media-hub/
-├── src/                    # Rust 服务端核心（api/、auth/、core/、db/、config.rs、lib.rs、main.rs、web.rs）
-├── web/                    # 内嵌 Web 管理控制台（rust-embed 编译进单二进制）
-├── tests/                  # 端到端集成测试（infuse_e2e.rs、plex_e2e.rs、scraper_e2e.rs、plex_scraper_e2e.rs、scale_stability_e2e.rs）
-├── qpkg/                   # QNAP ARM64 QDK v2 打包模板（qpkg.cfg、package_routines、shared/QnapMediaHub.sh、icons/）
-├── scripts/                # 容器化 ARM64 musl 编译打包脚本与图标生成脚本（Dockerfile.build、build-qpkg.sh、gen-icons.py）
-├── docs/                   # 架构设计、QPKG 发布、开发规范与需求专题文档
-├── AGENTS.md               # Agent 执行规范、研发红线与文档维护规范
-└── CHANGELOG.md            # 版本更新日志
+├── src/                    # Rust server core (api/, auth/, core/, db/, config.rs, lib.rs, main.rs, web.rs)
+├── web/                    # Embedded Web Admin Console (compiled into the binary via rust-embed)
+├── tests/                  # End-to-end integration tests (infuse_e2e.rs, plex_e2e.rs, scraper_e2e.rs, plex_scraper_e2e.rs, scale_stability_e2e.rs)
+├── qpkg/                   # QNAP ARM64 QDK v2 package template (qpkg.cfg, package_routines, shared/QnapMediaHub.sh, icons/)
+├── scripts/                # Containerized ARM64 musl build/packaging & icon scripts (Dockerfile.build, build-qpkg.sh, gen-icons.py)
+├── docs/                   # Architecture, QPKG release, dev guide, and requirement docs
+├── AGENTS.md               # Agent execution rules, engineering guardrails, and doc standards
+└── CHANGELOG.md            # Release changelog
 ```
 
-## 快速启动与验证
+## Quick Start & Verification
 
 ```bash
-# 1. 本机快速启动联调（macOS / Linux，默认端口 8620）
+# 1. Run locally for development (macOS / Linux, default port 8620)
 cargo run --release -- --data-dir ./data --port 8620
-# 或直接运行 Release 二进制：
+# Or execute the built release binary directly:
 ./target/release/qnap-media-hub --data-dir ./data --port 8620
 
-# 2. 运行单元测试与端到端集成测试
+# 2. Run unit and end-to-end integration tests
 cargo test
 
-# 3. 校验 Release 构建、前端 JS 语法与 QPKG Shell 脚本语法
+# 3. Verify release build, frontend JS syntax, and QPKG shell scripts
 cargo build --release
 node --check web/player.js web/js/*.js
 sh -n qpkg/shared/QnapMediaHub.sh && sh -n qpkg/package_routines && bash -n scripts/build-qpkg.sh
 
-# 4. 容器化交叉编译并构建 ARM64 .qpkg（需先启动 OrbStack / Docker）
+# 4. Cross-compile and package the ARM64 .qpkg in Docker (requires OrbStack / Docker)
 ./scripts/build-qpkg.sh
 ```
 
-> 默认管理员账号：`admin` / `admin123`（请登录后在 Web 控制台「系统设置」中及时修改）。
+> Default admin credentials: `admin` / `admin123` (please change the password under System Settings after first login).
 
-### 常用参数与环境变量
+### Common Options & Environment Variables
 
-| CLI 参数 | 环境变量 | 默认值 | 说明 |
+| CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--data-dir` | `QNAP_MEDIA_HUB_DATA_DIR` | `./data` | 持久化数据目录（数据库、缓存、日志、临时文件） |
-| `--host` | `QNAP_MEDIA_HUB_HOST` | `0.0.0.0` | HTTP 监听地址 |
-| `--port` | `QNAP_MEDIA_HUB_PORT` | `8620` | HTTP 监听端口 |
-| — | `QNAP_MEDIA_HUB_FFPROBE` | 自动发现 | 可选 `ffprobe` 可执行文件路径（未安装时平滑降级） |
-| — | `RUST_LOG` | `info` | 日志过滤级别（排障推荐 `info,tower_http=debug`） |
+| `--data-dir` | `QNAP_MEDIA_HUB_DATA_DIR` | `./data` | Persistent data directory (DB, cache, logs, temp files) |
+| `--host` | `QNAP_MEDIA_HUB_HOST` | `0.0.0.0` | HTTP bind host |
+| `--port` | `QNAP_MEDIA_HUB_PORT` | `8620` | HTTP listen port |
+| — | `QNAP_MEDIA_HUB_FFPROBE` | Auto-detect | Optional path to `ffprobe` (falls back gracefully if absent) |
+| — | `RUST_LOG` | `info` | Log filter (use `info,tower_http=debug` for debugging) |
 
-## QNAP ARM64 QPKG 安装速查
+## QNAP ARM64 QPKG Installation
 
-1. 在 QTS **App Center → 设置 → 常规** 中勾选 **「允许安装没有有效数字签名的应用程序」**。
-2. 手动上传构建产物 `dist/QnapMediaHub_1.0.0_arm_64.qpkg`，安装完成后自动启用并监听 `:8620`。
-3. 如需在共享目录直接查看日志与数据库，可自行创建 `/share/QnapMediaHubData`，启停脚本会自动 `mount --bind` 数据目录。
-4. 常用服务管理命令：`/etc/init.d/QnapMediaHub.sh {start|stop|restart|status}`（升级与重装不会删除 `${QPKG_DIR}/data/`）。
+1. In QTS **App Center → Settings → General**, enable **Allow installation of applications without a valid digital signature**.
+2. Manually upload `dist/QnapMediaHub_1.0.0_arm_64.qpkg`. Once installed, the service starts automatically on port `:8620`.
+3. Optionally create a `/share/QnapMediaHubData` shared folder to automatically `mount --bind` the data directory for convenient access to logs and backups.
+4. Manage the service via `/etc/init.d/QnapMediaHub.sh {start|stop|restart|status}` (upgrades and reinstalls never delete `${QPKG_DIR}/data/`).
 
-> 详尽打包、尾部校验与 SSH 排障步骤见 [QNAP QPKG 打包与发布](docs/architecture/qpkg-release.md)。
+> For full packaging, tail-checksum verification, and SSH troubleshooting details, see [QNAP QPKG Packaging & Release](docs/architecture/qpkg-release.md).
 
-## 客户端连接速查
+## Client Setup
 
-### Infuse（Jellyfin / Emby 协议）
-1. 在 Infuse 中选择 **添加文件 → 其他 → 添加 Jellyfin**（或 Emby，后端已同时兼容根路径、`/emby` 与 `/jellyfin` 前缀）。
-2. 填入 **地址** `http://<NAS或本机局域网IP>:8620`、**用户名** `admin`、**密码** `admin123`。
-3. 保持 **Direct Mode（直连模式）**，零转码播放并实时同步续播进度与已看状态。
+### Infuse (Jellyfin / Emby Protocol)
+1. In Infuse, go to **Add Files → Other → Add Jellyfin** (or Emby; the server serves root, `/emby`, and `/jellyfin` prefixes).
+2. Enter the server URL `http://<NAS-or-LAN-IP>:8620`, username `admin`, and password `admin123`.
+3. Keep **Direct Mode** enabled for zero-transcoding playback with real-time progress and watched-state sync.
 
-### Plex 兼容客户端（零云端）
-1. 登录 Web 控制台「用户与权限」或调用 `POST /api/plex/login` 生成本地 `X-Plex-Token`。
-2. 客户端指向 `http://<NAS或本机局域网IP>:8620` 并携带 `X-Plex-Token`（默认 XML，`Accept: application/json` 返回 JSON）。
-3. 播放进度与已看状态和 Jellyfin / Emby 及 Web 端实时互通；可在设置中按需开启 GDM（UDP `32414`）局域网发现。
+### Plex-Compatible Clients (No Cloud Required)
+1. Open the Web Admin Console under Users & Access, or call `POST /api/plex/login` to generate a local `X-Plex-Token`.
+2. Point the client to `http://<NAS-or-LAN-IP>:8620` with `X-Plex-Token` (returns XML by default, or JSON with `Accept: application/json`).
+3. Playback progress and watched state stay synchronized with Jellyfin / Emby and the Web player; optional GDM LAN discovery (UDP `32414`) can be enabled in settings.
 
-## 专题文档
+## Documentation
 
-- **架构与发布**：[系统架构设计](docs/architecture/system-architecture.md) · [QNAP QPKG 打包与发布](docs/architecture/qpkg-release.md)
-- **开发规范**：[AGENTS.md](AGENTS.md) · [开发规范与作业指南](docs/dev/dev-guide.md) · [CHANGELOG.md](CHANGELOG.md)
+- **Architecture & Release**: [System Architecture](docs/architecture/system-architecture.md) · [QNAP QPKG Packaging & Release](docs/architecture/qpkg-release.md)
+- **Engineering Standards**: [AGENTS.md](AGENTS.md) · [Development Guide](docs/dev/dev-guide.md) · [CHANGELOG.md](CHANGELOG.md)
