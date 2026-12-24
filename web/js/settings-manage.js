@@ -40,10 +40,9 @@
               </div>
               <div class="muted small" style="margin-top:4px">${(l.paths || []).map((p) => `<code>${escapeHtml(p)}</code>`).join(' ')}</div>
             </div>
-            <div class="actions">
+            <div class="actions lib-actions">
               <button class="btn primary small" data-scan-id="${escapeHtml(l.id)}">扫描</button>
               <button class="btn small" data-refmeta-id="${escapeHtml(l.id)}">刷新元数据</button>
-              <button class="btn small" data-analyze-id="${escapeHtml(l.id)}">分析轨道</button>
               <button class="btn small" data-trash-id="${escapeHtml(l.id)}">清空回收站</button>
               <button class="btn small" data-edit-id="${escapeHtml(l.id)}">编辑</button>
               <button class="btn danger small" data-del-id="${escapeHtml(l.id)}">删除</button>
@@ -69,14 +68,6 @@
         try {
           const r = await api(`/api/admin/libraries/${encodeURIComponent(b.dataset.refmetaId)}/refresh-metadata`, { method: 'POST' });
           toast(`已刷新 ${r.refreshed} 个未锁定条目元数据`);
-        } catch (e) { toast(e.message, false); }
-      };
-    });
-    root.querySelectorAll('[data-analyze-id]').forEach((b) => {
-      b.onclick = async () => {
-        try {
-          const r = await api(`/api/admin/libraries/${encodeURIComponent(b.dataset.analyzeId)}/analyze`, { method: 'POST' });
-          toast(`轨道分析完成：探测 ${r.probed} 个文件`);
         } catch (e) { toast(e.message, false); }
       };
     });
