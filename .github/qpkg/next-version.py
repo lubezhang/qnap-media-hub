@@ -27,6 +27,7 @@ SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 OVERRIDE_VER_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[.-][0-9A-Za-z._-]+)?)$")
 BREAKING_SUBJECT_RE = re.compile(r"^[a-zA-Z]+(?:\([^)]+\))?!:")
 FEAT_SUBJECT_RE = re.compile(r"^feat(?:\([^)]+\))?:")
+CONVENTIONAL_RE = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
 
 
 def detect_bump_from_commits(commits: list[tuple[str, str]]) -> str:
@@ -71,6 +72,144 @@ def find_latest_semver_tag(cwd: str) -> tuple[str, tuple[int, int, int]] | None:
     return (best[1], best[0])
 
 
+def find_previous_semver_tag(
+    cwd: str, exclude_tag: str = ""
+) -> tuple[str, tuple[int, int, int]] | None:
+    out = subprocess.check_output(["git", "tag", "--list"], cwd=cwd, text=True)
+    excl = exclude_tag.strip()
+    excl_match = SEMVER_TAG_RE.match(excl) if excl else None
+    excl_ver = (
+        (int(excl_match.group(1)), int(excl_match.group(2)), int(excl_match.group(3)))
+        if excl_match
+        else None
+    )
+    best: tuple[tuple[int, int, int], str] | None = None
+    for line in out.splitlines():
+        tag = line.strip()
+        m = SEMVER_TAG_RE.match(tag)
+        if not m:
+            continue
+        if excl and tag == excl:
+            continue
+        parsed = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if excl_ver is not None and parsed >= excl_ver:
+            continue
+        if best is None or parsed > best[0]:
+            best = (parsed, tag)
+    if best is None:
+        return None
+    return (best[1], best[0])
+
+
+def read_commit_entries(
+    cwd: str, prev_tag: str, max_initial: int = 20
+) -> list[tuple[str, str, str]]:
+    cmd = ["git", "log", "--no-merges", "--format=%h%x1f%s%x1f%b%x1e"]
+    if prev_tag:
+        cmd.insert(2, f"{prev_tag}..HEAD")
+    else:
+        cmd.extend(["-n", str(max_initial)])
+    out = subprocess.check_output(cmd, cwd=cwd, text=True)
+    entries: list[tuple[str, str, str]] = []
+    for record in out.split("\x1e"):
+        if not record.strip():
+            continue
+        parts = record.split("\x1f", 2)
+        sha = parts[0].strip() if len(parts) > 0 else ""
+        subj = parts[1].strip() if len(parts) > 1 else ""
+        body = parts[2].strip() if len(parts) > 2 else ""
+        if subj:
+            entries.append((sha, subj, body))
+    return entries
+
+
+def format_release_notes(
+    meta: dict[str, str],
+    commits: list[tuple[str, str, str]],
+    prev_tag: str,
+    repo: str,
+) -> str:
+    sections: dict[str, list[str]] = {
+        "breaking": [],
+        "feat": [],
+        "fix": [],
+        "perf_refactor": [],
+        "chore": [],
+        "other": [],
+    }
+    for sha, subject, body in commits:
+        m = CONVENTIONAL_RE.match(subject.strip())
+        body_text = body or ""
+        has_breaking_footer = (
+            "BREAKING CHANGE:" in body_text or "BREAKING-CHANGE:" in body_text
+        )
+        if m:
+            ctype = m.group(1).lower()
+            scope = (m.group(2) or "").strip()
+            bang = bool(m.group(3))
+            desc = m.group(4).strip()
+            line = (
+                f"- **{scope}**: {desc} (`{sha}`)"
+                if scope
+                else f"- {desc} (`{sha}`)"
+            )
+            if bang or has_breaking_footer:
+                sections["breaking"].append(line)
+            elif ctype == "feat":
+                sections["feat"].append(line)
+            elif ctype == "fix":
+                sections["fix"].append(line)
+            elif ctype in ("refactor", "perf"):
+                sections["perf_refactor"].append(line)
+            elif ctype in ("ci", "build", "docs", "chore", "test", "style"):
+                sections["chore"].append(line)
+            else:
+                sections["other"].append(line)
+        else:
+            line = f"- {subject.strip()} (`{sha}`)"
+            if has_breaking_footer:
+                sections["breaking"].append(line)
+            else:
+                sections["other"].append(line)
+
+    out: list[str] = ["## 更新内容 (What's Changed)", ""]
+    labeled = [
+        ("breaking", "### 重大变更 (Breaking Changes)"),
+        ("feat", "### 新功能 (Features)"),
+        ("fix", "### 问题修复 (Bug Fixes)"),
+        ("perf_refactor", "### 优化与重构 (Refactor & Performance)"),
+        ("chore", "### 构建与维护 (CI / Docs / Chore)"),
+        ("other", "### 其他变更 (Other Changes)"),
+    ]
+    has_any = False
+    for key, heading in labeled:
+        items = sections[key]
+        if not items:
+            continue
+        has_any = True
+        out.append(heading)
+        out.extend(items)
+        out.append("")
+    if not has_any:
+        out.append("- 例行维护与构建更新")
+        out.append("")
+
+    out.append("## 构建信息 (Build Info)")
+    out.append(f"- **Version**: `{meta['qpkg_ver']}` (bump: `{meta['bump']}`)")
+    out.append(f"- **Commit**: `{meta['short_sha']}`")
+    out.append("- **Checksum**: verify with `SHA256SUMS.txt`")
+    repo_clean = repo.strip().strip("/")
+    if prev_tag and repo_clean:
+        out.append(
+            f"- **Full Changelog**: https://github.com/{repo_clean}/compare/{prev_tag}...{meta['release_tag']}"
+        )
+    out.append("")
+    out.append(
+        "**QNAP QTS 安装提示**：在 App Center → 设置 → 常规 中开启 **允许在没有有效数字签名的情况下安装应用程序** 后再手动上传 `.qpkg`（应用内自动更新无需手动操作）。"
+    )
+    return "\n".join(out) + "\n"
+
+
 def read_commits_since(cwd: str, last_tag: str) -> list[tuple[str, str]]:
     out = subprocess.check_output(
         ["git", "log", f"{last_tag}..HEAD", "--format=%s%x1f%b%x1e"],
@@ -108,6 +247,8 @@ def compute_metadata(
             raise SystemExit(f"Invalid override version: {ov!r}")
         qpkg_ver = m.group(1)
         release_tag = f"v{qpkg_ver}"
+        prev = find_previous_semver_tag(cwd, exclude_tag=release_tag)
+        prev_tag = prev[0] if prev else ""
         publish = "true" if (event_name == "push" or input_publish) else "false"
         return {
             "qpkg_ver": qpkg_ver,
@@ -115,6 +256,7 @@ def compute_metadata(
             "release_name": f"QnapMediaHub {release_tag}",
             "bump": "override",
             "last_tag": "",
+            "prev_tag": prev_tag,
             "short_sha": short_sha,
             "should_publish": publish,
             "publish_release": publish,
@@ -123,12 +265,15 @@ def compute_metadata(
 
     if ref_type == "tag":
         qpkg_ver = ref_name.lstrip("vV")
+        prev = find_previous_semver_tag(cwd, exclude_tag=ref_name)
+        prev_tag = prev[0] if prev else ""
         return {
             "qpkg_ver": qpkg_ver,
             "release_tag": ref_name,
             "release_name": f"QnapMediaHub {ref_name}",
             "bump": "tag",
             "last_tag": ref_name,
+            "prev_tag": prev_tag,
             "short_sha": short_sha,
             "should_publish": "true",
             "publish_release": "true",
@@ -170,6 +315,7 @@ def compute_metadata(
         "release_name": f"QnapMediaHub {release_tag}",
         "bump": bump,
         "last_tag": last_tag,
+        "prev_tag": last_tag,
         "short_sha": short_sha,
         "should_publish": "true" if has_new_commits else "false",
         "publish_release": publish,
@@ -246,7 +392,30 @@ def run_self_test() -> None:
         m6 = compute_metadata(tmp, "push", "branch", "main", "", False)
         assert (m6["qpkg_ver"], m6["bump"]) == ("2.0.0", "major"), m6
 
-    print("next-version.py self-test: ALL 6 SCENARIOS PASSED")
+        # 7. Release notes categorization for branch push
+        git(tmp, "commit", "--allow-empty", "-m", "feat(scanner): live progress")
+        git(tmp, "commit", "--allow-empty", "-m", "fix(web): preserve log panel")
+        git(tmp, "commit", "--allow-empty", "-m", "refactor: simplify events")
+        m7 = compute_metadata(tmp, "push", "branch", "main", "", False)
+        entries7 = read_commit_entries(tmp, m7["prev_tag"])
+        notes7 = format_release_notes(m7, entries7, m7["prev_tag"], "owner/repo")
+        assert "### 重大变更 (Breaking Changes)" in notes7, notes7
+        assert "### 新功能 (Features)" in notes7, notes7
+        assert "### 问题修复 (Bug Fixes)" in notes7, notes7
+        assert "### 优化与重构 (Refactor & Performance)" in notes7, notes7
+        assert "live progress" in notes7 and "preserve log panel" in notes7, notes7
+        assert "https://github.com/owner/repo/compare/v1.1.0...v2.0.0" in notes7, notes7
+
+        # 8. Release notes for tag push exclude the current tag as prev_tag
+        git(tmp, "tag", "v2.0.0")
+        m8 = compute_metadata(tmp, "push", "tag", "v2.0.0", "", False)
+        assert m8["prev_tag"] == "v1.1.0", m8
+        entries8 = read_commit_entries(tmp, m8["prev_tag"])
+        notes8 = format_release_notes(m8, entries8, m8["prev_tag"], "owner/repo")
+        assert "### 新功能 (Features)" in notes8, notes8
+        assert "https://github.com/owner/repo/compare/v1.1.0...v2.0.0" in notes8, notes8
+
+    print("next-version.py self-test: ALL 8 SCENARIOS PASSED")
 
 
 def main() -> None:
@@ -258,20 +427,36 @@ def main() -> None:
     parser.add_argument("--override-version", default=os.environ.get("INPUT_VERSION", ""))
     parser.add_argument("--publish", default=os.environ.get("INPUT_PUBLISH", "false"))
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
+    parser.add_argument(
+        "--repo",
+        default=os.environ.get("GITHUB_REPOSITORY", "lubezhang/qnap-media-hub"),
+    )
+    parser.add_argument("--notes-output", default="")
     args = parser.parse_args()
 
     if args.self_test:
         run_self_test()
         return
 
+    cwd = os.getcwd()
     meta = compute_metadata(
-        cwd=os.getcwd(),
+        cwd=cwd,
         event_name=args.event_name,
         ref_type=args.ref_type,
         ref_name=args.ref_name,
         override_version=args.override_version,
         input_publish=args.publish.strip().lower() == "true",
     )
+
+    if args.notes_output:
+        notes_path = args.notes_output
+        parent = os.path.dirname(notes_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        entries = read_commit_entries(cwd, meta.get("prev_tag", ""))
+        notes_md = format_release_notes(meta, entries, meta.get("prev_tag", ""), args.repo)
+        with open(notes_path, "w", encoding="utf-8") as nf:
+            nf.write(notes_md)
 
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as f:

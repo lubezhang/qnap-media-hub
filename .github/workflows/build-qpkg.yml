@@ -77,6 +77,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.qpkg_version }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
+          REPO: ${{ github.repository }}
         run: |
           python3 .github/qpkg/next-version.py \
             --event-name "${EVENT_NAME}" \
@@ -84,7 +85,11 @@ jobs:
             --ref-name "${REF_NAME}" \
             --override-version "${INPUT_VERSION}" \
             --publish "${INPUT_PUBLISH}" \
+            --repo "${REPO}" \
+            --notes-output ".ci-release-notes.md" \
             --github-output "${GITHUB_OUTPUT}"
+          echo "----- Generated Release Notes -----"
+          cat .ci-release-notes.md
 
       - name: Prepare Cargo cache directories
         run: mkdir -p .ci-cache/cargo-registry .ci-cache/cargo-git .ci-cache/target
@@ -284,15 +289,8 @@ jobs:
           name: ${{ steps.meta.outputs.release_name }}
           prerelease: false
           make_latest: true
-          generate_release_notes: true
+          generate_release_notes: false
+          body_path: .ci-release-notes.md
           files: |
             release-dist/*.qpkg
             release-dist/SHA256SUMS.txt
-          body: |
-            Automated ARM64 QPKG build for **QnapMediaHub** (`arm_64` / `aarch64-unknown-linux-musl`).
-
-            - **Version**: `${{ steps.meta.outputs.qpkg_ver }}` (bump: `${{ steps.meta.outputs.bump }}`)
-            - **Commit**: `${{ steps.meta.outputs.short_sha }}`
-            - **Checksum**: verify with `SHA256SUMS.txt`
-
-            **QNAP QTS Installation Note**: In App Center → Settings → General, enable **Allow installation of applications without a valid digital signature** before uploading the `.qpkg`.

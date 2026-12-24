@@ -546,6 +546,42 @@
       failed: '失败',
     }[p] || p || '空闲');
 
+    const renderReleaseNotesHtml = (raw) => {
+      const fmtInline = (escaped) => escaped
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/(https:\/\/[^\s<)"']+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+      const lines = String(raw || '').replace(/\r\n/g, '\n').split('\n');
+      const out = [];
+      let inList = false;
+      const closeList = () => {
+        if (inList) { out.push('</ul>'); inList = false; }
+      };
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) {
+          closeList();
+          continue;
+        }
+        const headingMatch = line.match(/^#{2,4}\s+(.+)$/);
+        if (headingMatch) {
+          closeList();
+          out.push(`<div class="rn-heading">${fmtInline(escapeHtml(headingMatch[1]))}</div>`);
+          continue;
+        }
+        const itemMatch = line.match(/^[-*]\s+(.+)$/);
+        if (itemMatch) {
+          if (!inList) { out.push('<ul class="rn-list">'); inList = true; }
+          out.push(`<li>${fmtInline(escapeHtml(itemMatch[1]))}</li>`);
+          continue;
+        }
+        closeList();
+        out.push(`<p class="rn-p">${fmtInline(escapeHtml(line))}</p>`);
+      }
+      closeList();
+      return out.join('');
+    };
+
     const renderStatusCard = (data) => {
       const rel = data.latest_release;
       const isBusy = ['checking', 'downloading', 'verifying', 'backing_up'].includes(data.phase);
@@ -614,7 +650,7 @@
             return `
             <details id="upd-release-notes" ${notesOpen ? 'open' : ''} style="margin-top:8px">
               <summary class="small" style="cursor:pointer;color:var(--accent)">版本更新说明（Release Notes）</summary>
-              <pre style="white-space:pre-wrap;font-size:12px;line-height:1.5;margin-top:8px;padding:10px;border-radius:8px;background:rgba(0,0,0,0.25);max-height:240px;overflow:auto">${escapeHtml(rel.body)}</pre>
+              <div class="release-notes-box">${renderReleaseNotesHtml(rel.body)}</div>
             </details>`;
           })() : ''}
 
