@@ -202,9 +202,9 @@ jobs:
 
           rsvg-convert -w 64 -h 64 web/favicon.svg -o .ci-out/icon_64.png
           rsvg-convert -w 80 -h 80 web/favicon.svg -o .ci-out/icon_80.png
-          convert .ci-out/icon_64.png -alpha set -colors 128 GIF89:.ci-qpkg/icons/QnapMediaHub.gif
-          convert .ci-out/icon_80.png -alpha set -colors 128 GIF89:.ci-qpkg/icons/QnapMediaHub_80.gif
-          convert .ci-out/icon_64.png -alpha set -colorspace Gray -colors 128 GIF89:.ci-qpkg/icons/QnapMediaHub_gray.gif
+          convert .ci-out/icon_64.png -alpha on -colors 128 GIF:.ci-qpkg/icons/QnapMediaHub.gif
+          convert .ci-out/icon_80.png -alpha on -colors 128 GIF:.ci-qpkg/icons/QnapMediaHub_80.gif
+          convert .ci-out/icon_64.png -alpha on -modulate 100,0 -colors 128 GIF:.ci-qpkg/icons/QnapMediaHub_gray.gif
 
           python3 - <<'PY'
           import struct
