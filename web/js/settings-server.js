@@ -595,7 +595,7 @@
             </div>` : ''}
 
           <div class="kv-grid small" style="margin-bottom:12px">
-            <div><span class="muted">更新渠道</span><strong>${data.channel === 'stable' ? '正式发行版 (stable)' : '主分支滚动构建 (main-latest)'}</strong></div>
+            <div><span class="muted">更新渠道</span><strong>${data.channel === 'prerelease' ? '包含预发布版本 (All Releases)' : '正式版本 (Latest Releases)'}</strong></div>
             <div><span class="muted">GitHub 仓库</span><code>${escapeHtml(data.github_repo || 'lubezhang/qnap-media-hub')}</code></div>
             <div><span class="muted">上次检查时间</span><span>${escapeHtml(data.last_checked_at ? fmtTime(data.last_checked_at) : '尚未检查')}</span></div>
             <div><span class="muted">GitHub 最新版本</span><span>${rel ? `<code>v${escapeHtml(rel.version)}</code> (${escapeHtml(rel.tag_name)})` : '未知'}</span></div>
@@ -770,11 +770,11 @@
             <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="u-auto-inst" ${s.auto_update_install ? 'checked' : ''}> 开启</label></div>
           </div>
           <div class="setting-row">
-            <div class="setting-info"><strong>更新频道</strong><div class="muted small"><code>main</code> 跟随主分支滚动构建，<code>stable</code> 仅接收正式 <code>v*</code> 发行版</div></div>
+            <div class="setting-info"><strong>更新频道</strong><div class="muted small"><code>stable</code> 仅接收正式发行版（<code>/releases/latest</code>），<code>prerelease</code> 额外接收预发布构建</div></div>
             <div class="setting-control">
               <select id="u-channel">
-                <option value="main" ${s.update_channel !== 'stable' ? 'selected' : ''}>main（主分支滚动构建 main-latest）</option>
-                <option value="stable" ${s.update_channel === 'stable' ? 'selected' : ''}>stable（正式发行版）</option>
+                <option value="stable" ${s.update_channel !== 'prerelease' ? 'selected' : ''}>正式版本（Latest Releases，推荐）</option>
+                <option value="prerelease" ${s.update_channel === 'prerelease' ? 'selected' : ''}>包含预发布版本（All Releases）</option>
               </select>
             </div>
           </div>

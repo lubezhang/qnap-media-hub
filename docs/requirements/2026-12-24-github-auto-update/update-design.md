@@ -48,7 +48,7 @@
 | :--- | :--- | :--- |
 | `auto_update_enabled` | `true` | 定时从 GitHub Releases 自动检查更新 |
 | `auto_update_install` | `false` | 仅 QTS、Butler 维护窗口且无活跃播放会话时自动静默安装 |
-| `update_channel` | `main` | `main`（`main-latest` 滚动预发布）或 `stable`（正式发行版） |
+| `update_channel` | `stable` | `stable`（正式 Latest Release，推荐）或 `prerelease`（包含预发布版本） |
 | `update_github_repo` | `lubezhang/qnap-media-hub` | `owner/repo` |
 | `update_github_proxy` | `""` | 可选 GitHub 下载加速镜像前缀（同时复用系统 `http_proxy`） |
 | `update_check_interval_hours` | `24` | 自动检查间隔（`1..=168` 小时） |

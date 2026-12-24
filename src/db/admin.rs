@@ -128,8 +128,8 @@ impl Database {
             auto_update_enabled: get_bool(&mut map, "auto_update_enabled", d.auto_update_enabled),
             auto_update_install: get_bool(&mut map, "auto_update_install", d.auto_update_install),
             update_channel: match get_non_empty(&mut map, "update_channel", d.update_channel).as_str() {
-                "stable" => "stable".to_string(),
-                _ => "main".to_string(),
+                "prerelease" => "prerelease".to_string(),
+                _ => "stable".to_string(),
             },
             update_github_repo: get_non_empty(&mut map, "update_github_repo", d.update_github_repo),
             update_github_proxy: get_str(&mut map, "update_github_proxy", d.update_github_proxy),
@@ -206,10 +206,10 @@ impl Database {
             ("auto_update_install", b(s.auto_update_install).to_string()),
             (
                 "update_channel",
-                if s.update_channel == "stable" {
-                    "stable".to_string()
+                if s.update_channel == "prerelease" {
+                    "prerelease".to_string()
                 } else {
-                    "main".to_string()
+                    "stable".to_string()
                 },
             ),
             ("update_github_repo", s.update_github_repo.clone()),

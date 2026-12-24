@@ -55,12 +55,12 @@ fn build_mock_qpkg(size_body: usize) -> (Vec<u8>, String) {
 async fn mock_release_handler(State(ms): State<MockGhState>) -> impl IntoResponse {
     let base = ms.base_url.lock().unwrap().clone();
     axum::Json(json!({
-        "tag_name": "main-latest",
-        "name": "QnapMediaHub Main Build (9.9.9.1)",
-        "prerelease": true,
+        "tag_name": "v9.9.9",
+        "name": "QnapMediaHub v9.9.9",
+        "prerelease": false,
         "draft": false,
         "published_at": "2026-12-24T03:00:00Z",
-        "html_url": format!("{base}/releases/main-latest"),
+        "html_url": format!("{base}/releases/v9.9.9"),
         "body": "Mock release notes for updater e2e test",
         "assets": [
             {
@@ -111,7 +111,7 @@ async fn start_mock_github(
     };
     let router = Router::new()
         .route(
-            "/repos/{owner}/{repo}/releases/tags/main-latest",
+            "/repos/{owner}/{repo}/releases/latest",
             get(mock_release_handler),
         )
         .route("/download/{name}", get(mock_download_handler))
@@ -168,7 +168,7 @@ async fn create_regular_user_token(app: &Router, admin_tok: &str) -> String {
 
 #[tokio::test]
 async fn updater_check_download_verify_and_auth() {
-    let asset_name = "QnapMediaHub_9.9.9.1_arm_64.qpkg";
+    let asset_name = "QnapMediaHub_9.9.9_arm_64.qpkg";
     let (qpkg_bytes, sha) = build_mock_qpkg(4096);
     let sha_text = format!("{sha}  {asset_name}\n");
     let (mock_url, mock_task) =
@@ -212,7 +212,7 @@ async fn updater_check_download_verify_and_auth() {
     assert_eq!(resp.status(), StatusCode::OK);
     let val: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
     assert_eq!(val["update_available"], true);
-    assert_eq!(val["latest_release"]["version"], "9.9.9.1");
+    assert_eq!(val["latest_release"]["version"], "9.9.9");
     assert_eq!(val["latest_release"]["asset_name"], asset_name);
 
     // 3. 同步下载并执行 4 重校验
@@ -263,7 +263,7 @@ async fn updater_check_download_verify_and_auth() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let mut settings: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
-    settings["update_channel"] = json!("stable");
+    settings["update_channel"] = json!("prerelease");
     settings["auto_update_install"] = json!(true);
     settings["update_check_interval_hours"] = json!(12);
     settings["update_github_proxy"] = json!("https://mirror.example.com");
@@ -281,7 +281,7 @@ async fn updater_check_download_verify_and_auth() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let saved: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
-    assert_eq!(saved["update_channel"], "stable");
+    assert_eq!(saved["update_channel"], "prerelease");
     assert_eq!(saved["auto_update_install"], true);
     assert_eq!(saved["update_check_interval_hours"], 12);
     assert_eq!(saved["update_github_proxy"], "https://mirror.example.com");

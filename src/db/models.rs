@@ -671,7 +671,7 @@ pub struct AppSettings {
 }
 
 fn default_update_channel() -> String {
-    "main".to_string()
+    "stable".to_string()
 }
 
 fn default_update_github_repo() -> String {

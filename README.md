@@ -55,9 +55,9 @@ node --check web/player.js web/js/*.js
 
 ARM64 QNAP packages (`.qpkg`) are built entirely on GitHub Actions using native `ubuntu-24.04-arm` runners (no local Docker packaging scripts required):
 
-- **Push to `main`**: runs quality gates, statically compiles `aarch64-unknown-linux-musl`, generates QTS icons from `web/favicon.svg`, packages and verifies the `.qpkg` with QDK2, uploads a 30-day **Workflow Artifact**, and updates the rolling **`main-latest` pre-release** (pruning old assets so only the latest package remains).
+- **Push to `main`**: runs quality gates (including SemVer script self-tests), computes the next version starting from **`v1.0.0`** via Conventional Commits (breaking change → major, `feat:` → minor, other commits → patch), statically compiles `aarch64-unknown-linux-musl`, generates QTS icons from `web/favicon.svg`, packages and verifies the `.qpkg` with QDK2, uploads a 30-day **Workflow Artifact**, and publishes a formal **GitHub Release** (`Latest`, with auto-generated release notes and `SHA256SUMS.txt`).
 - **Push a `v*` tag**: builds with the clean tag version (e.g. `1.1.0`) and publishes a formal GitHub Release with auto-generated release notes.
-- **Manual trigger (`workflow_dispatch`)**: supports overriding `QPKG_VER` and optionally updating `main-latest`.
+- **Manual trigger (`workflow_dispatch`)**: supports overriding `QPKG_VER` and optionally publishing a GitHub Release.
 
 To install on QNAP QTS, enable **Allow installation of applications without a valid digital signature** in **App Center → Settings → General**, verify the download against `SHA256SUMS.txt`, and upload the `.qpkg` manually. Full CI design details: [GitHub QPKG CI Design](docs/requirements/2026-12-24-github-qpkg-ci/ci-design.md).
 

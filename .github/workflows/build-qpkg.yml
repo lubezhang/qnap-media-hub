@@ -14,7 +14,7 @@ on:
         default: ''
         type: string
       publish_release:
-        description: Also update main-latest pre-release
+        description: Also publish GitHub Release
         required: false
         default: false
         type: boolean
@@ -35,11 +35,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check JS and QPKG shell syntax
+      - name: Check JS, QPKG shell, and SemVer script
         run: |
           node --check web/player.js web/js/*.js
           sh -n .github/qpkg/shared/QnapMediaHub.sh
           sh -n .github/qpkg/package_routines
+          python3 .github/qpkg/next-version.py --self-test
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -65,6 +66,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Compute version and release metadata
         id: meta
@@ -72,53 +75,16 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          RUN_NUMBER: ${{ github.run_number }}
           INPUT_VERSION: ${{ inputs.qpkg_version }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
-          python3 - <<'PY'
-          import os, re, subprocess, tomllib
-
-          with open("Cargo.toml", "rb") as f:
-              base_ver = tomllib.load(f)["package"]["version"]
-
-          event = os.environ["EVENT_NAME"]
-          ref_type = os.environ["REF_TYPE"]
-          ref_name = os.environ["REF_NAME"]
-          run_number = os.environ["RUN_NUMBER"]
-          input_ver = os.environ.get("INPUT_VERSION", "").strip()
-          input_publish = os.environ.get("INPUT_PUBLISH", "false").lower() == "true"
-
-          if input_ver and not re.fullmatch(r"[0-9A-Za-z._-]+", input_ver):
-              raise SystemExit(f"Invalid qpkg_version: {input_ver!r}")
-
-          short_sha = subprocess.check_output(
-              ["git", "rev-parse", "--short", "HEAD"], text=True
-          ).strip()
-
-          if ref_type == "tag":
-              qpkg_ver = input_ver or ref_name.lstrip("v")
-              release_tag = ref_name
-              release_name = f"QnapMediaHub {ref_name}"
-              is_prerelease = "false"
-              publish_release = "true"
-          else:
-              qpkg_ver = input_ver or f"{base_ver}.{run_number}"
-              release_tag = "main-latest"
-              release_name = f"QnapMediaHub Main Build ({qpkg_ver})"
-              is_prerelease = "true"
-              publish_release = "true" if (event == "push" and ref_name == "main") or input_publish else "false"
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"base_ver={base_ver}\n")
-              out.write(f"qpkg_ver={qpkg_ver}\n")
-              out.write(f"release_tag={release_tag}\n")
-              out.write(f"release_name={release_name}\n")
-              out.write(f"is_prerelease={is_prerelease}\n")
-              out.write(f"publish_release={publish_release}\n")
-              out.write(f"short_sha={short_sha}\n")
-          print(f"qpkg_ver={qpkg_ver}, release_tag={release_tag}, publish_release={publish_release}, short_sha={short_sha}")
-          PY
+          python3 .github/qpkg/next-version.py \
+            --event-name "${EVENT_NAME}" \
+            --ref-type "${REF_TYPE}" \
+            --ref-name "${REF_NAME}" \
+            --override-version "${INPUT_VERSION}" \
+            --publish "${INPUT_PUBLISH}" \
+            --github-output "${GITHUB_OUTPUT}"
 
       - name: Prepare Cargo cache directories
         run: mkdir -p .ci-cache/cargo-registry .ci-cache/cargo-git .ci-cache/target
@@ -269,6 +235,7 @@ jobs:
 
           (
             cd release-dist
+            rm -f *.qpkg.md5
             sha256sum *.qpkg > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
@@ -283,6 +250,8 @@ jobs:
             echo "| Field | Value |"
             echo "| :--- | :--- |"
             echo "| Version | \`${QPKG_VER}\` |"
+            echo "| Release Tag | \`${{ steps.meta.outputs.release_tag }}\` |"
+            echo "| Bump | \`${{ steps.meta.outputs.bump }}\` |"
             echo "| Commit | \`${SHORT_SHA}\` |"
             echo "| Artifact | \`${QPKG_NAME}\` (${QPKG_SIZE}) |"
             echo "| SHA-256 | \`${QPKG_SHA}\` |"
@@ -296,21 +265,15 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Prune old assets on rolling main-latest pre-release
-        if: steps.meta.outputs.publish_release == 'true' && steps.meta.outputs.release_tag == 'main-latest'
+      - name: Clean up legacy main-latest pre-release
+        if: steps.meta.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           if gh release view main-latest --repo "${REPO}" >/dev/null 2>&1; then
-            ASSETS="$(gh release view main-latest --repo "${REPO}" --json assets --jq '.assets[].name')"
-            if [ -n "${ASSETS}" ]; then
-              echo "${ASSETS}" | while IFS= read -r asset; do
-                [ -z "${asset}" ] && continue
-                echo "Deleting old asset: ${asset}"
-                gh release delete-asset main-latest "${asset}" --repo "${REPO}" --yes
-              done
-            fi
+            echo "Removing legacy main-latest pre-release and tag..."
+            gh release delete main-latest --repo "${REPO}" --cleanup-tag --yes || true
           fi
 
       - name: Publish GitHub Release
@@ -319,13 +282,16 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.release_tag }}
           name: ${{ steps.meta.outputs.release_name }}
-          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
-          generate_release_notes: ${{ steps.meta.outputs.is_prerelease == 'false' }}
-          files: release-dist/*
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            release-dist/*.qpkg
+            release-dist/SHA256SUMS.txt
           body: |
             Automated ARM64 QPKG build for **QnapMediaHub** (`arm_64` / `aarch64-unknown-linux-musl`).
 
-            - **Version**: `${{ steps.meta.outputs.qpkg_ver }}`
+            - **Version**: `${{ steps.meta.outputs.qpkg_ver }}` (bump: `${{ steps.meta.outputs.bump }}`)
             - **Commit**: `${{ steps.meta.outputs.short_sha }}`
             - **Checksum**: verify with `SHA256SUMS.txt`
 

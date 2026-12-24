@@ -191,10 +191,10 @@ pub fn is_valid_github_repo(repo: &str) -> bool {
 }
 
 pub fn normalize_channel(channel: &str) -> &'static str {
-    if channel.trim().eq_ignore_ascii_case("stable") {
-        "stable"
+    if channel.trim().eq_ignore_ascii_case("prerelease") {
+        "prerelease"
     } else {
-        "main"
+        "stable"
     }
 }
 
@@ -751,10 +751,10 @@ impl UpdaterManager {
                 Ok(self.get_status(db, paths))
             }
             Ok(None) => {
-                let msg = if channel == "stable" {
-                    "尚未找到包含 ARM64 .qpkg 的正式版本 Release".to_string()
+                let msg = if channel == "prerelease" {
+                    "尚未找到包含 ARM64 .qpkg 的 Release 版本".to_string()
                 } else {
-                    "尚未找到包含 ARM64 .qpkg 的主分支构建包".to_string()
+                    "尚未找到包含 ARM64 .qpkg 的正式版本 Release".to_string()
                 };
                 self.update_runtime(|rt| {
                     if !self.busy.load(AtomicOrdering::SeqCst) {
@@ -800,42 +800,22 @@ impl UpdaterManager {
             let resp = send_get(url)
                 .await
                 .map_err(|e| format!("请求 GitHub API 失败: {e}"))?;
-            if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            if !resp.status().is_success() {
+            if resp.status().is_success() {
+                let rel: GhRelease = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析 GitHub Release 失败: {e}"))?;
+                if !rel.draft && !rel.prerelease {
+                    if let Some(info) = release_to_info(rel) {
+                        return Ok(Some(info));
+                    }
+                }
+            } else if resp.status() != reqwest::StatusCode::NOT_FOUND {
                 return Err(format!("GitHub API 返回 HTTP {}", resp.status()));
             }
-            let rel: GhRelease = resp
-                .json()
-                .await
-                .map_err(|e| format!("解析 GitHub Release 失败: {e}"))?;
-            if rel.draft {
-                return Ok(None);
-            }
-            return Ok(release_to_info(rel));
         }
 
-        // main 渠道优先读取滚动预发布 tag: main-latest
-        let tag_url = format!("{api_base}/repos/{repo}/releases/tags/main-latest");
-        let resp = send_get(tag_url)
-            .await
-            .map_err(|e| format!("请求 GitHub API 失败: {e}"))?;
-        if resp.status().is_success() {
-            let rel: GhRelease = resp
-                .json()
-                .await
-                .map_err(|e| format!("解析 main-latest Release 失败: {e}"))?;
-            if !rel.draft {
-                if let Some(info) = release_to_info(rel) {
-                    return Ok(Some(info));
-                }
-            }
-        } else if resp.status() != reqwest::StatusCode::NOT_FOUND {
-            return Err(format!("GitHub API 返回 HTTP {}", resp.status()));
-        }
-
-        // 回退读取最近 Release 列表
+        // 回退读取最近 Release 列表（stable 过滤掉 prerelease，prerelease 全部包含）
         let list_url = format!("{api_base}/repos/{repo}/releases?per_page=10");
         let resp = send_get(list_url)
             .await
@@ -852,6 +832,9 @@ impl UpdaterManager {
             .map_err(|e| format!("解析 GitHub Releases 列表失败: {e}"))?;
         for rel in releases {
             if rel.draft {
+                continue;
+            }
+            if channel == "stable" && rel.prerelease {
                 continue;
             }
             if let Some(info) = release_to_info(rel) {
