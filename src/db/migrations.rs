@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::db::now_iso;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 8;
+pub const LATEST_SCHEMA_VERSION: i32 = 9;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -56,6 +56,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 8 {
         migrate_v8(conn)?;
+    }
+    if current_version < 9 {
+        migrate_v9(conn)?;
     }
     Ok(())
 }
@@ -492,6 +495,33 @@ END;
 
     tx.commit()
         .map_err(|e| format!("提交 v8 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+/// v9：补齐继续观看与父级子集遍历覆盖索引，消除全表扫描与临时排序。
+fn migrate_v9(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("开启 v9 迁移事务失败: {e}"))?;
+
+    tx.execute_batch(
+        r#"
+CREATE INDEX IF NOT EXISTS idx_user_item_data_resume_pos
+    ON user_item_data(user_id, position_ticks, last_played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_items_parent_type_idx
+    ON media_items(parent_id, trashed_at, item_type, season_number, episode_number);
+"#,
+    )
+    .map_err(|e| format!("执行 v9 覆盖索引迁移失败: {e}"))?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v9 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v9 迁移事务失败: {e}"))?;
     Ok(())
 }
 

@@ -217,7 +217,7 @@ ${DATA_DIR}/
 └── qnap-media-hub.pid        # 进程 PID 文件
 ```
 
-### 5.2 SQLite PRAGMA 与核心表（Schema v8）
+### 5.2 SQLite PRAGMA 与核心表（Schema v9）
 
 ```sql
 PRAGMA page_size = 4096;
@@ -225,13 +225,14 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
-PRAGMA cache_size = -16000;            -- 写连接 16MB 页缓存（另有 4 连接只读池各 8MB）
+PRAGMA cache_size = -32000;            -- 写连接 32MB 页缓存（另有 4 连接只读池各 16MB）
+PRAGMA mmap_size = 134217728;          -- 128MB 内存映射降低 HDD 随机页读
 PRAGMA temp_store = MEMORY;
 PRAGMA journal_size_limit = 67108864;  -- 限制 WAL 体积 64MB
 PRAGMA wal_autocheckpoint = 1000;
 ```
 
-核心表（Schema v8，源码见 [schema.rs](../../src/db/schema.rs) 与 [migrations.rs](../../src/db/migrations.rs)）：`users`、`user_library_permissions`、`user_preferences`、`access_tokens`、`libraries`、`media_items`、`media_items_fts`（FTS5 trigram，按 `rowid` 定位更新）、`media_files`、`media_streams`、`external_subtitles`、`user_media_stream_prefs`、`user_item_data`、`collections`、`collection_items`、`playlists`、`playlist_items`、`playback_history`、`webhooks`、`alerts_log`、`settings`、`scan_jobs`、`schema_migrations`。
+核心表（Schema v9，源码见 [schema.rs](../../src/db/schema.rs) 与 [migrations.rs](../../src/db/migrations.rs)）：`users`、`user_library_permissions`、`user_preferences`、`access_tokens`、`libraries`、`media_items`、`media_items_fts`（FTS5 trigram，按 `rowid` 定位更新）、`media_files`、`media_streams`、`external_subtitles`、`user_media_stream_prefs`、`user_item_data`、`collections`、`collection_items`、`playlists`、`playlist_items`、`playback_history`、`webhooks`、`alerts_log`、`settings`、`scan_jobs`、`schema_migrations`。v9 新增 `idx_user_item_data_resume_pos` 与 `idx_media_items_parent_type_idx` 覆盖索引，并引入 `settings` / `machine_id` / `genres` / `library_id` 进程内缓存；HTTP 层挂载 `CompressionLayer` gzip 压缩（跳过音视频/图片/二进制流），Jellyfin 与 Plex 共用原子写盘 + mtime/size 指纹缩略图缓存。
 
 ---
 

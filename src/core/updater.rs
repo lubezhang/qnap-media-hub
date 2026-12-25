@@ -881,12 +881,13 @@ impl UpdaterManager {
                         );
                     }
                 } else {
-                    append_updater_log(
-                        paths,
-                        &format!(
-                            "Checked updates ({repo}, channel={channel}): up to date (current {cur}, latest {})",
-                            info.version
-                        ),
+                    // 自动检查且已是最新时仅记 debug 日志，避免每日唤醒 QNAP 机械硬盘写 updater.log
+                    tracing::debug!(
+                        repo = %repo,
+                        channel = %channel,
+                        current = %cur,
+                        latest = %info.version,
+                        "检查更新：已是最新版本"
                     );
                 }
                 Ok(self.get_status(db, paths))

@@ -37,15 +37,17 @@ pub struct LoginRateLimiter {
 impl LoginRateLimiter {
     const WINDOW: Duration = Duration::from_secs(600);
     const MAX_FAILURES: u32 = 15;
+    const MAX_ENTRIES: usize = 4096;
 
     pub fn is_blocked(&self, key: &str) -> bool {
         let Ok(mut map) = self.inner.lock() else {
             return false;
         };
         let now = Instant::now();
-        if let Some((cnt, first_at)) = map.get(key).copied() {
+        let key_norm = key.to_ascii_lowercase();
+        if let Some((cnt, first_at)) = map.get(&key_norm).copied() {
             if now.duration_since(first_at) >= Self::WINDOW {
-                map.remove(key);
+                map.remove(&key_norm);
                 return false;
             }
             return cnt >= Self::MAX_FAILURES;
@@ -61,7 +63,18 @@ impl LoginRateLimiter {
         if map.len() > 2048 {
             map.retain(|_, (_, first_at)| now.duration_since(*first_at) < Self::WINDOW);
         }
-        let entry = map.entry(key.to_ascii_lowercase()).or_insert((0, now));
+        let key_norm = key.to_ascii_lowercase();
+        if map.len() >= Self::MAX_ENTRIES && !map.contains_key(&key_norm) {
+            let mut entries: Vec<(String, Instant)> = map
+                .iter()
+                .map(|(k, (_, t))| (k.clone(), *t))
+                .collect();
+            entries.sort_by_key(|(_, t)| *t);
+            for (k, _) in entries.into_iter().take(Self::MAX_ENTRIES / 2) {
+                map.remove(&k);
+            }
+        }
+        let entry = map.entry(key_norm).or_insert((0, now));
         if now.duration_since(entry.1) >= Self::WINDOW {
             *entry = (1, now);
         } else {

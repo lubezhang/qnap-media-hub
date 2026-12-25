@@ -1,13 +1,53 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::db::{AppSettings, ImagePaths, PersonEntry};
+
+fn tmdb_api_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
+
+fn dead_avatar_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const DEAD_AVATAR_TTL: Duration = Duration::from_secs(6 * 3600);
+
+fn is_avatar_dead(url: &str) -> bool {
+    let Ok(mut map) = dead_avatar_cache().lock() else {
+        return false;
+    };
+    if let Some(&t) = map.get(url) {
+        if t.elapsed() < DEAD_AVATAR_TTL {
+            return true;
+        }
+        map.remove(url);
+    }
+    false
+}
+
+fn mark_avatar_dead(url: String) {
+    if let Ok(mut map) = dead_avatar_cache().lock() {
+        if map.len() >= 512 {
+            map.retain(|_, t| t.elapsed() < DEAD_AVATAR_TTL);
+        }
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(url, Instant::now());
+    }
+}
 
 const POSTER_SCORE_RATIO: f64 = 0.3;
 const BACKDROP_SCORE_RATIO: f64 = 0.3;
@@ -255,13 +295,35 @@ impl TmdbClient {
         q.push(("api_key", self.api_key.as_str()));
         q.extend_from_slice(params);
 
-        self.http
+        let _permit = tmdb_api_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| "TMDB 并发信号量已关闭".to_string())?;
+        let mut resp = self
+            .http
             .get(&url)
             .query(&q)
             .send()
             .await
-            .map_err(|e| format!("{err_prefix}: {e}"))?
-            .error_for_status()
+            .map_err(|e| format!("{err_prefix}: {e}"))?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait_secs = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(2)
+                .clamp(1, 10);
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            resp = self
+                .http
+                .get(&url)
+                .query(&q)
+                .send()
+                .await
+                .map_err(|e| format!("{err_prefix}: {e}"))?;
+        }
+        resp.error_for_status()
             .map_err(|e| format!("TMDB HTTP 错误: {e}"))?
             .json::<T>()
             .await
@@ -1018,6 +1080,9 @@ impl TmdbClient {
             } else {
                 raw
             };
+            if is_avatar_dead(&dl_url) {
+                return (idx, None);
+            }
             let allowed_custom =
                 crate::core::net_guard::url_matches_allowed_host(&dl_url, &self.image_base);
             if !allowed_custom
@@ -1031,6 +1096,11 @@ impl TmdbClient {
                 return (idx, None);
             };
             if !resp.status().is_success() {
+                if resp.status() == reqwest::StatusCode::NOT_FOUND
+                    || resp.status() == reqwest::StatusCode::GONE
+                {
+                    mark_avatar_dead(dl_url);
+                }
                 return (idx, None);
             }
             let Ok(bytes) = crate::core::net_guard::read_response_bytes_limited(resp, 8 * 1024 * 1024).await else {

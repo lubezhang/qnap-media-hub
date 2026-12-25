@@ -9,11 +9,11 @@ mod playback;
 pub mod schema;
 mod users;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, Row, Transaction};
@@ -78,7 +78,8 @@ impl ReadPool {
             conn.execute_batch(
                 "PRAGMA query_only = ON;
                  PRAGMA busy_timeout = 5000;
-                 PRAGMA cache_size = -8000;
+                 PRAGMA cache_size = -16000;
+                 PRAGMA mmap_size = 134217728;
                  PRAGMA temp_store = MEMORY;",
             )
             .ok()?;
@@ -108,6 +109,12 @@ impl ReadPool {
                 .map_err(|_| "只读数据库条件变量异常".to_string())?;
         }
     }
+
+    fn close_all(&self) {
+        if let Ok(mut q) = self.idle.lock() {
+            q.clear();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -115,6 +122,10 @@ pub struct Database {
     write_conn: Arc<Mutex<Connection>>,
     read_pool: Option<Arc<ReadPool>>,
     pub(crate) token_touch_cache: Arc<Mutex<HashMap<String, Instant>>>,
+    pub(crate) settings_cache: Arc<RwLock<Option<AppSettings>>>,
+    pub(crate) machine_id_cache: Arc<RwLock<Option<String>>>,
+    pub(crate) genres_cache: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    pub(crate) library_id_cache: Arc<RwLock<Option<HashSet<String>>>>,
 }
 
 pub fn now_iso() -> String {
@@ -141,7 +152,8 @@ impl Database {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
-             PRAGMA cache_size = -16000;
+             PRAGMA cache_size = -32000;
+             PRAGMA mmap_size = 134217728;
              PRAGMA temp_store = MEMORY;
              PRAGMA journal_size_limit = 67108864;
              PRAGMA wal_autocheckpoint = 1000;",
@@ -170,6 +182,10 @@ impl Database {
             write_conn: Arc::new(Mutex::new(conn)),
             read_pool,
             token_touch_cache: Arc::new(Mutex::new(HashMap::new())),
+            settings_cache: Arc::new(RwLock::new(None)),
+            machine_id_cache: Arc::new(RwLock::new(None)),
+            genres_cache: Arc::new(RwLock::new(HashMap::new())),
+            library_id_cache: Arc::new(RwLock::new(None)),
         };
         db.ensure_default_admin()?;
         Ok(db)
@@ -215,9 +231,78 @@ impl Database {
             .map_err(|e| format!("执行 PRAGMA optimize 失败: {e}"))
     }
 
+    pub(crate) fn invalidate_genres_cache(&self) {
+        if let Ok(mut g) = self.genres_cache.write() {
+            g.clear();
+        }
+    }
+
+    pub(crate) fn invalidate_library_id_cache(&self) {
+        if let Ok(mut g) = self.library_id_cache.write() {
+            *g = None;
+        }
+    }
+
+    pub fn is_library_id(&self, id: &str) -> bool {
+        if let Ok(g) = self.library_id_cache.read() {
+            if let Some(ref set) = *g {
+                return set.contains(id);
+            }
+        }
+        let Ok(libs) = self.list_libraries() else {
+            return false;
+        };
+        let set: HashSet<String> = libs.into_iter().map(|l| l.id).collect();
+        let hit = set.contains(id);
+        if let Ok(mut g) = self.library_id_cache.write() {
+            *g = Some(set);
+        }
+        hit
+    }
+
+    pub fn close_read_pool(&self) {
+        if let Some(ref pool) = self.read_pool {
+            pool.close_all();
+        }
+    }
+
     pub fn checkpoint(&self) {
-        if let Ok(conn) = self.write_lock() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let Ok(conn) = self.write_lock() else {
+            return;
+        };
+        for attempt in 1..=3 {
+            match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                Ok((busy, log_frames, checkpointed)) => {
+                    if busy == 0 {
+                        tracing::info!(
+                            attempt,
+                            log_frames,
+                            checkpointed,
+                            "SQLite WAL checkpoint(TRUNCATE) 完成"
+                        );
+                        return;
+                    }
+                    tracing::warn!(
+                        attempt,
+                        busy,
+                        log_frames,
+                        checkpointed,
+                        "SQLite WAL checkpoint 仍有活跃读快照，稍后重试"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(attempt, error = %e, "SQLite WAL checkpoint 执行失败");
+                }
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 

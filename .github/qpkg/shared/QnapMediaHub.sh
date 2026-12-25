@@ -123,10 +123,25 @@ case "$1" in
     /bin/mkdir -p "$DATA_DIR/db/backups" "$DATA_DIR/cache/images" "$LOG_DIR" "$TMP_DIR"
     LOCK_DIR="${DATA_DIR}/.start.lock"
     if ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
-      log_err "Another start operation is already in progress."
-      exit 1
+      LOCK_PID=""
+      [ -f "${LOCK_DIR}/pid" ] && LOCK_PID="$(tr -dc '0-9' < "${LOCK_DIR}/pid" 2>/dev/null || true)"
+      LOCK_STALE=0
+      if [ -n "$LOCK_PID" ] && ! kill -0 "$LOCK_PID" 2>/dev/null; then
+        LOCK_STALE=1
+      elif [ -z "$LOCK_PID" ] && [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null || true)" ]; then
+        LOCK_STALE=1
+      fi
+      if [ "$LOCK_STALE" = "1" ]; then
+        log_info "Cleaning up stale start lock directory."
+        /bin/rm -rf "$LOCK_DIR" 2>/dev/null || true
+      fi
+      if ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
+        log_err "Another start operation is already in progress."
+        exit 1
+      fi
     fi
-    trap '/bin/rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+    echo "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
+    trap '/bin/rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
     if [ -f "$BOOT_LOG" ]; then
       SIZE=$(wc -c < "$BOOT_LOG" 2>/dev/null | tr -dc '0-9')
       if [ -n "$SIZE" ] && [ "$SIZE" -gt 10485760 ]; then
@@ -141,6 +156,9 @@ case "$1" in
     export TMPDIR="$TMP_DIR"
     export PATH="${QPKG_DIR}/bin:${PATH}"
     export RUST_LOG="${RUST_LOG:-info}"
+    export TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-4}"
+    export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+    export QNAP_MEDIA_HUB_DISABLE_STDOUT_LOG="1"
 
     if [ -x /sbin/getsysinfo ]; then
       export QNAP_MEDIA_HUB_DEVICE_MODEL="$(/sbin/getsysinfo model 2>/dev/null || true)"

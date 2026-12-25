@@ -243,17 +243,20 @@ pub async fn get_media_detail(
         .db
         .list_media_files_for_item(&item.id)
         .unwrap_or_default();
-    let mut files_out = Vec::new();
+    let file_ids: Vec<&str> = files_raw.iter().map(|f| f.id.as_str()).collect();
+    let streams_map = state.db.batch_list_streams(&file_ids).unwrap_or_default();
+    let subs_map = state.db.batch_list_subtitles(&file_ids).unwrap_or_default();
+    let prefs_map = state
+        .db
+        .batch_get_stream_prefs(&user.id, &file_ids)
+        .unwrap_or_default();
+    let mut files_out = Vec::with_capacity(files_raw.len());
     for f in files_raw {
-        let streams = state.db.list_streams_for_file(&f.id).unwrap_or_default();
-        let subs = state.db.list_subtitles_for_file(&f.id).unwrap_or_default();
+        let streams = streams_map.get(&f.id).cloned().unwrap_or_default();
+        let subs = subs_map.get(&f.id).cloned().unwrap_or_default();
         let chapters: Vec<ChapterEntry> =
             serde_json::from_str(&f.chapters_json).unwrap_or_default();
-        let pref = state
-            .db
-            .get_stream_pref(&user.id, &f.id)
-            .ok()
-            .flatten();
+        let pref = prefs_map.get(&f.id);
         let file_exists = Path::new(&f.path).is_file();
         files_out.push(json!({
             "id": f.id,
@@ -270,8 +273,8 @@ pub async fn get_media_detail(
             "height": f.height,
             "probed_at": f.probed_at,
             "file_exists": file_exists,
-            "selected_audio_stream_index": pref.as_ref().and_then(|p| p.audio_stream_index),
-            "selected_subtitle_stream_key": pref.as_ref().and_then(|p| p.subtitle_stream_key.clone()),
+            "selected_audio_stream_index": pref.and_then(|p| p.audio_stream_index),
+            "selected_subtitle_stream_key": pref.and_then(|p| p.subtitle_stream_key.clone()),
             "streams": streams,
             "subtitles": subs,
             "chapters": chapters
@@ -306,18 +309,26 @@ pub async fn get_media_detail(
         };
         let (seasons, _) = state.db.query_items(&user.id, &sq).unwrap_or_default();
         let season_values = enrich_items_full_batch(&state, &user.id, &seasons);
+        // 一次性拉取全剧集并按 parent_id 分组，消除每季循环查库 N+1
+        let eq_all = crate::db::ItemQuery {
+            series_id: Some(item.id.clone()),
+            item_types: vec!["Episode".to_string()],
+            sort_by: Some("IndexNumber".to_string()),
+            sort_desc: ep_sort_desc,
+            limit: 500,
+            ..Default::default()
+        };
+        let (all_eps, _) = state.db.query_items(&user.id, &eq_all).unwrap_or_default();
+        let all_ep_values = enrich_items_full_batch(&state, &user.id, &all_eps);
+        let mut eps_by_parent: std::collections::HashMap<String, Vec<Value>> =
+            std::collections::HashMap::new();
+        for (ep, ev) in all_eps.into_iter().zip(all_ep_values) {
+            if let Some(pid) = ep.parent_id {
+                eps_by_parent.entry(pid).or_default().push(ev);
+            }
+        }
         for (s, sv) in seasons.into_iter().zip(season_values) {
-            let eq = crate::db::ItemQuery {
-                series_id: Some(item.id.clone()),
-                parent_id: Some(s.id.clone()),
-                item_types: vec!["Episode".to_string()],
-                sort_by: Some("IndexNumber".to_string()),
-                sort_desc: ep_sort_desc,
-                limit: 500,
-                ..Default::default()
-            };
-            let (eps, _) = state.db.query_items(&user.id, &eq).unwrap_or_default();
-            let ep_values = enrich_items_full_batch(&state, &user.id, &eps);
+            let ep_values = eps_by_parent.remove(&s.id).unwrap_or_default();
             let mut unwatched = 0i64;
             for ev in &ep_values {
                 let played = ev

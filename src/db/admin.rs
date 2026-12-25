@@ -10,6 +10,30 @@ use crate::db::{
 
 impl Database {
     pub fn get_or_create_machine_id(&self) -> String {
+        if let Ok(g) = self.machine_id_cache.read() {
+            if let Some(ref cached) = *g {
+                return cached.clone();
+            }
+        }
+        if let Ok(conn) = self.read_lock() {
+            if let Ok(Some(id)) = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'machine_id'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    let s = trimmed.to_string();
+                    if let Ok(mut g) = self.machine_id_cache.write() {
+                        *g = Some(s.clone());
+                    }
+                    return s;
+                }
+            }
+        }
         if let Ok(conn) = self.write_lock() {
             if let Ok(Some(id)) = conn
                 .query_row(
@@ -21,7 +45,11 @@ impl Database {
             {
                 let trimmed = id.trim();
                 if !trimmed.is_empty() {
-                    return trimmed.to_string();
+                    let s = trimmed.to_string();
+                    if let Ok(mut g) = self.machine_id_cache.write() {
+                        *g = Some(s.clone());
+                    }
+                    return s;
                 }
             }
             let new_id = Uuid::new_v4().to_string();
@@ -30,12 +58,20 @@ impl Database {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![new_id, now_iso()],
             );
+            if let Ok(mut g) = self.machine_id_cache.write() {
+                *g = Some(new_id.clone());
+            }
             return new_id;
         }
         "qnap-media-hub".to_string()
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, String> {
+        if let Ok(g) = self.settings_cache.read() {
+            if let Some(ref cached) = *g {
+                return Ok(cached.clone());
+            }
+        }
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut stmt = conn
             .prepare("SELECT key, value FROM settings")
@@ -69,7 +105,7 @@ impl Database {
         let get_u8 = |m: &mut HashMap<String, String>, k: &str, def: u8| {
             m.remove(k).and_then(|s| s.parse::<u8>().ok()).unwrap_or(def)
         };
-        Ok(AppSettings {
+        let parsed = AppSettings {
             tmdb_api_key: get_str(&mut map, "tmdb_api_key", d.tmdb_api_key),
             tmdb_api_base: get_non_empty(&mut map, "tmdb_api_base", d.tmdb_api_base),
             tmdb_image_base: get_non_empty(&mut map, "tmdb_image_base", d.tmdb_image_base),
@@ -139,7 +175,11 @@ impl Database {
                 d.update_check_interval_hours,
             )
             .clamp(1, 168),
-        })
+        };
+        if let Ok(mut g) = self.settings_cache.write() {
+            *g = Some(parsed.clone());
+        }
+        Ok(parsed)
     }
 
     pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
@@ -231,6 +271,9 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        if let Ok(mut g) = self.settings_cache.write() {
+            *g = Some(s.clone());
+        }
         Ok(())
     }
 

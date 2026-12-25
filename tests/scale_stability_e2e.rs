@@ -15,7 +15,7 @@ fn schema_v7_migration_and_fts5_search() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("v7_fts5.db");
     let db = Database::open(&db_path).expect("open db");
-    assert_eq!(db.schema_version(), 8, "schema 应已自动升级至 v8");
+    assert_eq!(db.schema_version(), 9, "schema 应已自动升级至 v9");
 
     let lib = db
         .create_library("Movies", "movies", &["/movies".to_string()], true)
@@ -574,9 +574,9 @@ fn schema_v6_to_v7_upgrade_backfills_fts5() {
         .expect("downgrade to v6");
     }
 
-    // 3. 重新通过 Database::open 打开，验证自动升级至 v8 并回填 FTS5 存量数据
+    // 3. 重新通过 Database::open 打开，验证自动升级至 v9 并回填 FTS5 存量数据
     let upgraded = Database::open(&db_path).expect("reopen and upgrade");
-    assert_eq!(upgraded.schema_version(), 8);
+    assert_eq!(upgraded.schema_version(), 9);
 
     let (hits, total) = upgraded
         .query_items(
@@ -601,4 +601,134 @@ fn schema_v6_to_v7_upgrade_backfills_fts5() {
         .expect("fts5 search legacy backfilled person");
     assert_eq!(total_person, 1);
     assert_eq!(hits_person[0].id, "leg-1");
+}
+
+#[tokio::test]
+async fn offline_root_skips_stale_prune_and_preserves_library() {
+    use qnap_media_hub::config::AppPaths;
+    use qnap_media_hub::core::events::EventBus;
+    use qnap_media_hub::core::scanner;
+    use std::fs;
+
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let media_dir = tmp.path().join("media_disk");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::write(media_dir.join("Inception.2010.1080p.mkv"), b"fake-video-bytes").unwrap();
+
+    let paths = AppPaths::from_data_dir(&data_dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let mut settings = db.get_settings().unwrap();
+    settings.plex_metadata_enabled = false;
+    settings.enable_public_fallback = false;
+    settings.auto_empty_trash = true;
+    db.save_settings(&settings).unwrap();
+
+    let lib = db
+        .create_library("OfflineTest", "movies", &[media_dir.to_string_lossy().to_string()], true)
+        .unwrap();
+    let bus = EventBus::new(64);
+    let job1 = scanner::scan_library_with_probe(&db, &paths, &lib.id, None, Some(&bus))
+        .await
+        .unwrap();
+    assert_eq!(job1.processed_files, 1);
+    let counts_before = db.get_counts().unwrap();
+    assert_eq!(counts_before.movies, 1);
+
+    // 模拟挂盘断连：移除整个媒体根目录后再扫描，断言不得删除已有条目且产生告警
+    fs::remove_dir_all(&media_dir).unwrap();
+    let _job2 = scanner::scan_library_with_probe(&db, &paths, &lib.id, None, Some(&bus))
+        .await
+        .unwrap();
+    let counts_after = db.get_counts().unwrap();
+    assert_eq!(counts_after.movies, 1, "挂盘离线时绝不得清空现有媒体记录");
+    let alerts = db.list_alerts(Some("warn"), Some("scanner"), 10).unwrap();
+    assert!(
+        alerts.iter().any(|a| a.title.contains("离线")),
+        "挂盘离线跳过清理时应记录告警"
+    );
+}
+
+#[test]
+fn login_rate_limiter_normalizes_case() {
+    let limiter = qnap_media_hub::api::LoginRateLimiter::default();
+    for _ in 0..15 {
+        limiter.record_failure("Admin:127.0.0.1");
+    }
+    assert!(limiter.is_blocked("admin:127.0.0.1"));
+    assert!(limiter.is_blocked("ADMIN:127.0.0.1"));
+    limiter.reset("AdMiN:127.0.0.1");
+    assert!(!limiter.is_blocked("admin:127.0.0.1"));
+}
+
+#[test]
+fn query_plan_uses_composite_index_without_temp_btree() {
+    let tmp = tempdir().expect("tempdir");
+    let db_path = tmp.path().join("plan.db");
+    let db = Database::open(&db_path).unwrap();
+    let lib = db
+        .create_library("PlanLib", "movies", &["/movies".to_string()], true)
+        .unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT id FROM media_items
+             WHERE library_id = ?1 AND trashed_at IS NULL AND item_type IN ('Movie')
+             ORDER BY sort_title ASC
+             LIMIT 100 OFFSET 0",
+        )
+        .unwrap();
+    let details: Vec<String> = stmt
+        .query_map(params![lib.id], |r| r.get::<_, String>(3))
+        .unwrap()
+        .flatten()
+        .collect();
+    let joined = details.join(" | ");
+    assert!(
+        joined.contains("idx_media_items_lib_trash_type_sort"),
+        "expected composite index usage, got: {joined}"
+    );
+    assert!(
+        !joined.contains("TEMP B-TREE"),
+        "expected no temp B-tree sort, got: {joined}"
+    );
+}
+
+#[tokio::test]
+async fn http_gzip_compression_for_json_responses() {
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use qnap_media_hub::api::AppState;
+    use qnap_media_hub::build_app;
+    use qnap_media_hub::config::{AppConfig, AppPaths};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let app = build_app(AppState::new(
+        Arc::new(AppConfig { port: 8699, ..cfg }),
+        Arc::new(paths),
+        db,
+    ));
+
+    let resp = app
+        .oneshot(
+            Request::get("/System/Info/Public")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let enc = resp
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(enc, "gzip", "JSON 响应应启用 gzip 压缩");
 }

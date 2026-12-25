@@ -101,13 +101,11 @@ pub async fn status(
     };
     let collections_count = state
         .db
-        .list_collections(None, allowed.as_deref())
-        .map(|v| v.len())
+        .count_collections(allowed.as_deref())
         .unwrap_or(0);
     let playlists_count = state
         .db
-        .list_playlists_for_user(&user.id, user.is_admin)
-        .map(|v| v.len())
+        .count_playlists_for_user(&user.id, user.is_admin)
         .unwrap_or(0);
     Json(json!({
         "version": SERVER_VERSION,
@@ -588,6 +586,7 @@ pub async fn list_media(
         item_types: types,
         search_term: query.get("q").filter(|s| !s.trim().is_empty()).cloned(),
         person: query.get("person").filter(|s| !s.trim().is_empty()).cloned(),
+        genre: query.get("genre").filter(|s| !s.trim().is_empty()).cloned(),
         sort_by: query.get("sort_by").cloned(),
         sort_desc: query
             .get("sort_order")

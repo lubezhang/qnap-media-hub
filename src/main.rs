@@ -12,7 +12,6 @@ use qnap_media_hub::build_app;
 use qnap_media_hub::config::AppPaths;
 use qnap_media_hub::core::log_capture::LogBuffer;
 use qnap_media_hub::core::probe::ProbeManager;
-use qnap_media_hub::core::webhook::spawn_webhook_dispatcher;
 use qnap_media_hub::db::Database;
 
 #[derive(Parser, Debug)]
@@ -52,17 +51,50 @@ async fn main() {
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(&cfg.log_level));
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(tracing_subscriber::fmt::layer())
-        .with(log_buffer.layer())
-        .init();
-
-    match db.deduplicate_all_libraries() {
-        Ok(n) if n > 0 => tracing::info!(merged = n, "启动时已自动合并重复影视条目"),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(error = %e, "启动时合并重复影视条目失败"),
+    let disable_stdout = std::env::var("QNAP_MEDIA_HUB_DISABLE_STDOUT_LOG")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if disable_stdout {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(log_buffer.layer())
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer())
+            .with(log_buffer.layer())
+            .init();
     }
+
+    // 注册全局 panic hook，崩溃栈写入日志以便 7×24 排障
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        tracing::error!(location = %loc, panic = %msg, "捕获未处理 panic");
+        eprintln!("PANIC at {loc}: {msg}");
+    }));
+
+    let log_buffer_for_shutdown = log_buffer.clone();
+    // 启动去重改走后台异步任务，避免万级库阻塞 HTTP 监听冷启动
+    let db_dedup = db.clone();
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || db_dedup.deduplicate_all_libraries()).await;
+        match res {
+            Ok(Ok(n)) if n > 0 => tracing::info!(merged = n, "启动后台已自动合并重复影视条目"),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "启动后台合并重复影视条目失败"),
+            Err(e) => tracing::warn!(error = %e, "启动后台去重任务异常"),
+        }
+    });
 
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
         .parse()
@@ -78,25 +110,36 @@ async fn main() {
         log_buffer,
     );
 
-    // 启动可选实时目录监听、定时任务、Webhook 分发器与 GDM 局域网发现
+    // 统一优雅停机信号：按序停服 -> 停后台协程 -> 关只读池 -> WAL checkpoint -> flush 日志
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let _ = state.watcher.reload(&db);
-    state
-        .watcher
-        .start_worker(db.clone(), paths_arc.clone(), state.probe.clone(), state.events.clone());
-    state.scheduler.start(
+    let watcher_handle = state.watcher.start_worker_with_shutdown(
+        db.clone(),
+        paths_arc.clone(),
+        state.probe.clone(),
+        state.events.clone(),
+        shutdown_rx.clone(),
+    );
+    let scheduler_handle = state.scheduler.start_with_shutdown(
         db.clone(),
         paths_arc,
         state.probe.clone(),
         state.events.clone(),
         state.sessions.clone(),
         state.updater.clone(),
+        shutdown_rx.clone(),
     );
-    spawn_webhook_dispatcher(
+    let webhook_handle = qnap_media_hub::core::webhook::spawn_webhook_dispatcher_with_shutdown(
         db.clone(),
         state.events.clone(),
         state.effective_server_name(),
+        shutdown_rx.clone(),
     );
-    qnap_media_hub::core::gdm::spawn_gdm_responder(cfg_arc, db);
+    let gdm_handle = qnap_media_hub::core::gdm::spawn_gdm_responder_with_shutdown(
+        cfg_arc,
+        db,
+        shutdown_rx,
+    );
 
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(addr)
@@ -114,9 +157,24 @@ async fn main() {
         .await
         .expect("HTTP 服务运行异常");
 
-    tracing::info!("正在执行 SQLite WAL checkpoint 并退出...");
+    tracing::info!("正在收敛后台任务并执行 SQLite WAL checkpoint...");
+    let _ = shutdown_tx.send(true);
+    let wait_bg = async {
+        let _ = watcher_handle.await;
+        let _ = scheduler_handle.await;
+        let _ = webhook_handle.await;
+        let _ = gdm_handle.await;
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(5), wait_bg)
+        .await
+        .is_err()
+    {
+        tracing::warn!("部分后台任务在 5s 内未退出，继续执行数据库收尾");
+    }
+    db_for_shutdown.close_read_pool();
     db_for_shutdown.checkpoint();
     tracing::info!("QnapMediaHub 已安全退出");
+    log_buffer_for_shutdown.flush();
 }
 
 async fn shutdown_signal() {

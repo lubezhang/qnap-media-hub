@@ -14,7 +14,162 @@ use crate::api::{json_error, require_user, AppState};
 use crate::auth::acl;
 use crate::core::probe;
 
-const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const STREAM_CHUNK_SIZE: usize = 512 * 1024;
+const MAX_SUBTITLE_CONVERT_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_IMAGE_DECODE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn snap_thumb_dim(raw: u32) -> u32 {
+    const BUCKETS: &[u32] = &[120, 240, 320, 480, 640, 960, 1280, 1920];
+    let clamped = raw.clamp(32, 1920);
+    *BUCKETS.iter().find(|&&b| b >= clamped).unwrap_or(&1920)
+}
+
+fn photo_transcode_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
+}
+
+/// 统一缩略图缩放与磁盘缓存（带源文件 mtime/size 指纹、信号量内 DCL 与临时文件原子 rename）。
+pub(crate) async fn serve_resized_image_cached(
+    paths: &crate::config::AppPaths,
+    src_path: &str,
+    width: u32,
+    height: u32,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Response {
+    let w = snap_thumb_dim(width);
+    let h = snap_thumb_dim(height);
+    let src_meta = match tokio::fs::metadata(src_path).await {
+        Ok(m) if m.is_file() => m,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let src_size = src_meta.len();
+    let src_mtime_ms = src_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let cache_dir = paths.images_dir.join("thumbs");
+    let cache_key = crate::db::stable_id(&format!("{src_path}:{src_size}:{src_mtime_ms}:{w}x{h}"));
+    let cache_file = cache_dir.join(format!("{cache_key}.jpg"));
+    let etag = format!("\"{cache_key}\"");
+
+    if tokio::fs::try_exists(&cache_file).await.unwrap_or(false) {
+        return serve_file_with_range(
+            &cache_file,
+            method,
+            headers,
+            "image/jpeg",
+            etag,
+            Some("public, max-age=604800"),
+        )
+        .await
+        .0;
+    }
+
+    // 超大原图跳过解码直接回源，避免低内存 ARM64 OOM
+    if src_size > MAX_IMAGE_DECODE_BYTES {
+        return serve_file_with_range(
+            Path::new(src_path),
+            method,
+            headers,
+            mime_guess::from_path(src_path).first_or_octet_stream().as_ref(),
+            format!("\"{cache_key}-raw\""),
+            Some("public, max-age=86400"),
+        )
+        .await
+        .0;
+    }
+
+    let Ok(_permit) = photo_transcode_sem().acquire().await else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "缩略图队列繁忙");
+    };
+
+    // Double-Checked Locking：避免并发请求重复解码同一图片
+    if tokio::fs::try_exists(&cache_file).await.unwrap_or(false) {
+        return serve_file_with_range(
+            &cache_file,
+            method,
+            headers,
+            "image/jpeg",
+            etag,
+            Some("public, max-age=604800"),
+        )
+        .await
+        .0;
+    }
+
+    let raw_bytes = match tokio::fs::read(src_path).await {
+        Ok(b) => b,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+
+    let resized = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let img = image::load_from_memory(&raw_bytes).map_err(|e| e.to_string())?;
+        let thumb = img.resize(w, h, image::imageops::FilterType::Triangle);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        thumb
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .map_err(|e| e.to_string())?;
+        Ok(buf.into_inner())
+    })
+    .await;
+
+    match resized {
+        Ok(Ok(jpg_bytes)) => {
+            let _ = tokio::fs::create_dir_all(&cache_dir).await;
+            let tmp_file =
+                cache_dir.join(format!(".{cache_key}.{}.tmp", uuid::Uuid::new_v4().simple()));
+            if tokio::fs::write(&tmp_file, &jpg_bytes).await.is_ok()
+                && tokio::fs::rename(&tmp_file, &cache_file).await.is_err()
+            {
+                let _ = tokio::fs::remove_file(&tmp_file).await;
+            }
+            if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+                if inm.trim() == etag {
+                    return Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header(header::ETAG, etag)
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+                }
+            }
+            let len = jpg_bytes.len();
+            let body = if method == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from(jpg_bytes)
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"))
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .header(header::ETAG, etag)
+                .header(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=604800"),
+                )
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        _ => {
+            serve_file_with_range(
+                Path::new(src_path),
+                method,
+                headers,
+                mime_guess::from_path(src_path).first_or_octet_stream().as_ref(),
+                format!("\"{cache_key}-raw\""),
+                Some("public, max-age=3600"),
+            )
+            .await
+            .0
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ByteRange {
@@ -399,6 +554,22 @@ pub async fn stream_subtitle(
         && (matches!(src_fmt.as_str(), "srt" | "ass" | "ssa")
             || (matches!(src_fmt.as_str(), "vtt" | "webvtt") && add_vtt_time_map))
     {
+        if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+            if inm.trim() == etag {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag)
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+            }
+        }
+        let meta = match tokio::fs::metadata(path).await {
+            Ok(m) if m.is_file() => m,
+            _ => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
+        };
+        if meta.len() > MAX_SUBTITLE_CONVERT_BYTES {
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "字幕文件过大，超过 10MB 上限");
+        }
         let bytes = match tokio::fs::read(path).await {
             Ok(b) => b,
             Err(_) => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
@@ -433,6 +604,22 @@ pub async fn stream_subtitle(
     }
 
     if matches!(req_format.as_str(), "srt" | "subrip") && matches!(src_fmt.as_str(), "ass" | "ssa") {
+        if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+            if inm.trim() == etag {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag)
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+            }
+        }
+        let meta = match tokio::fs::metadata(path).await {
+            Ok(m) if m.is_file() => m,
+            _ => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
+        };
+        if meta.len() > MAX_SUBTITLE_CONVERT_BYTES {
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "字幕文件过大，超过 10MB 上限");
+        }
         let bytes = match tokio::fs::read(path).await {
             Ok(b) => b,
             Err(_) => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
@@ -568,6 +755,7 @@ pub async fn get_item_image(
     AxumPath((item_id, image_type)): AxumPath<(String, String)>,
     method: Method,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     // 也支持 Jellyfin/Infuse 人物头像：item_id 形如 `person_p_0123456789abcdef`
     if let Some(stem) = item_id.strip_prefix("person_") {
@@ -577,9 +765,15 @@ pub async fn get_item_image(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         {
-            if let Some((path, _url)) =
-                crate::core::find_cached_person_avatar(&state.paths.images_dir, stem)
-            {
+            let images_dir = state.paths.images_dir.clone();
+            let stem_owned = stem.to_string();
+            let found = tokio::task::spawn_blocking(move || {
+                crate::core::find_cached_person_avatar(&images_dir, &stem_owned)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((path, _url)) = found {
                 let mime = mime_guess::from_path(&path).first_or_octet_stream();
                 let etag = format!("\"{stem}\"");
                 return serve_file_with_range(
@@ -596,9 +790,84 @@ pub async fn get_item_image(
         }
         return StatusCode::NOT_FOUND.into_response();
     }
-    // 也支持合集封面读取
+
+    let req_w = query
+        .get("maxWidth")
+        .or_else(|| query.get("maxwidth"))
+        .or_else(|| query.get("width"))
+        .and_then(|s| s.parse::<u32>().ok());
+    let req_h = query
+        .get("maxHeight")
+        .or_else(|| query.get("maxheight"))
+        .or_else(|| query.get("height"))
+        .and_then(|s| s.parse::<u32>().ok());
+    let has_tag = query.contains_key("tag") || query.contains_key("v");
+    let cache_ctrl = if has_tag {
+        "public, max-age=604800"
+    } else {
+        "public, max-age=86400, stale-while-revalidate=604800"
+    };
+
+    // 优先查 media_items（命中率 99%+），未命中再兜底 collections
+    if let Some(item) = state.db.get_media_item(&item_id).ok().flatten() {
+        let path_str = match image_type.to_ascii_lowercase().as_str() {
+            "primary" => item.image_paths.primary.or(item.image_paths.thumb),
+            "backdrop" => item.image_paths.backdrop,
+            "logo" | "clearlogo" => item.image_paths.logo,
+            "thumb" => item.image_paths.thumb.or(item.image_paths.backdrop),
+            _ => None,
+        };
+        // 季/集无图时回退到所属剧集海报
+        let path_str = path_str.or_else(|| {
+            if let Some(sid) = &item.series_id {
+                if let Ok(Some(series)) = state.db.get_media_item(sid) {
+                    return match image_type.to_ascii_lowercase().as_str() {
+                        "backdrop" => series.image_paths.backdrop,
+                        "logo" | "clearlogo" => series.image_paths.logo,
+                        _ => series.image_paths.primary,
+                    };
+                }
+            }
+            None
+        });
+
+        let Some(p_str) = path_str else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if req_w.is_some() || req_h.is_some() {
+            let w = req_w.unwrap_or_else(|| req_h.unwrap_or(640));
+            let h = req_h.unwrap_or_else(|| req_w.unwrap_or(960));
+            return serve_resized_image_cached(&state.paths, &p_str, w, h, &method, &headers).await;
+        }
+        let path = Path::new(&p_str);
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        let etag = format!(
+            "\"{}-{}-{}\"",
+            item.id,
+            image_type.to_ascii_lowercase(),
+            item.updated_at
+        );
+        return serve_file_with_range(
+            path,
+            &method,
+            &headers,
+            mime.as_ref(),
+            etag,
+            Some(cache_ctrl),
+        )
+        .await
+        .0;
+    }
+
+    // 合集封面兜底
     if let Ok(Some(col)) = state.db.get_collection(&item_id) {
         if let Some(p_str) = col.poster_path {
+            if req_w.is_some() || req_h.is_some() {
+                let w = req_w.unwrap_or_else(|| req_h.unwrap_or(640));
+                let h = req_h.unwrap_or_else(|| req_w.unwrap_or(960));
+                return serve_resized_image_cached(&state.paths, &p_str, w, h, &method, &headers)
+                    .await;
+            }
             let path = Path::new(&p_str);
             let mime = mime_guess::from_path(path).first_or_octet_stream();
             let etag = format!("\"{}-col\"", col.id);
@@ -615,51 +884,7 @@ pub async fn get_item_image(
         }
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(item) = state.db.get_media_item(&item_id).ok().flatten() else {
-        return json_error(StatusCode::NOT_FOUND, "条目不存在");
-    };
-    let path_str = match image_type.to_ascii_lowercase().as_str() {
-        "primary" => item.image_paths.primary.or(item.image_paths.thumb),
-        "backdrop" => item.image_paths.backdrop,
-        "logo" | "clearlogo" => item.image_paths.logo,
-        "thumb" => item.image_paths.thumb.or(item.image_paths.backdrop),
-        _ => None,
-    };
-    // 季/集无图时回退到所属剧集海报
-    let path_str = path_str.or_else(|| {
-        if let Some(sid) = &item.series_id {
-            if let Ok(Some(series)) = state.db.get_media_item(sid) {
-                return match image_type.to_ascii_lowercase().as_str() {
-                    "backdrop" => series.image_paths.backdrop,
-                    "logo" | "clearlogo" => series.image_paths.logo,
-                    _ => series.image_paths.primary,
-                };
-            }
-        }
-        None
-    });
-
-    let Some(p_str) = path_str else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let path = Path::new(&p_str);
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let etag = format!(
-        "\"{}-{}-{}\"",
-        item.id,
-        image_type.to_ascii_lowercase(),
-        item.updated_at
-    );
-    serve_file_with_range(
-        path,
-        &method,
-        &headers,
-        mime.as_ref(),
-        etag,
-        Some("no-cache"),
-    )
-    .await
-    .0
+    json_error(StatusCode::NOT_FOUND, "条目不存在")
 }
 
 pub async fn get_item_image_indexed(
@@ -667,8 +892,9 @@ pub async fn get_item_image_indexed(
     AxumPath((item_id, image_type, _index)): AxumPath<(String, String, String)>,
     method: Method,
     headers: HeaderMap,
+    query: Query<HashMap<String, String>>,
 ) -> Response {
-    get_item_image(state, AxumPath((item_id, image_type)), method, headers).await
+    get_item_image(state, AxumPath((item_id, image_type)), method, headers, query).await
 }
 
 pub async fn get_person_image(
@@ -681,7 +907,7 @@ pub async fn get_person_image(
         return json_error(StatusCode::BAD_REQUEST, "非法的人物头像文件名");
     }
     let path = state.paths.images_dir.join("people").join(&filename);
-    if !path.is_file() {
+    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let mime = mime_guess::from_path(&path).first_or_octet_stream();

@@ -17,18 +17,36 @@ fn build_client(http_proxy: &str) -> Result<reqwest::Client, String> {
 }
 
 pub fn spawn_webhook_dispatcher(db: Database, events: EventBus, server_name: String) {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    drop(spawn_webhook_dispatcher_with_shutdown(db, events, server_name, rx));
+}
+
+pub fn spawn_webhook_dispatcher_with_shutdown(
+    db: Database,
+    events: EventBus,
+    server_name: String,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     let mut rx = events.subscribe();
     let mut cached_proxy = String::new();
     let mut cached_client: Option<reqwest::Client> = None;
     tokio::spawn(async move {
         loop {
-            let ev = match rx.recv().await {
-                Ok(ev) => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "Webhook 事件接收滞后，已跳过部分历史事件");
+            let ev = tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                     continue;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                res = rx.recv() => match res {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "Webhook 事件接收滞后，已跳过部分历史事件");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             };
             let Some((event_name, payload)) = map_event_to_webhook(&ev, &server_name) else {
                 continue;
@@ -95,7 +113,7 @@ pub fn spawn_webhook_dispatcher(db: Database, events: EventBus, server_name: Str
                 });
             }
         }
-    });
+    })
 }
 
 pub async fn send_test_webhook(

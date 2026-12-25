@@ -815,6 +815,8 @@ pub struct ActiveSession {
     pub started_instant: Instant,
     #[serde(skip)]
     pub last_touch: Instant,
+    #[serde(skip)]
+    pub last_history_flush: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -823,6 +825,10 @@ pub struct SessionTracker {
 }
 
 impl SessionTracker {
+    const MAX_ACTIVE_SESSIONS: usize = 512;
+    const HISTORY_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+    const BYTES_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -849,89 +855,103 @@ impl SessionTracker {
         let now_inst = Instant::now();
         let is_stopped = state.eq_ignore_ascii_case("stopped");
 
-        let mut map = match self.sessions.lock() {
-            Ok(m) => m,
-            Err(_) => return,
-        };
+        // 绝不在持有 sessions 内存锁时访问 SQLite 写锁，避免级联阻塞
+        let mut flush_update: Option<(i64, i64, i64, Option<String>)> = None;
+        let mut need_insert_history = false;
 
-        if is_stopped {
-            if let Some(s) = map.remove(&session_key) {
-                let watched = s.started_instant.elapsed().as_secs() as i64;
+        {
+            let mut map = match self.sessions.lock() {
+                Ok(m) => m,
+                Err(_) => return,
+            };
+
+            if is_stopped {
+                if let Some(s) = map.remove(&session_key) {
+                    let watched = s.started_instant.elapsed().as_secs() as i64;
+                    if let Some(hid) = s.history_id {
+                        flush_update = Some((hid, s.bytes_sent, watched, Some(now.clone())));
+                    }
+                }
+            } else if let Some(s) = map.get_mut(&session_key) {
+                s.state = state.to_string();
+                s.position_ms = position_ms.max(0);
+                if duration_ms > 0 {
+                    s.duration_ms = duration_ms;
+                }
+                s.updated_at = now.clone();
+                s.last_touch = now_inst;
+                if let Some(c) = client_name {
+                    s.client_name = Some(c.to_string());
+                }
+                if let Some(d) = device_name {
+                    s.device_name = Some(d.to_string());
+                }
                 if let Some(hid) = s.history_id {
-                    let _ = db.update_playback_history(hid, s.bytes_sent, watched, Some(&now));
+                    if now_inst.duration_since(s.last_history_flush) >= Self::HISTORY_FLUSH_INTERVAL {
+                        s.last_history_flush = now_inst;
+                        let watched = s.started_instant.elapsed().as_secs() as i64;
+                        flush_update = Some((hid, s.bytes_sent, watched, None));
+                    }
+                }
+            } else {
+                if map.len() >= Self::MAX_ACTIVE_SESSIONS {
+                    if let Some(oldest_key) = map
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_touch)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest_key);
+                    }
+                }
+                need_insert_history = true;
+                map.insert(
+                    session_key.clone(),
+                    ActiveSession {
+                        session_key: session_key.clone(),
+                        history_id: None,
+                        user_id: user_id.to_string(),
+                        username: username.to_string(),
+                        item_id: item_id.to_string(),
+                        item_title: item_title.to_string(),
+                        item_type: item_type.to_string(),
+                        client_name: client_name.map(|s| s.to_string()),
+                        device_name: device_name.map(|s| s.to_string()),
+                        protocol: protocol.to_string(),
+                        play_method: "DirectPlay".to_string(),
+                        state: state.to_string(),
+                        position_ms: position_ms.max(0),
+                        duration_ms: duration_ms.max(0),
+                        bytes_sent: 0,
+                        started_at: now.clone(),
+                        updated_at: now,
+                        started_instant: now_inst,
+                        last_touch: now_inst,
+                        last_history_flush: now_inst,
+                    },
+                );
+            }
+        }
+
+        if let Some((hid, bytes, watched, ended_at)) = flush_update {
+            let _ = db.update_playback_history(hid, bytes, watched, ended_at.as_deref());
+        } else if need_insert_history {
+            if let Ok(hid) = db.record_playback_start(
+                user_id,
+                item_id,
+                client_name,
+                device_name,
+                protocol,
+                "DirectPlay",
+            ) {
+                if let Ok(mut map) = self.sessions.lock() {
+                    if let Some(s) = map.get_mut(&session_key) {
+                        if s.history_id.is_none() {
+                            s.history_id = Some(hid);
+                        }
+                    }
                 }
             }
-            drop(map);
-            events.publish(ServerEvent::PlaybackState {
-                session_key,
-                user_id: user_id.to_string(),
-                username: username.to_string(),
-                item_id: item_id.to_string(),
-                item_title: item_title.to_string(),
-                state: "stopped".to_string(),
-                position_ms,
-                duration_ms,
-                protocol: protocol.to_string(),
-                client_name: client_name.map(|s| s.to_string()),
-            });
-            return;
         }
-
-        if let Some(s) = map.get_mut(&session_key) {
-            s.state = state.to_string();
-            s.position_ms = position_ms.max(0);
-            if duration_ms > 0 {
-                s.duration_ms = duration_ms;
-            }
-            s.updated_at = now.clone();
-            s.last_touch = now_inst;
-            if let Some(c) = client_name {
-                s.client_name = Some(c.to_string());
-            }
-            if let Some(d) = device_name {
-                s.device_name = Some(d.to_string());
-            }
-            let watched = s.started_instant.elapsed().as_secs() as i64;
-            if let Some(hid) = s.history_id {
-                let _ = db.update_playback_history(hid, s.bytes_sent, watched, None);
-            }
-        } else {
-            let history_id = db
-                .record_playback_start(
-                    user_id,
-                    item_id,
-                    client_name,
-                    device_name,
-                    protocol,
-                    "DirectPlay",
-                )
-                .ok();
-            map.insert(
-                session_key.clone(),
-                ActiveSession {
-                    session_key: session_key.clone(),
-                    history_id,
-                    user_id: user_id.to_string(),
-                    username: username.to_string(),
-                    item_id: item_id.to_string(),
-                    item_title: item_title.to_string(),
-                    item_type: item_type.to_string(),
-                    client_name: client_name.map(|s| s.to_string()),
-                    device_name: device_name.map(|s| s.to_string()),
-                    protocol: protocol.to_string(),
-                    play_method: "DirectPlay".to_string(),
-                    state: state.to_string(),
-                    position_ms: position_ms.max(0),
-                    duration_ms: duration_ms.max(0),
-                    bytes_sent: 0,
-                    started_at: now.clone(),
-                    updated_at: now,
-                    started_instant: now_inst,
-                    last_touch: now_inst,
-                },
-            );
-        }
-        drop(map);
 
         events.publish(ServerEvent::PlaybackState {
             session_key,
@@ -939,7 +959,11 @@ impl SessionTracker {
             username: username.to_string(),
             item_id: item_id.to_string(),
             item_title: item_title.to_string(),
-            state: state.to_string(),
+            state: if is_stopped {
+                "stopped".to_string()
+            } else {
+                state.to_string()
+            },
             position_ms,
             duration_ms,
             protocol: protocol.to_string(),
@@ -951,18 +975,24 @@ impl SessionTracker {
         if bytes <= 0 {
             return;
         }
+        let now_inst = Instant::now();
         let mut updated_hist: Option<(i64, i64, i64)> = None;
         if let Ok(mut map) = self.sessions.lock() {
             for s in map.values_mut() {
                 if s.user_id == user_id && s.item_id == item_id {
-                    s.bytes_sent += bytes;
-                    s.last_touch = Instant::now();
+                    s.bytes_sent = s.bytes_sent.saturating_add(bytes);
+                    s.last_touch = now_inst;
                     if let Some(hid) = s.history_id {
-                        updated_hist = Some((
-                            hid,
-                            s.bytes_sent,
-                            s.started_instant.elapsed().as_secs() as i64,
-                        ));
+                        if now_inst.duration_since(s.last_history_flush)
+                            >= Self::BYTES_FLUSH_INTERVAL
+                        {
+                            s.last_history_flush = now_inst;
+                            updated_hist = Some((
+                                hid,
+                                s.bytes_sent,
+                                s.started_instant.elapsed().as_secs() as i64,
+                            ));
+                        }
                     }
                     break;
                 }

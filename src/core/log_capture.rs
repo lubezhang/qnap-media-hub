@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -31,11 +32,16 @@ pub struct LogBuffer {
     inner: Arc<LogBufferInner>,
 }
 
+enum LogDiskMsg {
+    Line(String),
+    Flush(mpsc::SyncSender<()>),
+}
+
 struct LogBufferInner {
     next_id: AtomicU64,
     entries: Mutex<VecDeque<LogEntry>>,
     tx: broadcast::Sender<LogEntry>,
-    disk_tx: Option<mpsc::SyncSender<String>>,
+    disk_tx: Option<mpsc::SyncSender<LogDiskMsg>>,
     max_files: Arc<AtomicU64>,
 }
 
@@ -52,20 +58,84 @@ impl LogBuffer {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let (tx, rx) = mpsc::sync_channel::<String>(2048);
+            let (tx, rx) = mpsc::sync_channel::<LogDiskMsg>(2048);
             let keep_arc = max_files_arc.clone();
             let _ = std::thread::Builder::new()
                 .name("log-writer".to_string())
                 .spawn(move || {
-                    while let Ok(line) = rx.recv() {
-                        if let Ok(meta) = fs::metadata(&path) {
-                            if meta.len() >= MAX_LOG_FILE_BYTES {
-                                let keep = keep_arc.load(Ordering::Relaxed) as usize;
-                                rotate_file(&path, keep);
+                    let mut writer: Option<BufWriter<File>> = None;
+                    let mut cur_len: u64 = 0;
+                    let mut pending_lines: usize = 0;
+                    loop {
+                        match rx.recv_timeout(Duration::from_secs(1)) {
+                            Ok(LogDiskMsg::Line(line)) => {
+                                if cur_len >= MAX_LOG_FILE_BYTES && writer.is_some() {
+                                    if let Some(mut w) = writer.take() {
+                                        let _ = w.flush();
+                                    }
+                                    let keep = keep_arc.load(Ordering::Relaxed) as usize;
+                                    rotate_file(&path, keep);
+                                    cur_len = 0;
+                                    pending_lines = 0;
+                                }
+                                if writer.is_none() {
+                                    if let Ok(f) =
+                                        OpenOptions::new().create(true).append(true).open(&path)
+                                    {
+                                        cur_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                                        if cur_len >= MAX_LOG_FILE_BYTES {
+                                            drop(f);
+                                            let keep = keep_arc.load(Ordering::Relaxed) as usize;
+                                            rotate_file(&path, keep);
+                                            if let Ok(f2) = OpenOptions::new()
+                                                .create(true)
+                                                .append(true)
+                                                .open(&path)
+                                            {
+                                                cur_len = 0;
+                                                writer = Some(BufWriter::with_capacity(16 * 1024, f2));
+                                            }
+                                        } else {
+                                            writer = Some(BufWriter::with_capacity(16 * 1024, f));
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut w) = writer {
+                                    let bytes = line.as_bytes();
+                                    if w.write_all(bytes).is_ok() {
+                                        cur_len = cur_len.saturating_add(bytes.len() as u64);
+                                        pending_lines += 1;
+                                        if pending_lines >= 32 {
+                                            let _ = w.flush();
+                                            pending_lines = 0;
+                                        }
+                                    } else {
+                                        writer = None;
+                                        pending_lines = 0;
+                                    }
+                                }
                             }
-                        }
-                        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-                            let _ = f.write_all(line.as_bytes());
+                            Ok(LogDiskMsg::Flush(ack)) => {
+                                if let Some(ref mut w) = writer {
+                                    let _ = w.flush();
+                                }
+                                pending_lines = 0;
+                                let _ = ack.try_send(());
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if pending_lines > 0 {
+                                    if let Some(ref mut w) = writer {
+                                        let _ = w.flush();
+                                    }
+                                    pending_lines = 0;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                if let Some(mut w) = writer.take() {
+                                    let _ = w.flush();
+                                }
+                                break;
+                            }
                         }
                     }
                 });
@@ -118,7 +188,32 @@ impl LogBuffer {
             entry.timestamp, entry.level, entry.target, entry.message
         );
         // 有界非阻塞投递，高负载下宁可丢日志也绝不阻塞 Tokio 工作线程
-        let _ = tx.try_send(line);
+        let _ = tx.try_send(LogDiskMsg::Line(line));
+    }
+
+    pub fn flush(&self) {
+        let Some(ref tx) = self.inner.disk_tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let mut msg = LogDiskMsg::Flush(ack_tx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let enqueued = loop {
+            match tx.try_send(msg) {
+                Ok(()) => break true,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if std::time::Instant::now() >= deadline {
+                        break false;
+                    }
+                    msg = returned;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => break false,
+            }
+        };
+        if enqueued {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(3));
+        }
     }
 
     pub fn recent(&self, level: Option<&str>, q: Option<&str>, limit: usize) -> Vec<LogEntry> {

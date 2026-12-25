@@ -125,7 +125,10 @@
     }
   }
 
+  let routeSeq = 0;
+
   async function renderRoute(hash) {
+    const myRouteSeq = ++routeSeq;
     runRouteCleanups();
     $('#toast')?.classList.add('hidden');
     const root = $('#main-content');
@@ -182,6 +185,7 @@
 
       await window.QnapMedia.renderHome(root);
     } catch (e) {
+      if (myRouteSeq !== routeSeq || e?.name === 'AbortError') return;
       root.innerHTML = `<div class="card"><h3 style="color:var(--danger)">加载失败</h3><p class="muted">${escapeHtml(e.message)}</p></div>`;
     }
   }
@@ -352,17 +356,27 @@
     const inp = $('#global-search-input');
     const dd = $('#global-search-dropdown');
     let timer = null;
+    let searchCtrl = null;
+    let searchSeq = 0;
     inp.oninput = () => {
       clearTimeout(timer);
       const q = inp.value.trim();
-      if (!q) { dd.classList.add('hidden'); return; }
+      if (!q) {
+        if (searchCtrl) { try { searchCtrl.abort(); } catch { /* ignore */ } }
+        dd.classList.add('hidden');
+        return;
+      }
       timer = setTimeout(async () => {
+        if (searchCtrl) { try { searchCtrl.abort(); } catch { /* ignore */ } }
+        searchCtrl = new AbortController();
+        const mySeq = ++searchSeq;
         try {
-          const r = await api(`/api/admin/media?types=Movie,Series&limit=8&q=${encodeURIComponent(q)}`);
+          const r = await api(`/api/admin/media?types=Movie,Series&limit=8&q=${encodeURIComponent(q)}`, { signal: searchCtrl.signal });
+          if (mySeq !== searchSeq) return;
           const items = r.items || [];
           dd.innerHTML = items.length ? items.map((it) => `
             <div class="search-item" data-s-id="${escapeHtml(it.id)}">
-              <img src="/Items/${encodeURIComponent(it.id)}/Images/Primary${it.updated_at ? `?v=${encodeURIComponent(it.updated_at)}` : ''}" onerror="this.style.visibility='hidden'">
+              <img loading="lazy" src="/Items/${encodeURIComponent(it.id)}/Images/Primary${it.updated_at ? `?v=${encodeURIComponent(it.updated_at)}` : ''}" onerror="this.style.visibility='hidden'">
               <div style="min-width:0">
                 <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(it.title)}</div>
                 <div class="muted small">${escapeHtml(dict.label('media_item_types', it.item_type, '电影'))}${it.year ? ` · ${it.year}` : ''}</div>
@@ -372,7 +386,10 @@
           dd.querySelectorAll('[data-s-id]').forEach((el) => {
             el.onclick = () => { dd.classList.add('hidden'); inp.value = ''; window.QnapMedia.openDetail(el.dataset.sId); };
           });
-        } catch { dd.classList.add('hidden'); }
+        } catch (e) {
+          if (e?.name === 'AbortError' || mySeq !== searchSeq) return;
+          dd.classList.add('hidden');
+        }
       }, 250);
     };
     document.addEventListener('click', (e) => {

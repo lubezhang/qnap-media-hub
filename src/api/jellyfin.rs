@@ -440,19 +440,11 @@ fn item_dtos_batch(
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
-    let series_map: std::collections::HashMap<String, MediaItemRecord> = if series_ids.is_empty() {
+    let series_map: std::collections::HashMap<String, (String, bool)> = if series_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
-        let sq = ItemQuery {
-            ids: series_ids,
-            limit: 500,
-            ..Default::default()
-        };
-        state
-            .db
-            .query_items(user_id, &sq)
-            .map(|(list, _)| list.into_iter().map(|s| (s.id.clone(), s)).collect())
-            .unwrap_or_default()
+        let refs: Vec<&str> = series_ids.iter().map(String::as_str).collect();
+        state.db.batch_get_series_brief(&refs).unwrap_or_default()
     };
     items
         .iter()
@@ -472,7 +464,7 @@ fn item_dto_with_ctx(
     item: &MediaItemRecord,
     include_detail: bool,
     ctx: &crate::db::MediaBatchContext,
-    series_map: &std::collections::HashMap<String, MediaItemRecord>,
+    series_map: &std::collections::HashMap<String, (String, bool)>,
 ) -> Value {
     let ud = ctx.user_data.get(&item.id).cloned().unwrap_or_default();
     let pct = match (item.runtime_ticks, ud.position_ticks) {
@@ -533,9 +525,9 @@ fn item_dto_with_ctx(
 
     if item.item_type == "Episode" {
         if let Some(sid) = &item.series_id {
-            if let Some(series) = series_map.get(sid) {
-                obj["SeriesName"] = json!(series.title);
-                if series.image_paths.primary.is_some() {
+            if let Some((title, has_primary)) = series_map.get(sid) {
+                obj["SeriesName"] = json!(title);
+                if *has_primary {
                     obj["SeriesPrimaryImageTag"] = json!("primary");
                 }
             } else if let Some(title) = ctx.titles_by_id.get(sid) {
@@ -1067,9 +1059,12 @@ pub async fn get_items(
             .into_response();
     }
 
-    // 若 ParentId 指向合集 ID，返回该合集下可见条目
-    if let Some(pid) = q.parent_id.as_deref() {
-        if let Ok(Some(col)) = state.db.get_collection(pid) {
+    // 若 ParentId 指向媒体库 ID，直接走 library_id 索引查询，消除跨列 OR
+    if let Some(pid) = q.parent_id.clone() {
+        if state.db.is_library_id(&pid) {
+            q.library_id = Some(pid);
+            q.parent_id = None;
+        } else if let Ok(Some(col)) = state.db.get_collection(&pid) {
             if let Some(lib_id) = col.library_id.as_deref() {
                 if !acl::can_access_library(&state.db, &user, lib_id).unwrap_or(false) {
                     return json_error(StatusCode::FORBIDDEN, "无权访问该合集");
@@ -1077,7 +1072,7 @@ pub async fn get_items(
             }
             let items = state
                 .db
-                .list_collection_items(pid, allowed.as_deref())
+                .list_collection_items(&pid, allowed.as_deref())
                 .unwrap_or_default();
             let total = items.len();
             let dtos: Vec<Value> = item_dtos_batch(&state, &user.id, &items, true);
@@ -1137,6 +1132,17 @@ pub async fn get_item_detail(
         Ok(u) => u,
         Err(r) => return r,
     };
+    // 优先查 media_items（命中率 99%+），未命中再兜底 library / collection / playlist
+    match state.db.get_media_item(&item_id) {
+        Ok(Some(item)) => {
+            if !acl::can_access_library(&state.db, &user, &item.library_id).unwrap_or(false) {
+                return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
+            }
+            return Json(item_dto(&state, &user.id, &item, true)).into_response();
+        }
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Ok(None) => {}
+    }
     if let Ok(Some(lib)) = state.db.get_library(&item_id) {
         if !acl::can_access_library(&state.db, &user, &lib.id).unwrap_or(false) {
             return json_error(StatusCode::FORBIDDEN, "无权访问该媒体库");
@@ -1157,16 +1163,7 @@ pub async fn get_item_detail(
         }
         return Json(playlist_dto(&state, &pl)).into_response();
     }
-    match state.db.get_media_item(&item_id) {
-        Ok(Some(item)) => {
-            if !acl::can_access_library(&state.db, &user, &item.library_id).unwrap_or(false) {
-                return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
-            }
-            Json(item_dto(&state, &user.id, &item, true)).into_response()
-        }
-        Ok(None) => json_error(StatusCode::NOT_FOUND, "未找到该媒体条目"),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    }
+    json_error(StatusCode::NOT_FOUND, "未找到该媒体条目")
 }
 
 pub async fn get_latest_items(

@@ -10,11 +10,23 @@ const GDM_PORT: u16 = 32414;
 
 /// 可选的 Plex GDM 局域网发现服务（默认关闭，仅在 `settings.gdm_enabled == true` 时绑定 UDP 32414）。
 pub fn spawn_gdm_responder(config: Arc<AppConfig>, db: Database) {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    drop(spawn_gdm_responder_with_shutdown(config, db, rx));
+}
+
+pub fn spawn_gdm_responder_with_shutdown(
+    config: Arc<AppConfig>,
+    db: Database,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut socket: Option<UdpSocket> = None;
         let mut buf = [0u8; 2048];
 
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             let enabled = db
                 .get_settings()
                 .map(|s| s.gdm_enabled)
@@ -26,7 +38,10 @@ pub fn spawn_gdm_responder(config: Arc<AppConfig>, db: Database) {
                     socket = None;
                 }
                 // 默认关闭态拉长轮询间隔至 60s，减少对 NAS 机械硬盘休眠的干扰
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = shutdown.changed() => { break; }
+                }
                 continue;
             }
 
@@ -39,38 +54,46 @@ pub fn spawn_gdm_responder(config: Arc<AppConfig>, db: Database) {
                     }
                     Err(e) => {
                         tracing::warn!(port = GDM_PORT, error = %e, "绑定 GDM UDP 端口失败，稍后重试");
-                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                            _ = shutdown.changed() => { break; }
+                        }
                         continue;
                     }
                 }
             }
 
             if let Some(sock) = socket.as_ref() {
-                match tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await {
-                    Ok(Ok((n, peer))) => {
-                        let text = String::from_utf8_lossy(&buf[..n]);
-                        if text.starts_with("M-SEARCH") {
-                            let server_name = db
-                                .get_settings()
-                                .ok()
-                                .map(|s| s.friendly_name)
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| config.server_name.clone());
-                            let resp = build_gdm_response_with_name(&config, &server_name);
-                            let _ = sock.send_to(resp.as_bytes(), peer).await;
+                tokio::select! {
+                    _ = shutdown.changed() => { break; }
+                    recv = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)) => {
+                        match recv {
+                            Ok(Ok((n, peer))) => {
+                                let text = String::from_utf8_lossy(&buf[..n]);
+                                if text.starts_with("M-SEARCH") {
+                                    let server_name = db
+                                        .get_settings()
+                                        .ok()
+                                        .map(|s| s.friendly_name)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| config.server_name.clone());
+                                    let resp = build_gdm_response_with_name(&config, &server_name);
+                                    let _ = sock.send_to(resp.as_bytes(), peer).await;
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                tracing::debug!(error = %e, "GDM 接收异常");
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                            Err(_) => {
+                                // 超时用于定期检查开关状态
+                            }
                         }
-                    }
-                    Ok(Err(e)) => {
-                        tracing::debug!(error = %e, "GDM 接收异常");
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                    Err(_) => {
-                        // 超时用于定期检查开关状态
                     }
                 }
             }
         }
-    });
+    })
 }
 
 pub fn build_gdm_response_with_name(config: &AppConfig, server_name: &str) -> String {

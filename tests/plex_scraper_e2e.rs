@@ -376,7 +376,7 @@ async fn send_text(app: &Router, req: Request<Body>) -> (StatusCode, String) {
 }
 
 #[test]
-fn schema_migrates_v5_database_to_v8_idempotently() {
+fn schema_migrates_v5_database_to_v9_idempotently() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("legacy_v5.db");
     {
@@ -406,7 +406,7 @@ fn schema_migrates_v5_database_to_v8_idempotently() {
     let ver: i32 = conn_check
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 8);
+    assert_eq!(ver, 9);
 
     // 再次打开确认幂等且数据保留
     drop(db1);

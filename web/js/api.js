@@ -77,18 +77,51 @@
   async function api(path, opts = {}) {
     const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
     if (state.token) headers['X-Emby-Token'] = state.token;
-    const res = await fetch(path, Object.assign({}, opts, { headers }));
-    if (res.status === 401 && !path.includes('/api/admin/login')) {
-      window.QnapApp?.logout?.();
-      throw new Error('登录已过期，请重新登录');
+    const timeoutMs = opts.timeout === undefined ? 20000 : opts.timeout;
+    const fetchOpts = Object.assign({}, opts, { headers });
+    delete fetchOpts.timeout;
+    let timer = null;
+    let controller = null;
+    let externalAbort = null;
+    if (timeoutMs > 0 || opts.signal) {
+      controller = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          externalAbort = () => controller.abort();
+          opts.signal.addEventListener('abort', externalAbort, { once: true });
+        }
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => controller.abort(new Error('请求超时，请检查网络连接')), timeoutMs);
+      }
+      fetchOpts.signal = controller.signal;
     }
-    const text = await res.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-    if (!res.ok) {
-      throw new Error((data && data.error) || `请求失败 (${res.status})`);
+    try {
+      const res = await fetch(path, fetchOpts);
+      if (res.status === 401 && !path.includes('/api/admin/login')) {
+        window.QnapApp?.logout?.();
+        throw new Error('登录已过期，请重新登录');
+      }
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+      if (!res.ok) {
+        throw new Error((data && data.error) || `请求失败 (${res.status})`);
+      }
+      return data;
+    } catch (e) {
+      if (e && e.name === 'AbortError' && controller?.signal?.reason instanceof Error) {
+        throw controller.signal.reason;
+      }
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (externalAbort && opts.signal) {
+        opts.signal.removeEventListener('abort', externalAbort);
+      }
     }
-    return data;
   }
 
   async function downloadFile(path, filename) {
@@ -114,7 +147,22 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  let modalCloseCallbacks = [];
+
+  function onModalClose(fn) {
+    if (typeof fn === 'function') modalCloseCallbacks.push(fn);
+  }
+
+  function runModalCloseCallbacks() {
+    const list = modalCloseCallbacks;
+    modalCloseCallbacks = [];
+    for (const fn of list) {
+      try { fn(); } catch { /* ignore */ }
+    }
+  }
+
   function openModal(title, bodyHtml, { size = '' } = {}) {
+    runModalCloseCallbacks();
     const card = $('#generic-modal-card');
     card.className = `modal-card ${size}`;
     $('#generic-modal-title').textContent = title;
@@ -125,6 +173,7 @@
 
   function closeModal() {
     $('#generic-modal').classList.add('hidden');
+    runModalCloseCallbacks();
   }
 
   document.addEventListener('keydown', (e) => {
@@ -151,19 +200,34 @@
 
   let wsManualClose = false;
   let wsReconnectTimer = null;
+  let wsWatchdogTimer = null;
   let wsFailures = 0;
+
+  function resetWsWatchdog(ws) {
+    if (wsWatchdogTimer) clearTimeout(wsWatchdogTimer);
+    wsWatchdogTimer = setTimeout(() => {
+      if (state.ws === ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.close(); } catch { /* ignore */ }
+      }
+    }, 120000);
+  }
 
   function connectWs() {
     if (!state.token || !state.user?.is_admin) return;
     wsManualClose = false;
     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+    if (wsWatchdogTimer) { clearTimeout(wsWatchdogTimer); wsWatchdogTimer = null; }
     if (state.ws) { try { state.ws.close(); } catch {} }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/api/admin/ws?X-Emby-Token=${encodeURIComponent(state.token)}`;
     try {
       const ws = new WebSocket(url);
-      ws.onopen = () => { wsFailures = 0; };
+      ws.onopen = () => {
+        wsFailures = 0;
+        resetWsWatchdog(ws);
+      };
       ws.onmessage = (msg) => {
+        resetWsWatchdog(ws);
         try {
           const pkt = JSON.parse(msg.data);
           if (pkt.channel === 'log') {
@@ -203,8 +267,9 @@
                 }
               } catch { /* ignore transient network failure */ }
             }
-            const delay = Math.min(30000, 3000 * Math.pow(2, Math.min(wsFailures - 1, 4)));
-            wsReconnectTimer = setTimeout(connectWs, delay);
+            const baseDelay = Math.min(30000, 3000 * Math.pow(2, Math.min(wsFailures - 1, 4)));
+            const jitter = baseDelay * (0.8 + Math.random() * 0.4);
+            wsReconnectTimer = setTimeout(connectWs, Math.round(jitter));
           }
         }
       };
@@ -218,6 +283,7 @@
     wsManualClose = true;
     wsFailures = 0;
     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+    if (wsWatchdogTimer) { clearTimeout(wsWatchdogTimer); wsWatchdogTimer = null; }
     if (state.ws) {
       try { state.ws.close(); } catch {}
       state.ws = null;
@@ -252,6 +318,7 @@
     downloadFile,
     openModal,
     closeModal,
+    onModalClose,
     connectWs,
     disconnectWs,
     updateActivityIndicator,

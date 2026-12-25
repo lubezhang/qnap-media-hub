@@ -54,7 +54,7 @@ async fn send_json(app: &axum::Router, req: Request<Body>) -> (StatusCode, http:
 }
 
 #[test]
-fn schema_v1_migrates_losslessly_to_v8() {
+fn schema_v1_migrates_losslessly_to_v9() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("legacy.db");
 
@@ -76,9 +76,9 @@ fn schema_v1_migrates_losslessly_to_v8() {
         .unwrap();
     }
 
-    // 用新 Database::open() 自动迁移到 v8
+    // 用新 Database::open() 自动迁移到 v9
     let db = Database::open(&db_path).unwrap();
-    assert_eq!(db.schema_version(), 8);
+    assert_eq!(db.schema_version(), 9);
     assert_eq!(db.get_user_by_username("legacy_admin").unwrap().unwrap().id, "u1");
     assert_eq!(db.get_library("lib1").unwrap().unwrap().name, "老电影库");
 

@@ -371,8 +371,52 @@ impl Database {
         rows.map_err(|e| e.to_string())
     }
 
+    pub fn count_collections(&self, allowed_libs: Option<&[String]>) -> Result<i64, String> {
+        if let Some(libs) = allowed_libs {
+            if libs.is_empty() {
+                return Ok(0);
+            }
+        }
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let count: i64 = if let Some(libs) = allowed_libs {
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT COUNT(*) FROM collections WHERE library_id IS NULL OR library_id IN ({ph})"
+            );
+            let args: Vec<rusqlite::types::Value> =
+                libs.iter().map(|id| id.clone().into()).collect();
+            conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
+                .map_err(|e| e.to_string())?
+        } else {
+            conn.query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+        };
+        Ok(count)
+    }
+
+    pub fn count_playlists_for_user(
+        &self,
+        user_id: &str,
+        is_admin: bool,
+    ) -> Result<i64, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let count: i64 = if is_admin {
+            conn.query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM playlists WHERE owner_id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?
+        };
+        Ok(count)
+    }
+
     pub fn add_playlist_items(&self, playlist_id: &str, item_ids: &[String]) -> Result<(), String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut conn_guard = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let conn = conn_guard.transaction().map_err(|e| e.to_string())?;
         let base_pos: i32 = conn
             .query_row(
                 "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?1",
@@ -392,6 +436,7 @@ impl Database {
             params![now_iso(), playlist_id],
         )
         .map_err(|e| e.to_string())?;
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 

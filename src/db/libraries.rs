@@ -96,6 +96,7 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        self.invalidate_library_id_cache();
         Ok(LibraryRecord {
             id,
             name: name.to_string(),
@@ -186,6 +187,7 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         drop(conn);
+        self.invalidate_library_id_cache();
         if changed == 0 {
             return Ok(None);
         }
@@ -196,6 +198,8 @@ impl Database {
         let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
         conn.execute("DELETE FROM libraries WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        self.invalidate_library_id_cache();
+        self.invalidate_genres_cache();
         Ok(())
     }
 }

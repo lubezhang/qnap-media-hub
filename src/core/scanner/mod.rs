@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,6 +9,40 @@ use walkdir::WalkDir;
 
 static SCAN_REFRESH_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static ACTIVE_SCAN_REGISTRY: OnceLock<Mutex<ActiveScanRegistry>> = OnceLock::new();
+static RESCRAPE_COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+const RESCRAPE_COOLDOWN_WINDOW: Duration = Duration::from_secs(6 * 3600);
+
+fn is_rescrape_in_cooldown(path: &str) -> bool {
+    let map = RESCRAPE_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    if let Some(&t) = guard.get(path) {
+        if t.elapsed() < RESCRAPE_COOLDOWN_WINDOW {
+            return true;
+        }
+        guard.remove(path);
+    }
+    false
+}
+
+fn mark_rescrape_cooldown(path: String) {
+    let map = RESCRAPE_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() > 4096 {
+            guard.retain(|_, t| t.elapsed() < RESCRAPE_COOLDOWN_WINDOW);
+        }
+        guard.insert(path, Instant::now());
+    }
+}
+
+fn clear_rescrape_cooldown(path: &str) {
+    if let Some(map) = RESCRAPE_COOLDOWN.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(path);
+        }
+    }
+}
 
 fn scan_refresh_semaphore() -> &'static Arc<Semaphore> {
     SCAN_REFRESH_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(1)))
@@ -689,7 +723,7 @@ async fn scan_single_library_inner(
             });
         }
     }
-    let started_at = now_iso();
+    let _started_at = now_iso();
     let settings = db.get_settings()?;
     let agent_mode = normalized_library_agent(lib).to_ascii_lowercase();
     let machine_id = db.get_or_create_machine_id();
@@ -738,7 +772,8 @@ async fn scan_single_library_inner(
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
     let mut ignore_cache: HashMap<PathBuf, PlexIgnoreRules> = HashMap::new();
     let existing_states = db.list_library_file_scan_states(&lib.id).unwrap_or_default();
-    let mut unchanged_paths: Vec<String> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::with_capacity(existing_states.len());
+    let mut offline_roots: Vec<String> = Vec::new();
 
     let custom_ignores: Vec<String> = settings
         .custom_ignore_patterns
@@ -776,7 +811,8 @@ async fn scan_single_library_inner(
         }
         let root = Path::new(root_str);
         if !root.is_dir() {
-            tracing::warn!(path = %root_str, "媒体库目录不存在或不可读");
+            tracing::warn!(path = %root_str, "媒体库目录不存在或不可读（疑似挂盘离线），本次跳过 stale 清理");
+            offline_roots.push(root_str.clone());
             continue;
         }
         let root_buf = root.to_path_buf();
@@ -912,8 +948,9 @@ async fn scan_single_library_inner(
                 }
             }
             let mut force_rescrape = false;
+            let path_str = file_path.to_string_lossy().to_string();
+            seen_paths.insert(path_str.clone());
             if let Ok((_, _, fp)) = file_stat(&file_path) {
-                let path_str = file_path.to_string_lossy().to_string();
                 if let Some(st) = existing_states.get(&path_str) {
                     if st.fingerprint == fp {
                         let raw_title =
@@ -926,9 +963,9 @@ async fn scan_single_library_inner(
                         let needs_title_heal = !st.metadata_locked
                             && !st.split_apart
                             && lib.collection_type != "other"
-                            && raw_title;
+                            && raw_title
+                            && !is_rescrape_in_cooldown(&path_str);
                         if !needs_title_heal {
-                            unchanged_paths.push(path_str);
                             processed += 1;
                             matched += 1;
                             if let Some(rep) = reporter.as_deref_mut() {
@@ -942,10 +979,6 @@ async fn scan_single_library_inner(
                                     Some(format!("跳过未变更文件：{fname}")),
                                     false,
                                 );
-                            }
-                            if unchanged_paths.len() >= 500 {
-                                db.batch_touch_media_files_seen(&unchanged_paths, &now_iso())?;
-                                unchanged_paths.clear();
                             }
                             continue;
                         }
@@ -1011,10 +1044,16 @@ async fn scan_single_library_inner(
                 Ok(is_matched) => {
                     if is_matched {
                         matched += 1;
+                        clear_rescrape_cooldown(&path_str);
+                    } else if force_rescrape {
+                        mark_rescrape_cooldown(path_str.clone());
                     }
                 }
                 Err(e) => {
                     failed += 1;
+                    if force_rescrape {
+                        mark_rescrape_cooldown(path_str.clone());
+                    }
                     tracing::warn!(file = %file_path.display(), error = %e, "处理媒体文件失败");
                 }
             }
@@ -1033,10 +1072,6 @@ async fn scan_single_library_inner(
         }
     }
 
-    if !unchanged_paths.is_empty() {
-        db.batch_touch_media_files_seen(&unchanged_paths, &now_iso())?;
-    }
-
     // 用户中途停止时绝不执行清理/回收站标记/去重，防止未遍历的文件被误判缺失
     if stopped {
         return Ok(ScanLibOutcome {
@@ -1048,7 +1083,43 @@ async fn scan_single_library_inner(
         });
     }
 
-    if total > 0 {
+    // 挂盘离线保护：任一配置根目录不可访问时，严禁执行失效清理或清空回收站
+    if !offline_roots.is_empty() {
+        let joined = offline_roots.join(", ");
+        tracing::warn!(library = %lib.name, offline = %joined, "媒体库存在离线目录，已跳过 stale 清理以防误删整库");
+        if let Some(ev) = reporter.as_deref_mut().and_then(|r| r.events) {
+            ev.emit_alert(
+                db,
+                "warn",
+                "scanner",
+                &format!("媒体库「{}」目录离线，已跳过失效清理", lib.name),
+                Some(&format!("离线目录：{joined}")),
+            );
+        }
+        return Ok(ScanLibOutcome {
+            total,
+            processed,
+            matched,
+            failed,
+            stopped: false,
+        });
+    }
+
+    // 仅在存在回收站条目时尝试恢复本次重现的文件
+    if db.count_trashed_items(Some(&lib.id)).unwrap_or(0) > 0 {
+        let restored = db.restore_trashed_items_in_library(&lib.id, &seen_paths)?;
+        if restored > 0 {
+            tracing::info!(library = %lib.name, restored, "已恢复重新出现的媒体条目");
+        }
+    }
+
+    let stale_paths: Vec<String> = existing_states
+        .keys()
+        .filter(|p| !seen_paths.contains(*p))
+        .cloned()
+        .collect();
+
+    if !stale_paths.is_empty() {
         if let Some(rep) = reporter {
             rep.report(
                 "cleaning",
@@ -1061,29 +1132,46 @@ async fn scan_single_library_inner(
                 true,
             );
         }
+        // 大规模消失熔断：单次待清理 >50% 且总数 >20 时强制降级为移入回收站，禁止永久删除
+        let mass_missing = existing_states.len() > 20 && stale_paths.len() * 2 > existing_states.len();
+        if settings.auto_empty_trash && !mass_missing {
+            let pruned = db.prune_stale_files_by_paths(&lib.id, &stale_paths)?;
+            if pruned > 0 {
+                tracing::info!(library = %lib.name, pruned, "已清理失效媒体文件记录");
+            }
+        } else {
+            if mass_missing && settings.auto_empty_trash {
+                tracing::warn!(
+                    library = %lib.name,
+                    stale = stale_paths.len(),
+                    total = existing_states.len(),
+                    "检测到单次消失文件超过 50%，已降级为移入回收站保护数据"
+                );
+            }
+            let trashed = db.mark_stale_files_trashed_by_paths(&lib.id, &stale_paths)?;
+            if trashed > 0 {
+                tracing::info!(library = %lib.name, trashed, "已将缺失媒体标记至回收站");
+            }
+        }
     }
 
-    if settings.auto_empty_trash {
-        let pruned = db.prune_stale_files(&lib.id, &started_at)?;
-        if pruned > 0 {
-            tracing::info!(library = %lib.name, pruned, "已清理失效媒体文件记录");
+    // 仅在本次存在新增/变更/删除文件时才执行去重与 passive checkpoint，空跑增量扫描零写入
+    let had_changes = !stale_paths.is_empty()
+        || seen_paths.iter().any(|p| !existing_states.contains_key(p))
+        || processed != matched
+        || total != existing_states.len() as i64;
+    if had_changes {
+        match db.deduplicate_library_items(&lib.id) {
+            Ok(merged) if merged > 0 => {
+                tracing::info!(library = %lib.name, merged, "已自动合并同库重复影视条目");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(library = %lib.name, error = %e, "自动合并重复影视条目失败");
+            }
         }
-    } else {
-        let trashed = db.mark_stale_files_trashed(&lib.id, &started_at)?;
-        if trashed > 0 {
-            tracing::info!(library = %lib.name, trashed, "已将缺失媒体标记至回收站");
-        }
+        db.checkpoint_passive();
     }
-    match db.deduplicate_library_items(&lib.id) {
-        Ok(merged) if merged > 0 => {
-            tracing::info!(library = %lib.name, merged, "已自动合并同库重复影视条目");
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!(library = %lib.name, error = %e, "自动合并重复影视条目失败");
-        }
-    }
-    db.checkpoint_passive();
     Ok(ScanLibOutcome {
         total,
         processed,
@@ -1091,6 +1179,247 @@ async fn scan_single_library_inner(
         failed,
         stopped: false,
     })
+}
+
+/// 局部目录增量扫描（供 `watcher` 在 `partial_scan_on_change` 开启时避免全库 WalkDir）。
+pub async fn scan_library_dirs_with_probe(
+    db: &Database,
+    paths: &AppPaths,
+    library_id: &str,
+    target_dirs: &[PathBuf],
+    probe: Option<&ProbeManager>,
+    events: Option<&EventBus>,
+) -> Result<ScanJobRecord, String> {
+    if target_dirs.is_empty() {
+        return scan_library_with_probe(db, paths, library_id, probe, events).await;
+    }
+    let Some(lib) = db.get_library(library_id)? else {
+        return Err("媒体库不存在".to_string());
+    };
+    let guard = match try_reserve_library_scan(paths, library_id) {
+        Ok(g) => g,
+        Err(existing_id) => {
+            return Ok(existing_scan_job_or_placeholder(db, existing_id, Some(library_id)));
+        }
+    };
+    let job_id = db.create_scan_job(Some(library_id))?;
+    guard.set_job_id(job_id);
+    let started_at = now_iso();
+    let mut processed = 0i64;
+    let mut matched = 0i64;
+    let mut failed = 0i64;
+    let mut seen_in_dirs: HashSet<String> = HashSet::new();
+    let mut candidate_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut existing_in_dirs: Vec<String> = Vec::new();
+
+    let settings = db.get_settings().unwrap_or_default();
+    let lib_roots: Vec<PathBuf> = lib
+        .paths
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok().or_else(|| Some(PathBuf::from(p))))
+        .collect();
+    let valid_dirs: Vec<(PathBuf, PathBuf)> = target_dirs
+        .iter()
+        .filter_map(|d| {
+            let canon = std::fs::canonicalize(d).ok().unwrap_or_else(|| d.clone());
+            let root = lib_roots.iter().find(|r| canon.starts_with(r))?.clone();
+            Some((root, canon))
+        })
+        .collect();
+
+    if valid_dirs.is_empty() {
+        drop(guard);
+        return scan_library_with_probe(db, paths, library_id, probe, events).await;
+    }
+
+    let existing_states = db.list_library_file_scan_states(&lib.id).unwrap_or_default();
+    let mut dir_exists_any = false;
+    for (root, dir) in &valid_dirs {
+        if !dir.is_dir() {
+            // 目录已被删除：仅将该目录前缀下已登记文件列为 stale
+            let prefix = dir.to_string_lossy().to_string();
+            for p in existing_states.keys() {
+                if p.starts_with(&prefix) {
+                    existing_in_dirs.push(p.clone());
+                }
+            }
+            continue;
+        }
+        dir_exists_any = true;
+        let dir_prefix = dir.to_string_lossy().to_string();
+        for p in existing_states.keys() {
+            if Path::new(p).parent() == Some(dir.as_path()) || p.starts_with(&format!("{dir_prefix}/")) {
+                existing_in_dirs.push(p.clone());
+            }
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let fp = ent.path();
+                if fp.is_file() && parser::is_video_file(&fp) {
+                    candidate_files.push((root.clone(), fp));
+                }
+            }
+        }
+    }
+
+    if !dir_exists_any && existing_in_dirs.is_empty() {
+        db.finish_scan_job(job_id, "completed", 0, 0, 0, 0, None)?;
+        return Ok(find_scan_job_by_id(
+            db,
+            job_id,
+            ScanJobRecord {
+                id: job_id,
+                library_id: Some(lib.id),
+                status: "completed".to_string(),
+                total_files: 0,
+                processed_files: 0,
+                matched_count: 0,
+                failed_count: 0,
+                started_at,
+                finished_at: Some(now_iso()),
+                error_message: None,
+            },
+        ));
+    }
+
+    let _permit = scan_refresh_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "扫描调度信号量已关闭".to_string())?;
+    let agent_mode = normalized_library_agent(&lib).to_ascii_lowercase();
+    let machine_id = db.get_or_create_machine_id();
+    let (plex_agent, tmdb, public_meta) = match agent_mode.as_str() {
+        crate::core::dict::AGENT_NONE | crate::core::dict::AGENT_LOCAL_MEDIA => (None, None, None),
+        crate::core::dict::AGENT_PLEX_MOVIE | crate::core::dict::AGENT_PLEX_SERIES => (
+            PlexAgentClient::from_settings(&settings, Some(&lib), None, &machine_id),
+            None,
+            None,
+        ),
+        crate::core::dict::AGENT_TMDB => (None, TmdbClient::from_settings(&settings), None),
+        crate::core::dict::AGENT_PUBLIC => {
+            (None, None, Some(PublicMetadataClient::from_settings(&settings)))
+        }
+        _ => {
+            let pa = PlexAgentClient::from_settings(&settings, Some(&lib), None, &machine_id);
+            let tc = TmdbClient::from_settings(&settings);
+            let pm = if pa.is_none() && tc.is_none() && settings.enable_public_fallback {
+                Some(PublicMetadataClient::from_settings(&settings))
+            } else {
+                None
+            };
+            (pa, tc, pm)
+        }
+    };
+    let disable_nfo = agent_mode == crate::core::dict::AGENT_NONE;
+    let allow_local_assets = !disable_nfo && lib.prefer_nfo && settings.prefer_local_assets;
+    let col_threshold = lib
+        .agent_prefs
+        .auto_collection_threshold
+        .unwrap_or(settings.min_collection_size);
+    let allow_auto_collections =
+        settings.auto_collections_enabled && lib.auto_collections && col_threshold > 0;
+    let active_probe = if settings.enable_ffprobe {
+        probe.filter(|p| p.has_ffprobe())
+    } else {
+        None
+    };
+
+    let mut seen_series: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
+    let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
+    let total: i64 = candidate_files.len() as i64;
+    for (root, file_path) in candidate_files {
+        let p_str = file_path.to_string_lossy().to_string();
+        seen_in_dirs.insert(p_str.clone());
+        if let Ok((_, _, fp)) = file_stat(&file_path) {
+            if let Some(st) = existing_states.get(&p_str) {
+                if st.fingerprint == fp {
+                    processed += 1;
+                    matched += 1;
+                    continue;
+                }
+            }
+        }
+        let res = if lib.collection_type == "tvshows" {
+            episode::process_episode(
+                db,
+                paths,
+                &lib,
+                &root,
+                &file_path,
+                allow_local_assets,
+                plex_agent.as_ref(),
+                tmdb.as_ref(),
+                public_meta.as_ref(),
+                active_probe,
+                &mut seen_series,
+                &mut season_cache,
+                false,
+            )
+            .await
+        } else if lib.collection_type == "other" {
+            other::process_other_video(db, &lib, &file_path, active_probe).await
+        } else {
+            movie::process_movie(
+                db,
+                paths,
+                &lib,
+                &file_path,
+                1,
+                allow_local_assets,
+                allow_auto_collections,
+                plex_agent.as_ref(),
+                tmdb.as_ref(),
+                public_meta.as_ref(),
+                active_probe,
+                false,
+            )
+            .await
+        };
+        processed += 1;
+        match res {
+            Ok(true) => matched += 1,
+            Ok(false) => {}
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(file = %file_path.display(), error = %e, "局部扫描处理文件失败");
+            }
+        }
+    }
+
+    let stale_paths: Vec<String> = existing_in_dirs
+        .into_iter()
+        .filter(|p| !seen_in_dirs.contains(p))
+        .collect();
+    if !stale_paths.is_empty() {
+        if settings.auto_empty_trash {
+            let _ = db.prune_stale_files_by_paths(&lib.id, &stale_paths);
+        } else {
+            let _ = db.mark_stale_files_trashed_by_paths(&lib.id, &stale_paths);
+        }
+    }
+    db.checkpoint_passive();
+    db.finish_scan_job(job_id, "completed", total, processed, matched, failed, None)?;
+    if let Some(ev) = events {
+        ev.publish(ServerEvent::LibraryUpdated {
+            library_id: Some(lib.id.clone()),
+        });
+    }
+    Ok(find_scan_job_by_id(
+        db,
+        job_id,
+        ScanJobRecord {
+            id: job_id,
+            library_id: Some(lib.id),
+            status: "completed".to_string(),
+            total_files: total,
+            processed_files: processed,
+            matched_count: matched,
+            failed_count: failed,
+            started_at,
+            finished_at: Some(now_iso()),
+            error_message: None,
+        },
+    ))
 }
 
 pub(super) fn file_stat(path: &Path) -> Result<(i64, i64, String), String> {

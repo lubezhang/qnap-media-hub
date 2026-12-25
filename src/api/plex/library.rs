@@ -1,13 +1,9 @@
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::Path;
 
-use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use image::imageops::FilterType;
-use image::ImageFormat;
 
 use crate::api::plex::require_plex_user;
 use crate::api::plex::xml::{media_container, respond, PlexNode};
@@ -284,6 +280,7 @@ pub async fn metadata_thumb(
         AxumPath((id, "Primary".to_string())),
         method,
         headers,
+        Query(HashMap::new()),
     )
     .await
 }
@@ -299,6 +296,7 @@ pub async fn metadata_art(
         AxumPath((id, "Backdrop".to_string())),
         method,
         headers,
+        Query(HashMap::new()),
     )
     .await
 }
@@ -597,23 +595,9 @@ pub async fn library_part_file(
 
 // ---------- Photo Transcode (Local image resize with cache, pure Rust) ----------
 
-fn snap_thumb_dim(raw: u32) -> u32 {
-    const BUCKETS: &[u32] = &[120, 240, 320, 480, 640, 960, 1280, 1920];
-    let clamped = raw.clamp(32, 1920);
-    *BUCKETS
-        .iter()
-        .find(|&&b| b >= clamped)
-        .unwrap_or(&1920)
-}
-
-fn photo_transcode_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
-    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
-}
-
 pub async fn photo_transcode(
     State(state): State<AppState>,
+    method: Method,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
@@ -624,18 +608,14 @@ pub async fn photo_transcode(
     let Some(url) = query.get("url") else {
         return json_error(StatusCode::BAD_REQUEST, "缺少 url 参数");
     };
-    let width = snap_thumb_dim(
-        query
-            .get("width")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(400),
-    );
-    let height = snap_thumb_dim(
-        query
-            .get("height")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(600),
-    );
+    let width = query
+        .get("width")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(400);
+    let height = query
+        .get("height")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(600);
 
     // 仅允许映射已知的 `/library/metadata/{id}/thumb|art` 路径，严防路径穿越、越权或 SSRF
     let trimmed = url.trim_start_matches('/');
@@ -648,92 +628,36 @@ pub async fn photo_transcode(
         return json_error(StatusCode::FORBIDDEN, "无权访问该图片");
     }
     let img_kind = parts[3];
-    let src_path = resolve_local_image_path(&state, item_id, img_kind);
-    let Some(src_path) = src_path else {
+    let Some(src_path) = resolve_local_image_path(&state, item_id, img_kind) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-
-    let cache_dir = state.paths.images_dir.join("thumbs");
-    let cache_key = crate::db::stable_id(&format!("{src_path}:{width}x{height}"));
-    let cache_file = cache_dir.join(format!("{cache_key}.jpg"));
-
-    if cache_file.is_file() {
-        return serve_file_with_range(
-            &cache_file,
-            &Method::GET,
-            &headers,
-            "image/jpeg",
-            format!("\"{cache_key}\""),
-            Some("public, max-age=604800"),
-        )
-        .await
-        .0;
-    }
-
-    let Ok(_permit) = photo_transcode_sem().acquire().await else {
-        return json_error(StatusCode::SERVICE_UNAVAILABLE, "缩略图队列繁忙");
-    };
-
-    let raw_bytes = match tokio::fs::read(&src_path).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-
-    let resized = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let img = image::load_from_memory(&raw_bytes).map_err(|e| e.to_string())?;
-        let thumb = img.resize(width, height, FilterType::Triangle);
-        let mut buf = Cursor::new(Vec::new());
-        thumb
-            .write_to(&mut buf, ImageFormat::Jpeg)
-            .map_err(|e| e.to_string())?;
-        Ok(buf.into_inner())
-    })
-    .await;
-
-    match resized {
-        Ok(Ok(jpg_bytes)) => {
-            let _ = tokio::fs::create_dir_all(&cache_dir).await;
-            let _ = tokio::fs::write(&cache_file, &jpg_bytes).await;
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"))
-                .header(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=604800"))
-                .body(Body::from(jpg_bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        _ => {
-            // 若图片解码失败（如测试用 mock jpeg），回退原文件直出
-            serve_file_with_range(
-                Path::new(&src_path),
-                &Method::GET,
-                &headers,
-                mime_guess::from_path(&src_path).first_or_octet_stream().as_ref(),
-                format!("\"{cache_key}-raw\""),
-                Some("public, max-age=3600"),
-            )
-            .await
-            .0
-        }
-    }
+    crate::api::stream::serve_resized_image_cached(
+        &state.paths,
+        &src_path,
+        width,
+        height,
+        &method,
+        &headers,
+    )
+    .await
 }
 
 pub(super) fn resolve_local_image_path(state: &AppState, id: &str, kind: &str) -> Option<String> {
-    if let Ok(Some(col)) = state.db.get_collection(id) {
-        return col.poster_path;
+    if let Some(item) = state.db.get_media_item(id).ok().flatten() {
+        let p = match kind {
+            "art" => item.image_paths.backdrop,
+            _ => item.image_paths.primary.or(item.image_paths.thumb),
+        };
+        return p.or_else(|| {
+            let sid = item.series_id.as_ref()?;
+            let series = state.db.get_media_item(sid).ok().flatten()?;
+            match kind {
+                "art" => series.image_paths.backdrop,
+                _ => series.image_paths.primary,
+            }
+        });
     }
-    let item = state.db.get_media_item(id).ok().flatten()?;
-    let p = match kind {
-        "art" => item.image_paths.backdrop,
-        _ => item.image_paths.primary.or(item.image_paths.thumb),
-    };
-    p.or_else(|| {
-        let sid = item.series_id.as_ref()?;
-        let series = state.db.get_media_item(sid).ok().flatten()?;
-        match kind {
-            "art" => series.image_paths.backdrop,
-            _ => series.image_paths.primary,
-        }
-    })
+    state.db.get_collection(id).ok().flatten()?.poster_path
 }
 
 /// 纯 Direct Play 模式：明确返回 501，不提供服务端视频转码。

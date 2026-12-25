@@ -328,7 +328,258 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
+        if deleted > 0 {
+            self.invalidate_genres_cache();
+        }
         Ok(deleted)
+    }
+
+    pub fn prune_stale_files_by_paths(
+        &self,
+        library_id: &str,
+        stale_paths: &[String],
+    ) -> Result<usize, String> {
+        if stale_paths.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut deleted = 0usize;
+        for chunk in stale_paths.chunks(FILE_BATCH_CHUNK) {
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "DELETE FROM media_files
+                 WHERE path IN ({ph})
+                   AND item_id IN (SELECT id FROM media_items WHERE library_id = ?)"
+            );
+            let mut args: Vec<rusqlite::types::Value> =
+                chunk.iter().map(|p| p.clone().into()).collect();
+            args.push(library_id.to_string().into());
+            deleted += tx
+                .execute(&sql, rusqlite::params_from_iter(args))
+                .map_err(|e| e.to_string())?;
+        }
+        if deleted > 0 {
+            tx.execute(
+                "DELETE FROM media_items
+                 WHERE library_id = ?1 AND item_type IN ('Movie', 'Episode')
+                   AND id NOT IN (SELECT DISTINCT item_id FROM media_files)",
+                params![library_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM media_items
+                 WHERE library_id = ?1 AND item_type = 'Season'
+                   AND id NOT IN (SELECT DISTINCT parent_id FROM media_items WHERE item_type = 'Episode' AND parent_id IS NOT NULL)",
+                params![library_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM media_items
+                 WHERE library_id = ?1 AND item_type = 'Series'
+                   AND id NOT IN (SELECT DISTINCT series_id FROM media_items WHERE item_type = 'Episode' AND series_id IS NOT NULL)",
+                params![library_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM collections WHERE is_manual = 0
+                   AND id NOT IN (SELECT DISTINCT collection_id FROM collection_items)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        if deleted > 0 {
+            self.invalidate_genres_cache();
+        }
+        Ok(deleted)
+    }
+
+    pub fn mark_stale_files_trashed_by_paths(
+        &self,
+        library_id: &str,
+        stale_paths: &[String],
+    ) -> Result<usize, String> {
+        if stale_paths.is_empty() {
+            return Ok(0);
+        }
+        let now = now_iso();
+        let mut conn_guard = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let conn = conn_guard.transaction().map_err(|e| e.to_string())?;
+        let mut candidate_item_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut stale_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for p in stale_paths {
+            stale_set.insert(p.as_str());
+        }
+        for chunk in stale_paths.chunks(FILE_BATCH_CHUNK) {
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT f.item_id FROM media_files f
+                 JOIN media_items m ON m.id = f.item_id
+                 WHERE m.library_id = ? AND f.path IN ({ph})"
+            );
+            let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            args.push(library_id.to_string().into());
+            for p in chunk {
+                args.push(p.clone().into());
+            }
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for r in rows.flatten() {
+                candidate_item_ids.insert(r);
+            }
+        }
+        let mut marked = 0usize;
+        if !candidate_item_ids.is_empty() {
+            let cand_vec: Vec<String> = candidate_item_ids.into_iter().collect();
+            let mut all_stale_items: Vec<String> = Vec::new();
+            for chunk in cand_vec.chunks(FILE_BATCH_CHUNK) {
+                let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT item_id, path FROM media_files WHERE item_id IN ({ph})");
+                let args: Vec<rusqlite::types::Value> =
+                    chunk.iter().map(|id| id.clone().into()).collect();
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(args), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut has_live: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for r in rows.flatten() {
+                    if !stale_set.contains(r.1.as_str()) {
+                        has_live.insert(r.0);
+                    }
+                }
+                for id in chunk {
+                    if !has_live.contains(id) {
+                        all_stale_items.push(id.clone());
+                    }
+                }
+            }
+            for chunk in all_stale_items.chunks(FILE_BATCH_CHUNK) {
+                let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "UPDATE media_items SET trashed_at = ?, updated_at = ?
+                     WHERE id IN ({ph}) AND trashed_at IS NULL"
+                );
+                let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+                args.push(now.clone().into());
+                args.push(now.clone().into());
+                for id in chunk {
+                    args.push(id.clone().into());
+                }
+                marked += conn
+                    .execute(&sql, rusqlite::params_from_iter(args))
+                    .map_err(|e| e.to_string())?;
+            }
+            if marked > 0 {
+                conn.execute(
+                    "UPDATE media_items SET trashed_at = ?1, updated_at = ?1
+                     WHERE library_id = ?2 AND item_type = 'Season' AND trashed_at IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM media_items e
+                           WHERE e.parent_id = media_items.id AND e.item_type = 'Episode' AND e.trashed_at IS NULL
+                       )",
+                    params![now, library_id],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "UPDATE media_items SET trashed_at = ?1, updated_at = ?1
+                     WHERE library_id = ?2 AND item_type = 'Series' AND trashed_at IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM media_items e
+                           WHERE e.series_id = media_items.id AND e.item_type = 'Episode' AND e.trashed_at IS NULL
+                       )",
+                    params![now, library_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        conn.commit().map_err(|e| e.to_string())?;
+        if marked > 0 {
+            self.invalidate_genres_cache();
+        }
+        Ok(marked)
+    }
+
+    pub fn restore_trashed_items_in_library(
+        &self,
+        library_id: &str,
+        seen_paths: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        if seen_paths.is_empty() {
+            return Ok(0);
+        }
+        let now = now_iso();
+        let mut conn_guard = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let conn = conn_guard.transaction().map_err(|e| e.to_string())?;
+        let trashed_files: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT f.item_id, f.path FROM media_files f
+                     JOIN media_items m ON m.id = f.item_id
+                     WHERE m.library_id = ?1 AND m.trashed_at IS NOT NULL",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![library_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        let restore_ids: Vec<String> = trashed_files
+            .into_iter()
+            .filter(|(_, p)| seen_paths.contains(p))
+            .map(|(id, _)| id)
+            .collect();
+        let mut restored = 0usize;
+        for chunk in restore_ids.chunks(FILE_BATCH_CHUNK) {
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "UPDATE media_items SET trashed_at = NULL, updated_at = ?
+                 WHERE id IN ({ph}) AND trashed_at IS NOT NULL"
+            );
+            let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            args.push(now.clone().into());
+            for id in chunk {
+                args.push(id.clone().into());
+            }
+            restored += conn
+                .execute(&sql, rusqlite::params_from_iter(args))
+                .map_err(|e| e.to_string())?;
+        }
+        if restored > 0 {
+            conn.execute(
+                "UPDATE media_items SET trashed_at = NULL, updated_at = ?1
+                 WHERE library_id = ?2 AND item_type = 'Season' AND trashed_at IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM media_items e
+                       WHERE e.parent_id = media_items.id AND e.item_type = 'Episode' AND e.trashed_at IS NULL
+                   )",
+                params![now, library_id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE media_items SET trashed_at = NULL, updated_at = ?1
+                 WHERE library_id = ?2 AND item_type = 'Series' AND trashed_at IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM media_items e
+                       WHERE e.series_id = media_items.id AND e.item_type = 'Episode' AND e.trashed_at IS NULL
+                   )",
+                params![now, library_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.commit().map_err(|e| e.to_string())?;
+        if restored > 0 {
+            self.invalidate_genres_cache();
+        }
+        Ok(restored)
     }
 
     pub fn mark_stale_files_trashed(
@@ -337,7 +588,8 @@ impl Database {
         scan_started_at: &str,
     ) -> Result<usize, String> {
         let now = now_iso();
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut conn_guard = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let conn = conn_guard.transaction().map_err(|e| e.to_string())?;
         // 若某个条目所有文件都未在本次扫描出现，则标记 trashed_at；存在任意可见文件的则保持在线
         let marked = conn
             .execute(
@@ -416,6 +668,8 @@ impl Database {
             params![now, library_id],
         )
         .map_err(|e| e.to_string())?;
+        conn.commit().map_err(|e| e.to_string())?;
+        self.invalidate_genres_cache();
         Ok(marked)
     }
 
@@ -683,15 +937,11 @@ impl Database {
 
     // ---------- Batch Loaders & Fast Incremental Scan Helpers ----------
 
-    pub fn batch_list_media_files(
-        &self,
+    pub(crate) fn batch_list_media_files_conn(
+        conn: &rusqlite::Connection,
         item_ids: &[&str],
     ) -> Result<HashMap<String, Vec<MediaFileRecord>>, String> {
         let mut out: HashMap<String, Vec<MediaFileRecord>> = HashMap::new();
-        if item_ids.is_empty() {
-            return Ok(out);
-        }
-        let conn = self.read_lock()?;
         for chunk in item_ids.chunks(FILE_BATCH_CHUNK) {
             let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
@@ -712,15 +962,22 @@ impl Database {
         Ok(out)
     }
 
-    pub fn batch_list_streams(
+    pub fn batch_list_media_files(
         &self,
+        item_ids: &[&str],
+    ) -> Result<HashMap<String, Vec<MediaFileRecord>>, String> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read_lock()?;
+        Self::batch_list_media_files_conn(&conn, item_ids)
+    }
+
+    pub(crate) fn batch_list_streams_conn(
+        conn: &rusqlite::Connection,
         file_ids: &[&str],
     ) -> Result<HashMap<String, Vec<MediaStreamRecord>>, String> {
         let mut out: HashMap<String, Vec<MediaStreamRecord>> = HashMap::new();
-        if file_ids.is_empty() {
-            return Ok(out);
-        }
-        let conn = self.read_lock()?;
         for chunk in file_ids.chunks(FILE_BATCH_CHUNK) {
             let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
@@ -767,15 +1024,22 @@ impl Database {
         Ok(out)
     }
 
-    pub fn batch_list_subtitles(
+    pub fn batch_list_streams(
         &self,
+        file_ids: &[&str],
+    ) -> Result<HashMap<String, Vec<MediaStreamRecord>>, String> {
+        if file_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read_lock()?;
+        Self::batch_list_streams_conn(&conn, file_ids)
+    }
+
+    pub(crate) fn batch_list_subtitles_conn(
+        conn: &rusqlite::Connection,
         file_ids: &[&str],
     ) -> Result<HashMap<String, Vec<ExternalSubtitleRecord>>, String> {
         let mut out: HashMap<String, Vec<ExternalSubtitleRecord>> = HashMap::new();
-        if file_ids.is_empty() {
-            return Ok(out);
-        }
-        let conn = self.read_lock()?;
         for chunk in file_ids.chunks(FILE_BATCH_CHUNK) {
             let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
@@ -811,16 +1075,23 @@ impl Database {
         Ok(out)
     }
 
-    pub fn batch_get_stream_prefs(
+    pub fn batch_list_subtitles(
         &self,
+        file_ids: &[&str],
+    ) -> Result<HashMap<String, Vec<ExternalSubtitleRecord>>, String> {
+        if file_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read_lock()?;
+        Self::batch_list_subtitles_conn(&conn, file_ids)
+    }
+
+    pub(crate) fn batch_get_stream_prefs_conn(
+        conn: &rusqlite::Connection,
         user_id: &str,
         file_ids: &[&str],
     ) -> Result<HashMap<String, UserMediaStreamPref>, String> {
         let mut out = HashMap::new();
-        if file_ids.is_empty() {
-            return Ok(out);
-        }
-        let conn = self.read_lock()?;
         for chunk in file_ids.chunks(FILE_BATCH_CHUNK) {
             let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
@@ -850,6 +1121,18 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    pub fn batch_get_stream_prefs(
+        &self,
+        user_id: &str,
+        file_ids: &[&str],
+    ) -> Result<HashMap<String, UserMediaStreamPref>, String> {
+        if file_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.read_lock()?;
+        Self::batch_get_stream_prefs_conn(&conn, user_id, file_ids)
     }
 
     pub fn list_library_file_scan_states(

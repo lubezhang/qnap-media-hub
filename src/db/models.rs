@@ -336,6 +336,7 @@ pub struct ItemQuery {
     pub ids: Vec<String>,
     pub search_term: Option<String>,
     pub person: Option<String>,
+    pub genre: Option<String>,
     pub recursive: bool,
     pub sort_by: Option<String>,
     pub sort_desc: bool,

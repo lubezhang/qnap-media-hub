@@ -233,49 +233,72 @@
     const PAGE_SIZE = 200;
     let currentItems = [];
     let currentTotal = 0;
-    const renderItemsView = (items) => {
+    let reloadSeq = 0;
+    let reloadCtrl = null;
+    let searchDebounceTimer = null;
+    const updateMoreWrap = () => {
+      const moreWrap = $('#b-more-wrap', root);
+      if (!moreWrap) return;
+      if (currentItems.length < currentTotal) {
+        moreWrap.innerHTML = `<button type="button" class="btn" id="b-load-more">加载更多（已显示 ${currentItems.length} / ${currentTotal}）</button>`;
+        $('#b-load-more', moreWrap).onclick = () => reload({ append: true });
+      } else {
+        moreWrap.innerHTML = '';
+      }
+    };
+    const renderItemsView = (items, { appended = null } = {}) => {
       const grid = $('#b-grid', root);
       if (!grid || !grid.isConnected) return;
-      let shown = items;
-      if (activeGenre) {
-        shown = shown.filter((i) => (i.genres || []).some((g) => g.toLowerCase() === activeGenre.toLowerCase()));
-      }
-      const flt = $('#b-filter', root).value;
-      if (flt === 'unplayed') shown = shown.filter((i) => !i.user_data?.played);
-      if (flt === 'played') shown = shown.filter((i) => i.user_data?.played);
-      if (flt === 'favorite') shown = shown.filter((i) => i.user_data?.is_favorite);
       grid.className = densityClass();
-      grid.innerHTML = shown.length ? shown.map((i) => renderPosterCard(i)).join('') : '<div class="muted">未找到匹配媒体</div>';
-      window.QnapMediaMenu?.setChangeHandler(() => reload({ silent: true }));
-      window.QnapMediaMenu?.setContainerOrder(shown);
-      bindPosterClicks(grid, shown);
-      const moreWrap = $('#b-more-wrap', root);
-      if (moreWrap) {
-        if (currentItems.length < currentTotal) {
-          moreWrap.innerHTML = `<button type="button" class="btn" id="b-load-more">加载更多（已显示 ${currentItems.length} / ${currentTotal}）</button>`;
-          $('#b-load-more', moreWrap).onclick = () => reload({ append: true });
-        } else {
-          moreWrap.innerHTML = '';
-        }
+      if (appended && appended.length && grid.querySelector('[data-id]')) {
+        const frag = document.createElement('div');
+        frag.innerHTML = appended.map((i) => renderPosterCard(i)).join('');
+        const newNodes = Array.from(frag.children);
+        newNodes.forEach((n) => grid.appendChild(n));
+        bindPosterClicks(grid, appended);
+      } else {
+        grid.innerHTML = items.length ? items.map((i) => renderPosterCard(i)).join('') : '<div class="muted">未找到匹配媒体</div>';
+        bindPosterClicks(grid, items);
       }
+      window.QnapMediaMenu?.setChangeHandler(() => reload({ silent: true }));
+      window.QnapMediaMenu?.setContainerOrder(items);
+      updateMoreWrap();
     };
     const reload = async ({ silent = false, append = false } = {}) => {
       const gridEl = $('#b-grid', root);
       if (silent && (!gridEl || !gridEl.isConnected)) return;
+      if (reloadCtrl) { try { reloadCtrl.abort(); } catch { /* ignore */ } }
+      reloadCtrl = new AbortController();
+      const mySeq = ++reloadSeq;
       const [sort_by, order] = $('#b-sort', root).value.split(':');
       const offset = append ? currentItems.length : 0;
+      const limit = (silent && !append)
+        ? Math.min(500, Math.max(PAGE_SIZE, currentItems.length))
+        : PAGE_SIZE;
       const params = new URLSearchParams({
         types: $('#b-type', root).value,
-        limit: String(PAGE_SIZE),
+        limit: String(limit),
         offset: String(offset),
         sort_by,
         sort_order: order,
       });
       if (libId) params.set('library_id', libId);
       if (activePerson) params.set('person', activePerson);
+      if (activeGenre) params.set('genre', activeGenre);
+      const flt = $('#b-filter', root).value;
+      if (flt === 'played') params.set('played', 'true');
+      if (flt === 'unplayed') params.set('unplayed', 'true');
+      if (flt === 'favorite') params.set('favorite', 'true');
       const q = $('#b-search', root).value.trim();
       if (q) params.set('q', q);
-      const data = await api(`/api/admin/media?${params}`);
+      let data;
+      try {
+        data = await api(`/api/admin/media?${params}`, { signal: reloadCtrl.signal });
+      } catch (e) {
+        if (e?.name === 'AbortError' || mySeq !== reloadSeq) return;
+        throw e;
+      }
+      if (mySeq !== reloadSeq) return;
       const grid = $('#b-grid', root);
       if (!grid || !grid.isConnected) return;
       const pageItems = data.items || [];
@@ -285,9 +308,14 @@
       if (silent && !append && fp === lastGridFp) return;
       lastGridFp = fp;
       const prevScroll = root.scrollTop;
-      renderItemsView(currentItems);
+      renderItemsView(currentItems, { appended: append ? pageItems : null });
       if (silent) root.scrollTop = prevScroll;
     };
+
+    window.QnapApp?.registerRouteCleanup?.(() => {
+      clearTimeout(searchDebounceTimer);
+      if (reloadCtrl) { try { reloadCtrl.abort(); } catch { /* ignore */ } }
+    });
 
     window.QnapApp?.setLiveRefreshHandler?.({
       kind: 'library',
@@ -308,10 +336,19 @@
       };
     }
 
-    $('#b-type', root).onchange = reload;
-    $('#b-filter', root).onchange = reload;
-    $('#b-sort', root).onchange = reload;
-    $('#b-search', root).onkeydown = (e) => { if (e.key === 'Enter') reload(); };
+    $('#b-type', root).onchange = () => reload();
+    $('#b-filter', root).onchange = () => reload();
+    $('#b-sort', root).onchange = () => reload();
+    $('#b-search', root).oninput = () => {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => reload(), 300);
+    };
+    $('#b-search', root).onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        clearTimeout(searchDebounceTimer);
+        reload();
+      }
+    };
     if ($('#b-scan-lib', root)) {
       $('#b-scan-lib', root).onclick = async () => {
         try {

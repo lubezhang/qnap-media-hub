@@ -1542,8 +1542,10 @@
 
     const startPolling = (jobId) => {
       stopPoll();
+      window.QI?.onModalClose?.(stopPoll);
       pollTimer = setInterval(async () => {
-        if (!document.body.contains(body)) {
+        const modal = $('#generic-modal');
+        if (!document.body.contains(body) || !modal || modal.classList.contains('hidden')) {
           stopPoll();
           return;
         }

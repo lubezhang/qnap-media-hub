@@ -53,13 +53,38 @@ async fn access_log_middleware(req: Request, next: Next) -> Response {
     let resp = next.run(req).await;
     let status = resp.status().as_u16();
     let ms = started.elapsed().as_millis();
-    tracing::info!(
-        method = %method,
-        uri = %format!("{path}{query_safe}"),
-        status,
-        ms,
-        "HTTP 请求"
-    );
+    // 对高频图片/探活/206 分片请求在正常态降级 DEBUG，避免刷屏与唤醒 QNAP 机械盘
+    let is_noisy = status == 206
+        || path.contains("/Images/")
+        || path.contains("/photo/:/transcode")
+        || path.ends_with("/System/Ping")
+        || path.ends_with("/thumb")
+        || path.ends_with("/art");
+    if status >= 400 {
+        tracing::warn!(
+            method = %method,
+            uri = %format!("{path}{query_safe}"),
+            status,
+            ms,
+            "HTTP 请求"
+        );
+    } else if is_noisy {
+        tracing::debug!(
+            method = %method,
+            uri = %format!("{path}{query_safe}"),
+            status,
+            ms,
+            "HTTP 请求"
+        );
+    } else {
+        tracing::info!(
+            method = %method,
+            uri = %format!("{path}{query_safe}"),
+            status,
+            ms,
+            "HTTP 请求"
+        );
+    }
     resp
 }
 
@@ -688,6 +713,22 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/favicon.ico",
             head(web::favicon_ico).get(web::favicon_ico),
+        )
+        .layer(
+            tower_http::compression::CompressionLayer::new()
+                .gzip(true)
+                .compress_when(|_status, _version, headers: &http::HeaderMap, _extensions: &http::Extensions| {
+                    let ct = headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    !(ct.starts_with("video/")
+                        || ct.starts_with("audio/")
+                        || ct.starts_with("image/")
+                        || ct.starts_with("application/octet-stream")
+                        || ct.starts_with("text/event-stream"))
+                }),
         )
         .layer(middleware::from_fn(access_log_middleware))
         .layer(

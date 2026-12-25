@@ -95,7 +95,14 @@ impl PlexNode {
     }
 
     pub fn to_xml_element(&self) -> String {
-        let mut s = format!("<{}", self.tag);
+        let mut s = String::with_capacity(256);
+        self.write_xml_to(&mut s);
+        s
+    }
+
+    pub fn write_xml_to(&self, s: &mut String) {
+        s.push('<');
+        s.push_str(&self.tag);
         for (k, v) in &self.attrs {
             s.push(' ');
             s.push_str(k);
@@ -108,13 +115,12 @@ impl PlexNode {
         } else {
             s.push('>');
             for ch in &self.children {
-                s.push_str(&ch.to_xml_element());
+                ch.write_xml_to(s);
             }
             s.push_str("</");
             s.push_str(&self.tag);
             s.push('>');
         }
-        s
     }
 
     pub fn to_xml_doc(&self) -> String {

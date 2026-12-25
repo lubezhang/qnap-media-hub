@@ -144,7 +144,13 @@ impl SchedulerHandle {
                     .get_settings()
                     .map(|s| s.butler_backup_keep)
                     .unwrap_or(4);
-                let (file, size, pruned) = create_database_backup(db, paths, keep)?;
+                let db_c = db.clone();
+                let paths_c = paths.clone();
+                let (file, size, pruned) = tokio::task::spawn_blocking(move || {
+                    create_database_backup(&db_c, &paths_c, keep)
+                })
+                .await
+                .map_err(|e| format!("备份任务异常: {e}"))??;
                 events.emit_alert(
                     db,
                     "info",
@@ -155,25 +161,43 @@ impl SchedulerHandle {
                 format!("已生成备份 {file}（{size} B，清理旧备份 {pruned} 份）")
             }
             "db_optimize" => {
-                db.run_optimize()?;
-                "SQLite PRAGMA optimize 完成".to_string()
+                let db_c = db.clone();
+                tokio::task::spawn_blocking(move || {
+                    db_c.run_optimize()?;
+                    db_c.checkpoint();
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|e| format!("优化任务异常: {e}"))??;
+                "SQLite PRAGMA optimize 与 WAL checkpoint 完成".to_string()
             }
             "clean_bundles" => {
-                let (removed_imgs, removed_tmp, freed) = clean_bundles(db, paths)?;
+                let db_c = db.clone();
+                let paths_c = paths.clone();
+                let (removed_imgs, removed_tmp, freed) = tokio::task::spawn_blocking(move || {
+                    clean_bundles(&db_c, &paths_c)
+                })
+                .await
+                .map_err(|e| format!("清理任务异常: {e}"))??;
                 format!("已清理 {removed_imgs} 个孤立图片、{removed_tmp} 个临时文件（释放 {freed} B）")
             }
             "cleanup_thumbs" => {
                 let thumbs_dir = paths.images_dir.join("thumbs");
-                let removed = cleanup_old_files(&thumbs_dir, Duration::from_secs(30 * 86400));
                 let max_mb = db
                     .get_settings()
                     .map(|s| s.thumb_cache_max_mb)
                     .unwrap_or(512);
-                let (lru_removed, lru_freed) = if max_mb > 0 {
-                    enforce_dir_size_limit(&thumbs_dir, max_mb.saturating_mul(1024 * 1024))
-                } else {
-                    (0, 0)
-                };
+                let (removed, lru_removed, lru_freed) = tokio::task::spawn_blocking(move || {
+                    let rem = cleanup_old_files(&thumbs_dir, Duration::from_secs(30 * 86400));
+                    let (lr, lf) = if max_mb > 0 {
+                        enforce_dir_size_limit(&thumbs_dir, max_mb.saturating_mul(1024 * 1024))
+                    } else {
+                        (0, 0)
+                    };
+                    (rem, lr, lf)
+                })
+                .await
+                .map_err(|e| format!("缩略图清理异常: {e}"))?;
                 if lru_removed > 0 {
                     format!(
                         "已清理 {removed} 个过期缩略图，按容量上限（{max_mb} MB）LRU 淘汰 {lru_removed} 个（释放 {lru_freed} B）"
@@ -187,7 +211,10 @@ impl SchedulerHandle {
                 format!("已回收 {removed} 个超时会话")
             }
             "empty_trash" => {
-                let removed = db.empty_trash(None)?;
+                let db_c = db.clone();
+                let removed = tokio::task::spawn_blocking(move || db_c.empty_trash(None))
+                    .await
+                    .map_err(|e| format!("清空回收站异常: {e}"))??;
                 format!("已清空回收站，移除 {removed} 条失效记录")
             }
             "check_update" => {
@@ -209,6 +236,21 @@ impl SchedulerHandle {
         sessions: SessionTracker,
         updater: UpdaterManager,
     ) {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        drop(self.start_with_shutdown(db, paths, probe, events, sessions, updater, rx));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_shutdown(
+        &self,
+        db: Database,
+        paths: Arc<AppPaths>,
+        probe: ProbeManager,
+        events: EventBus,
+        sessions: SessionTracker,
+        updater: UpdaterManager,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
         let handle = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -219,7 +261,18 @@ impl SchedulerHandle {
             let mut last_butler_date: Option<String> = None;
 
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
                 let settings = db.get_settings().unwrap_or_default();
 
                 if settings.butler_cleanup_sessions
@@ -309,7 +362,7 @@ impl SchedulerHandle {
                     }
                 }
             }
-        });
+        })
     }
 }
 

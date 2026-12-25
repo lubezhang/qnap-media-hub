@@ -431,11 +431,10 @@ pub async fn get_dashboard(
         .unwrap_or(7)
         .clamp(1, 90);
     let counts = state.db.get_counts().unwrap_or_default();
-    let collections_count = state.db.list_collections(None, None).map(|c| c.len()).unwrap_or(0);
+    let collections_count = state.db.count_collections(None).unwrap_or(0);
     let playlists_count = state
         .db
-        .list_playlists_for_user(&user.id, true)
-        .map(|p| p.len())
+        .count_playlists_for_user(&user.id, true)
         .unwrap_or(0);
     let trashed_count = state.db.count_trashed_items(None).unwrap_or(0);
     let analytics = state.db.get_dashboard_analytics(days).unwrap_or_default();
@@ -1199,7 +1198,11 @@ pub async fn maintenance_optimize_db(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
-    match state.db.run_optimize() {
+    let db_c = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db_c.run_optimize())
+        .await
+        .unwrap_or_else(|e| Err(format!("维护任务异常: {e}")));
+    match res {
         Ok(()) => {
             state.events.emit_alert(
                 &state.db,
@@ -1226,7 +1229,12 @@ pub async fn maintenance_clean_bundles(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
-    match scheduler::clean_bundles(&state.db, &state.paths) {
+    let db_c = state.db.clone();
+    let paths_c = state.paths.clone();
+    let res = tokio::task::spawn_blocking(move || scheduler::clean_bundles(&db_c, &paths_c))
+        .await
+        .unwrap_or_else(|e| Err(format!("清理任务异常: {e}")));
+    match res {
         Ok((removed_imgs, removed_tmp, freed)) => Json(json!({
             "ok": true,
             "removed_images": removed_imgs,
@@ -1251,7 +1259,11 @@ pub async fn maintenance_empty_trash(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
-    match state.db.empty_trash(None) {
+    let db_c = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db_c.empty_trash(None))
+        .await
+        .unwrap_or_else(|e| Err(format!("清空回收站异常: {e}")));
+    match res {
         Ok(removed) => {
             if removed > 0 {
                 state
@@ -1290,7 +1302,14 @@ pub async fn maintenance_backup_db(
         .get_settings()
         .map(|s| s.butler_backup_keep)
         .unwrap_or(4);
-    match scheduler::create_database_backup(&state.db, &state.paths, keep) {
+    let db_c = state.db.clone();
+    let paths_c = state.paths.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        scheduler::create_database_backup(&db_c, &paths_c, keep)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("备份任务异常: {e}")));
+    match res {
         Ok((name, size, pruned)) => {
             state.events.emit_alert(
                 &state.db,
@@ -1417,22 +1436,22 @@ pub async fn download_database(
         let _ = fs::remove_file(&tmp_backup);
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "导出数据库快照为空");
     }
-    // 使用流式读取并删除临时快照文件，防止大库整包读入内存 OOM
-    let cleanup_path = tmp_backup.clone();
+    // 使用 Drop guard + 流式读取，确保客户端中途断连取消时也立即清理临时快照文件
+    struct TempFileGuard(Option<std::path::PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let guard = TempFileGuard(Some(tmp_backup));
     let stream = tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024);
     let body = axum::body::Body::from_stream(futures_util::stream::unfold(
-        (stream, Some(cleanup_path)),
-        |(mut st, path_opt)| async move {
+        (stream, guard),
+        |(mut st, guard)| async move {
             use futures_util::StreamExt;
-            match st.next().await {
-                Some(item) => Some((item, (st, path_opt))),
-                None => {
-                    if let Some(p) = path_opt {
-                        let _ = tokio::fs::remove_file(p).await;
-                    }
-                    None
-                }
-            }
+            st.next().await.map(|item| (item, (st, guard)))
         },
     ));
     Response::builder()

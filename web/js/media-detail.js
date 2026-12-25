@@ -637,6 +637,9 @@
       const onNextUpDocKey = (e) => {
         if (e.key === 'Escape') closeNextUpPopover();
       };
+      if (window.__qiNextUpDocCleanup) {
+        try { window.__qiNextUpDocCleanup(); } catch { /* ignore */ }
+      }
       document.addEventListener('click', onNextUpDocClick);
       document.addEventListener('keydown', onNextUpDocKey);
       window.__qiNextUpDocCleanup = () => {
