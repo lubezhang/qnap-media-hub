@@ -485,7 +485,7 @@ fn re_sxe() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?P<show>.*?)[s](?P<season>[0-9]{1,2})[._ ]*[e]p?(?P<ep>[0-9]{1,4})(?:[- ._]*[s]?[0-9]{0,2}[- ]?[e+]p?(?P<secondEp>[0-9]{1,4}))?",
+            r"(?i)(?P<show>.*?)[s](?P<season>[0-9]{1,2})(?:[-._ ]+|[-._ \(\[（]+(?:19|20)[0-9]{2}[-._ \)\]）]*|)[e]p?(?P<ep>[0-9]{1,4})(?:[- ._]*[s]?[0-9]{0,2}[- ]?[e+]p?(?P<secondEp>[0-9]{1,4}))?",
         )
         .unwrap()
     })
@@ -493,7 +493,73 @@ fn re_sxe() -> &'static Regex {
 
 fn re_s_dash_e() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?P<show>.*?)[s](?P<season>[0-9]{2})[-._ ]+(?P<ep>[0-9]{1,4})").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^a-z0-9])(?P<tok>s(?P<season>[0-9]{2})[-._ ]+(?P<ep>[0-9]{1,4}))")
+            .unwrap()
+    })
+}
+
+fn re_ep_version_suffix() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^v[0-9]+").unwrap())
+}
+
+fn capture_s_dash_e(text: &str) -> Option<(i32, i32, usize, usize)> {
+    // 存在显式 Exx / EPxx / 第N集 时优先交由后续显式集号分支处理，避免误吃 Sxx 后的年份或数字
+    if re_ep_prefix().is_match(text) || re_cn_ep().is_match(text) {
+        return None;
+    }
+    for cap in re_s_dash_e().captures_iter(text) {
+        let season = cap["season"].parse::<i32>().ok()?;
+        if !(0..=99).contains(&season) {
+            continue;
+        }
+        let ep_match = cap.name("ep")?;
+        let ep = ep_match.as_str().parse::<i32>().ok()?;
+        if is_excluded_ep_number(ep) {
+            continue;
+        }
+        let after = &text[ep_match.end()..];
+        let ver_len = re_ep_version_suffix()
+            .find(after)
+            .map(|m| m.end())
+            .unwrap_or(0);
+        let tail = &after[ver_len..];
+        if tail.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let tok = cap.name("tok")?;
+        return Some((season, ep, tok.start(), ep_match.end() + ver_len));
+    }
+    None
+}
+
+fn re_season_hint() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[^a-z0-9])(?:s(?P<s>0?[0-9]{1,2})|season[\s._-]*(?P<sn>[0-9]{1,2}))(?:$|[^a-z0-9])",
+        )
+        .unwrap()
+    })
+}
+
+fn extract_season_hint_from_text(text: &str) -> Option<i32> {
+    if let Some(cap) = re_cn_season_marker().captures(text) {
+        if let Some(n) = parse_cn_numeral(&cap[1]) {
+            return Some(n);
+        }
+    }
+    if let Some(cap) = re_season_hint().captures(text) {
+        if let Some(m) = cap.name("s").or_else(|| cap.name("sn")) {
+            if let Ok(n) = m.as_str().parse::<i32>() {
+                if (0..=99).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn re_x_ep() -> &'static Regex {
@@ -637,7 +703,7 @@ fn re_japanese_quote_title() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[「『]([^」』]+)[」』]").unwrap())
 }
 
-fn is_excluded_ep_number(n: i32) -> bool {
+pub(crate) fn is_excluded_ep_number(n: i32) -> bool {
     (1900..=2099).contains(&n) || matches!(n, 480 | 720 | 1080 | 2160)
 }
 
@@ -1045,7 +1111,7 @@ pub fn clean_video_name(raw: &str) -> (String, Option<i32>) {
 /// 判断电影目录内文件名是否其实是剧集（对齐 Plex Movie Scanner 跳过规则）
 pub fn looks_like_episode_filename(filename: &str) -> bool {
     let pre = re_preclean_tech().replace_all(filename, " ");
-    re_sxe().is_match(&pre) || re_s_dash_e().is_match(&pre) || re_x_ep().is_match(&pre)
+    re_sxe().is_match(&pre) || capture_s_dash_e(&pre).is_some() || re_x_ep().is_match(&pre)
 }
 
 struct MediaHints {
@@ -1274,6 +1340,7 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
 
     // 预清洗分辨率/编码数字，防止 1080p / H.264 被误匹配为集号
     let pre = re_preclean_tech().replace_all(&clean_stem_raw, " ").into_owned();
+    let fallback_season = dir_season.or_else(|| extract_season_hint_from_text(&pre));
 
     let mut air_date: Option<String> = None;
     let mut end_episode: Option<i32> = None;
@@ -1294,13 +1361,12 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
                 pre[m.end()..].to_string(),
                 true,
             )
-        } else if let Some(cap) = re_s_dash_e().captures(&pre) {
-            let m = cap.get(0).unwrap();
+        } else if let Some((s, ep, start, end)) = capture_s_dash_e(&pre) {
             (
-                cap["season"].parse::<i32>().unwrap_or(1),
-                cap["ep"].parse::<i32>().unwrap_or(1),
-                clean_title(&pre[..m.start()]),
-                pre[m.end()..].to_string(),
+                s,
+                ep,
+                clean_title(&pre[..start]),
+                pre[end..].to_string(),
                 true,
             )
         } else if let Some(cap) = re_x_ep().captures(&pre) {
@@ -1363,11 +1429,11 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
         } else if let Some(cap) = re_cn_ep().captures(&pre) {
             let m = cap.get(0).unwrap();
             (
-                dir_season.unwrap_or(1),
+                fallback_season.unwrap_or(1),
                 cap[1].parse::<i32>().unwrap_or(1),
                 clean_title(&pre[..m.start()]),
                 pre[m.end()..].to_string(),
-                dir_season.is_some(),
+                fallback_season.is_some(),
             )
         } else if let Some(cap) = re_anime_oped().captures(&pre) {
             // 若 OP/ED 没有显式编号则 ep = 0，避免 Clean Opening 与 Clean Closing 互相覆盖成同一个 S00E01
@@ -1379,20 +1445,20 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
             (0, idx, String::new(), cap["title"].to_string(), true)
         } else if let Some(cap) = re_ep_of().captures(&pre) {
             (
-                dir_season.unwrap_or(1),
+                fallback_season.unwrap_or(1),
                 cap["ep"].parse::<i32>().unwrap_or(1),
                 String::new(),
                 String::new(),
-                dir_season.is_some(),
+                fallback_season.is_some(),
             )
         } else if let Some(cap) = re_ep_prefix().captures(&pre) {
             let tok = cap.name("tok").unwrap();
             (
-                dir_season.unwrap_or(1),
+                fallback_season.unwrap_or(1),
                 cap["ep"].parse::<i32>().unwrap_or(1),
                 clean_title(&pre[..tok.start()]),
                 pre[tok.end()..].to_string(),
-                dir_season.is_some(),
+                fallback_season.is_some(),
             )
         } else if let Some(cap) = re_pure_ep()
             .captures(pre.trim())
@@ -1404,11 +1470,11 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
             })
         {
             (
-                dir_season.unwrap_or(1),
+                fallback_season.unwrap_or(1),
                 cap["ep"].parse::<i32>().unwrap_or(1),
                 String::new(),
                 String::new(),
-                dir_season.is_some(),
+                fallback_season.is_some(),
             )
         } else if let Some(cap) = re_bracket_ep()
             .captures_iter(&pre)
@@ -1421,11 +1487,11 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
         {
             let m = cap.get(0).unwrap();
             (
-                dir_season.unwrap_or(1),
+                fallback_season.unwrap_or(1),
                 cap["ep"].parse::<i32>().unwrap_or(1),
                 clean_title(&pre[..m.start()]),
                 pre[m.end()..].to_string(),
-                dir_season.is_some(),
+                fallback_season.is_some(),
             )
         } else if let Some(cap) = re_dash_ep().captures(&pre).filter(|c| {
             c["ep"]
@@ -1435,19 +1501,19 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
         }) {
             let m = cap.get(0).unwrap();
             (
-                dir_season.unwrap_or(1),
+                fallback_season.unwrap_or(1),
                 cap["ep"].parse::<i32>().unwrap_or(1),
                 clean_title(&cap["prefix"]),
                 pre[m.end()..].to_string(),
-                dir_season.is_some(),
+                fallback_season.is_some(),
             )
         } else if let Some(cap) = re_leading_ep().captures(&pre) {
             (
-                dir_season.unwrap_or(1),
+                fallback_season.unwrap_or(1),
                 cap["ep"].parse::<i32>().unwrap_or(1),
                 String::new(),
                 String::new(),
-                dir_season.is_some(),
+                fallback_season.is_some(),
             )
         } else if re_anime_special_extra().is_match(&pre) {
             // 仅在未命中任何正片集号规则时，才作为无编号特典/花絮兜底归入 S00E00
@@ -1464,7 +1530,13 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
                 true,
             )
         } else {
-            (dir_season.unwrap_or(1), 1, String::new(), String::new(), dir_season.is_some())
+            (
+                fallback_season.unwrap_or(1),
+                1,
+                String::new(),
+                String::new(),
+                fallback_season.is_some(),
+            )
         };
 
     let series_source_raw = if components.len() >= 2 {
@@ -1530,6 +1602,11 @@ fn parse_season_dir(name: &str) -> Option<i32> {
     let lower = name.to_ascii_lowercase();
     if lower == "specials" || lower.contains("ova") || lower.contains("特典") {
         return Some(0);
+    }
+    if let Some(cap) = re_cn_season_marker().captures(name) {
+        if let Some(n) = parse_cn_numeral(&cap[1]) {
+            return Some(n);
+        }
     }
     re_season_dir()
         .captures(name)
@@ -1941,10 +2018,10 @@ pub fn extract_subtitle_episode_key(rel_path: &str) -> SubtitleEpisodeKey {
     }
     // 2. S01-05
     if episode.is_none() {
-        if let Some(cap) = re_s_dash_e().captures(stem) {
-            season = cap.name("season").and_then(|m| m.as_str().parse::<i32>().ok());
-            episode = cap.name("ep").and_then(|m| m.as_str().parse::<i32>().ok());
-            if season == Some(0) {
+        if let Some((sv, ev, _, _)) = capture_s_dash_e(stem) {
+            season = Some(sv);
+            episode = Some(ev);
+            if sv == 0 {
                 is_special = true;
             }
         }
@@ -2054,6 +2131,12 @@ pub fn extract_subtitle_episode_key(rel_path: &str) -> SubtitleEpisodeKey {
         }
     }
 
+    if season.is_none() {
+        season = extract_season_hint_from_text(stem);
+        if season == Some(0) {
+            is_special = true;
+        }
+    }
     if season.is_none() && !dir_part.is_empty() {
         season = extract_season_from_dir_name(dir_part);
         if season == Some(0) {
@@ -2405,5 +2488,69 @@ mod tests {
         assert_eq!(k7.episode, Some(12));
         assert_eq!(k7.language, "en");
         assert!(k7.is_forced);
+
+        let k8 = extract_subtitle_episode_key("The.Outcast.S03.2020.E01.chs.srt");
+        assert_eq!(k8.season, Some(3));
+        assert_eq!(k8.episode, Some(1));
+
+        let k9 = extract_subtitle_episode_key("The.Outcast.S03.2020.1080p.E05.chs.srt");
+        assert_eq!(k9.season, Some(3));
+        assert_eq!(k9.episode, Some(5));
+    }
+
+    #[test]
+    fn parses_season_year_separated_from_episode_and_hardens_s_dash_e() {
+        let root = Path::new("/share/Media/动漫");
+        for ep in 1..=8 {
+            let p_str = format!(
+                "/share/Media/动漫/一人之下/一人之下S03/The.Outcast.S03.2020.E{ep:02}.WEB-DL.1080p.H264.AAC-PuTao.mp4"
+            );
+            let e = parse_episode_path(root, Path::new(&p_str));
+            assert_eq!(e.series_title, "一人之下", "file={p_str}");
+            assert_eq!(e.season_number, 3, "file={p_str}");
+            assert_eq!(e.episode_number, ep, "file={p_str}");
+            assert_eq!(e.episode_title, None, "file={p_str}");
+        }
+
+        let v1 = parse_episode_path(root, Path::new("/share/Media/动漫/一人之下/一人之下S03/The.Outcast.S03.(2020).EP05.1080p.mp4"));
+        assert_eq!(v1.season_number, 3);
+        assert_eq!(v1.episode_number, 5);
+
+        let v2 = parse_episode_path(root, Path::new("/share/Media/动漫/一人之下/一人之下S03/The.Outcast.S03.2020.E01-E02.1080p.mp4"));
+        assert_eq!(v2.season_number, 3);
+        assert_eq!(v2.episode_number, 1);
+        assert_eq!(v2.end_episode, Some(2));
+
+        let v3 = parse_episode_path(root, Path::new("/share/Media/动漫/一人之下/一人之下S03/The.Outcast.S03-E04.1080p.mp4"));
+        assert_eq!(v3.season_number, 3);
+        assert_eq!(v3.episode_number, 4);
+
+        let v4_sub = parse_episode_path(root, Path::new("/share/Media/动漫/一人之下/一人之下S03/The.Outcast.S03.2020.1080p.WEB-DL.E05.mp4"));
+        assert_eq!(v4_sub.season_number, 3);
+        assert_eq!(v4_sub.episode_number, 5);
+
+        let v4_flat = parse_episode_path(root, Path::new("/share/Media/动漫/一人之下/The.Outcast.S03.2020.1080p.WEB-DL.E05.mp4"));
+        assert_eq!(v4_flat.season_number, 3);
+        assert_eq!(v4_flat.episode_number, 5);
+
+        let v5 = parse_episode_path(root, Path::new("/share/Media/动漫/Show/Show.S03.10bit.E02.mkv"));
+        assert_eq!(v5.season_number, 3);
+        assert_eq!(v5.episode_number, 2);
+
+        let v6 = parse_episode_path(root, Path::new("/share/Media/动漫/Show/Show.S01-05.1080p.mkv"));
+        assert_eq!(v6.season_number, 1);
+        assert_eq!(v6.episode_number, 5);
+
+        let v7 = parse_episode_path(root, Path::new("/share/Media/动漫/Show/Show.S01-05v2.mkv"));
+        assert_eq!(v7.season_number, 1);
+        assert_eq!(v7.episode_number, 5);
+
+        let v8 = parse_episode_path(root, Path::new("/share/Media/动漫/一人之下/一人之下第三季/02.mp4"));
+        assert_eq!(v8.series_title, "一人之下");
+        assert_eq!(v8.season_number, 3);
+        assert_eq!(v8.episode_number, 2);
+
+        assert!(!looks_like_episode_filename("Show.S03.2020.1080p.WEB-DL.mkv"));
+        assert!(looks_like_episode_filename("The.Outcast.S03.2020.E01.WEB-DL.1080p.mp4"));
     }
 }

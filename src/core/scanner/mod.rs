@@ -44,6 +44,29 @@ fn clear_rescrape_cooldown(path: &str) {
     }
 }
 
+fn needs_episode_reparse_heal(
+    lib_type: &str,
+    root: &Path,
+    file_path: &Path,
+    path_str: &str,
+    st: &crate::db::LibraryFileScanState,
+) -> bool {
+    if lib_type != "tvshows"
+        || st.item_type != "Episode"
+        || st.item_metadata_locked
+        || st.split_apart
+        || is_rescrape_in_cooldown(path_str)
+    {
+        return false;
+    }
+    if !(st.episode_number.is_some_and(parser::is_excluded_ep_number) || st.item_file_count > 1) {
+        return false;
+    }
+    let parsed = parser::parse_episode_path(root, file_path);
+    Some(parsed.episode_number) != st.episode_number
+        || Some(parsed.season_number) != st.season_number
+}
+
 fn scan_refresh_semaphore() -> &'static Arc<Semaphore> {
     SCAN_REFRESH_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(1)))
 }
@@ -919,6 +942,7 @@ async fn scan_single_library_inner(
 
     // 阶段 2：逐文件处理与刮削，并实时上报进度
     let mut stopped = false;
+    let mut healed_any = false;
     'outer: for (root, files, dir_counts) in collected_roots {
         for file_path in files {
             let fname = file_path
@@ -949,6 +973,7 @@ async fn scan_single_library_inner(
                 }
             }
             let mut force_rescrape = false;
+            let mut reparse_old_item_id: Option<String> = None;
             let path_str = file_path.to_string_lossy().to_string();
             seen_paths.insert(path_str.clone());
             if let Ok((_, _, fp)) = file_stat(&file_path) {
@@ -966,7 +991,14 @@ async fn scan_single_library_inner(
                             && lib.collection_type != "other"
                             && raw_title
                             && !is_rescrape_in_cooldown(&path_str);
-                        if !needs_title_heal {
+                        let needs_episode_reparse = needs_episode_reparse_heal(
+                            &lib.collection_type,
+                            &root,
+                            &file_path,
+                            &path_str,
+                            st,
+                        );
+                        if !needs_title_heal && !needs_episode_reparse {
                             processed += 1;
                             matched += 1;
                             if let Some(rep) = reporter.as_deref_mut() {
@@ -984,6 +1016,10 @@ async fn scan_single_library_inner(
                             continue;
                         }
                         force_rescrape = true;
+                        healed_any = true;
+                        if needs_episode_reparse {
+                            reparse_old_item_id = Some(st.item_id.clone());
+                        }
                     }
                 }
             }
@@ -1046,7 +1082,19 @@ async fn scan_single_library_inner(
                 Ok(is_matched) => {
                     if is_matched {
                         matched += 1;
-                        clear_rescrape_cooldown(&path_str);
+                        let unchanged_after_reparse = reparse_old_item_id
+                            .as_deref()
+                            .is_some_and(|old_id| {
+                                db.get_media_file_by_path(&path_str)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|mf| mf.item_id == old_id)
+                            });
+                        if unchanged_after_reparse {
+                            mark_rescrape_cooldown(path_str.clone());
+                        } else {
+                            clear_rescrape_cooldown(&path_str);
+                        }
                     } else if force_rescrape {
                         mark_rescrape_cooldown(path_str.clone());
                     }
@@ -1157,8 +1205,9 @@ async fn scan_single_library_inner(
         }
     }
 
-    // 仅在本次存在新增/变更/删除文件时才执行去重与 passive checkpoint，空跑增量扫描零写入
-    let had_changes = !stale_paths.is_empty()
+    // 仅在本次存在新增/变更/删除/自愈文件时才执行去重与 passive checkpoint，空跑增量扫描零写入
+    let had_changes = healed_any
+        || !stale_paths.is_empty()
         || seen_paths.iter().any(|p| !existing_states.contains_key(p))
         || processed != matched
         || total != existing_states.len() as i64;
@@ -1508,12 +1557,25 @@ pub async fn scan_library_dirs_with_probe(
     for (root, file_path) in candidate_files {
         let p_str = file_path.to_string_lossy().to_string();
         seen_in_dirs.insert(p_str.clone());
+        let mut force_rescrape = false;
+        let mut reparse_old_item_id: Option<String> = None;
         if let Ok((_, _, fp)) = file_stat(&file_path) {
             if let Some(st) = existing_states.get(&p_str) {
                 if st.fingerprint == fp {
-                    processed += 1;
-                    matched += 1;
-                    continue;
+                    let needs_episode_reparse = needs_episode_reparse_heal(
+                        &lib.collection_type,
+                        &root,
+                        &file_path,
+                        &p_str,
+                        st,
+                    );
+                    if !needs_episode_reparse {
+                        processed += 1;
+                        matched += 1;
+                        continue;
+                    }
+                    force_rescrape = true;
+                    reparse_old_item_id = Some(st.item_id.clone());
                 }
             }
         }
@@ -1532,7 +1594,7 @@ pub async fn scan_library_dirs_with_probe(
                 &mut seen_series,
                 &mut season_cache,
                 &mut season_poster_used,
-                false,
+                force_rescrape,
             )
             .await
         } else if lib.collection_type == "other" {
@@ -1561,10 +1623,32 @@ pub async fn scan_library_dirs_with_probe(
         };
         processed += 1;
         match res {
-            Ok(true) => matched += 1,
-            Ok(false) => {}
+            Ok(true) => {
+                matched += 1;
+                let unchanged_after_reparse = reparse_old_item_id
+                    .as_deref()
+                    .is_some_and(|old_id| {
+                        db.get_media_file_by_path(&p_str)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|mf| mf.item_id == old_id)
+                    });
+                if unchanged_after_reparse {
+                    mark_rescrape_cooldown(p_str.clone());
+                } else if force_rescrape {
+                    clear_rescrape_cooldown(&p_str);
+                }
+            }
+            Ok(false) => {
+                if force_rescrape {
+                    mark_rescrape_cooldown(p_str.clone());
+                }
+            }
             Err(e) => {
                 failed += 1;
+                if force_rescrape {
+                    mark_rescrape_cooldown(p_str.clone());
+                }
                 tracing::warn!(file = %file_path.display(), error = %e, "局部扫描处理文件失败");
             }
         }

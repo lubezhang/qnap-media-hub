@@ -11,8 +11,14 @@ const FILE_BATCH_CHUNK: usize = 500;
 
 pub struct LibraryFileScanState {
     pub fingerprint: String,
+    pub item_id: String,
+    pub item_type: String,
     pub item_title: String,
     pub series_title: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub item_file_count: i64,
+    pub item_metadata_locked: bool,
     pub metadata_locked: bool,
     pub has_online_id: bool,
     pub split_apart: bool,
@@ -1150,7 +1156,8 @@ impl Database {
                                 OR COALESCE(ms.plex_guid, '') != ''
                                 OR COALESCE(ms.tmdb_id, '') != ''
                                 OR COALESCE(ms.imdb_id, '') != '' THEN 1 ELSE 0 END),
-                        COALESCE(mi.item_prefs_json, '{}')
+                        COALESCE(mi.item_prefs_json, '{}'),
+                        mi.id, mi.item_type, mi.season_number, mi.episode_number, mi.metadata_locked
                  FROM media_files mf
                  JOIN media_items mi ON mi.id = mf.item_id
                  LEFT JOIN media_items ms ON ms.id = mi.series_id
@@ -1168,8 +1175,14 @@ impl Database {
                     r.get::<_, String>(0)?,
                     LibraryFileScanState {
                         fingerprint: r.get(1)?,
+                        item_id: r.get(7)?,
+                        item_type: r.get(8)?,
                         item_title: r.get(2)?,
                         series_title: r.get(3)?,
+                        season_number: r.get(9)?,
+                        episode_number: r.get(10)?,
+                        item_file_count: 1,
+                        item_metadata_locked: r.get::<_, i32>(11)? != 0,
                         metadata_locked: r.get::<_, i32>(4)? != 0,
                         has_online_id: r.get::<_, i32>(5)? != 0,
                         split_apart,
@@ -1178,11 +1191,76 @@ impl Database {
             })
             .map_err(|e| e.to_string())?;
         let mut out = HashMap::new();
+        let mut counts: HashMap<String, i64> = HashMap::new();
         for r in rows {
             let (p, st) = r.map_err(|e| e.to_string())?;
+            *counts.entry(st.item_id.clone()).or_insert(0) += 1;
             out.insert(p, st);
         }
+        for st in out.values_mut() {
+            if let Some(&cnt) = counts.get(&st.item_id) {
+                st.item_file_count = cnt;
+            }
+        }
         Ok(out)
+    }
+
+    pub fn prune_empty_item_if_orphaned(&self, item_id: &str) -> Result<bool, String> {
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let file_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM media_files WHERE item_id = ?1",
+                params![item_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if file_count > 0 {
+            return Ok(false);
+        }
+        let item_info: Option<(String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT item_type, parent_id, series_id FROM media_items WHERE id = ?1",
+                params![item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((item_type, parent_id, series_id)) = item_info else {
+            return Ok(false);
+        };
+        if !matches!(item_type.as_str(), "Episode" | "Movie") {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM media_items WHERE id = ?1", params![item_id])
+            .map_err(|e| e.to_string())?;
+        if let Some(pid) = parent_id {
+            tx.execute(
+                "DELETE FROM media_items
+                 WHERE id = ?1 AND item_type = 'Season'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM media_items e
+                       WHERE e.parent_id = ?1 AND e.item_type = 'Episode'
+                   )",
+                params![pid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(sid) = series_id {
+            tx.execute(
+                "DELETE FROM media_items
+                 WHERE id = ?1 AND item_type = 'Series'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM media_items e
+                       WHERE e.series_id = ?1 AND e.item_type = 'Episode'
+                   )",
+                params![sid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        self.invalidate_genres_cache();
+        Ok(true)
     }
 
     pub fn list_library_file_fingerprints(

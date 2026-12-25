@@ -33,14 +33,16 @@ pub(super) async fn process_episode(
     let (size, mtime_ms, fingerprint) = file_stat(video_path)?;
     let seen_at = now_iso();
 
+    let existing_file = db.get_media_file_by_path(&path_str)?;
     if !force_rescrape {
-        if let Some(existing) = db.get_media_file_by_path(&path_str)? {
+        if let Some(ref existing) = existing_file {
             if existing.fingerprint == fingerprint {
                 db.touch_media_file_seen(&path_str, &seen_at)?;
                 return Ok(true);
             }
         }
     }
+    let prev_item_id = existing_file.map(|e| e.item_id);
 
     let parsed = parser::parse_episode_path(library_root, video_path);
     let rel = video_path.strip_prefix(library_root).unwrap_or(video_path);
@@ -409,15 +411,23 @@ pub(super) async fn process_episode(
             stable_id(&s_key)
         };
 
-        let existing_series_imgs = db
-            .get_media_item(&series_id)
-            .ok()
-            .flatten()
-            .map(|it| it.image_paths);
+        let existing_series_opt = db.get_media_item(&series_id).ok().flatten();
+        if let Some(ref ex) = existing_series_opt {
+            if s_tmdb.is_none() || ex.metadata_locked {
+                if let Some(ref tid) = ex.tmdb_id {
+                    s_tmdb = Some(tid.clone());
+                }
+            }
+            if s_plex_guid.is_none() || ex.metadata_locked {
+                if let Some(ref pg) = ex.plex_guid {
+                    s_plex_guid = Some(pg.clone());
+                }
+            }
+        }
         let already_has_primary = s_images.primary.is_some()
-            || existing_series_imgs
+            || existing_series_opt
                 .as_ref()
-                .and_then(|im| im.primary.as_ref())
+                .and_then(|it| it.image_paths.primary.as_ref())
                 .is_some();
         if !already_has_primary {
             if let Some(ref pp) = pending_poster {
@@ -473,10 +483,7 @@ pub(super) async fn process_episode(
             }
         }
 
-        let existing_series_prefs = db
-            .get_media_item(&series_id)
-            .ok()
-            .flatten()
+        let existing_series_prefs = existing_series_opt
             .map(|it| it.item_prefs)
             .filter(|v| v.is_object())
             .unwrap_or_else(|| serde_json::json!({}));
@@ -1028,6 +1035,7 @@ pub(super) async fn process_episode(
         }
     }
 
+    let moved_from_item_id = prev_item_id.filter(|old_id| old_id != &ep_id);
     db.upsert_media_file(&MediaFileRecord {
         id: file_id.clone(),
         item_id: ep_id,
@@ -1048,6 +1056,9 @@ pub(super) async fn process_episode(
         probed_at,
         last_seen_at: seen_at,
     })?;
+    if let Some(old_id) = moved_from_item_id {
+        let _ = db.prune_empty_item_if_orphaned(&old_id);
+    }
 
     let sub_start = streams.iter().map(|s| s.stream_index).max().unwrap_or(-1) + 1;
     let subs = parser::discover_external_subtitles(video_path, sub_start);

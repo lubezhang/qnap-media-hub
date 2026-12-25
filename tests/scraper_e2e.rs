@@ -1447,3 +1447,329 @@ async fn public_bangumi_backfills_actor_avatars_e2e() {
         assert!(tmp.path().join("people").join(fname).is_file());
     }
 }
+
+#[tokio::test]
+async fn season_year_separated_episodes_scan_and_self_heal_legacy_s03e2020() {
+    use qnap_media_hub::core::scanner::scan_library_with_probe;
+    use qnap_media_hub::db::{stable_id, ItemQuery, MediaFileRecord, MediaItemRecord};
+
+    // Helper: create 8 dummy video files with real non-empty bytes
+    fn create_outcast_s03_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let dir = root.join("一人之下").join("一人之下S03");
+        fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for ep in 1..=8 {
+            let p = dir.join(format!(
+                "The.Outcast.S03.2020.E{ep:02}.WEB-DL.1080p.H264.AAC-PuTao.mp4"
+            ));
+            fs::write(&p, format!("DUMMY_VIDEO_EP_{ep:02}").as_bytes()).unwrap();
+            files.push(p);
+        }
+        files
+    }
+
+    // Part 1: Fresh scan produces 1 Series, 1 Season (S03), 8 distinct Episodes (1..=8)
+    {
+        let tmp = TempDir::new().unwrap();
+        let media_root = tmp.path().join("media");
+        create_outcast_s03_files(&media_root);
+
+        let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+        fs::create_dir_all(&paths.images_dir).unwrap();
+        fs::create_dir_all(paths.db_path.parent().unwrap()).unwrap();
+        let db = Database::open(&paths.db_path).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.enable_public_fallback = false;
+        settings.tmdb_api_key.clear();
+        db.save_settings(&settings).unwrap();
+
+        let lib = db
+            .create_library(
+                "动漫",
+                "tvshows",
+                &[media_root.to_string_lossy().to_string()],
+                false,
+            )
+            .unwrap();
+        scan_library_with_probe(&db, &paths, &lib.id, None, None)
+            .await
+            .unwrap();
+
+        let (series, _) = db
+            .query_items(
+                "",
+                &ItemQuery {
+                    library_id: Some(lib.id.clone()),
+                    item_types: vec!["Series".to_string()],
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].title, "一人之下");
+
+        let (seasons, _) = db
+            .query_items(
+                "",
+                &ItemQuery {
+                    series_id: Some(series[0].id.clone()),
+                    item_types: vec!["Season".to_string()],
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(seasons.len(), 1);
+        assert_eq!(seasons[0].season_number, Some(3));
+
+        let (episodes, _) = db
+            .query_items(
+                "",
+                &ItemQuery {
+                    series_id: Some(series[0].id.clone()),
+                    item_types: vec!["Episode".to_string()],
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(episodes.len(), 8);
+        let mut ep_nums: Vec<i32> = episodes
+            .iter()
+            .filter_map(|e| e.episode_number)
+            .collect();
+        ep_nums.sort();
+        assert_eq!(ep_nums, (1..=8).collect::<Vec<_>>());
+        for ep in &episodes {
+            let mf = db.list_media_files_for_item(&ep.id).unwrap();
+            assert_eq!(mf.len(), 1, "episode {:?} should have 1 file", ep.episode_number);
+        }
+    }
+
+    // Part 2: Legacy DB with all 8 files collapsed onto S03E2020 (matching fingerprints & locked Series)
+    {
+        let tmp = TempDir::new().unwrap();
+        let media_root = tmp.path().join("media");
+        let files = create_outcast_s03_files(&media_root);
+
+        let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+        fs::create_dir_all(&paths.images_dir).unwrap();
+        fs::create_dir_all(paths.db_path.parent().unwrap()).unwrap();
+        let db = Database::open(&paths.db_path).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.enable_public_fallback = false;
+        settings.tmdb_api_key.clear();
+        db.save_settings(&settings).unwrap();
+
+        let lib = db
+            .create_library(
+                "动漫",
+                "tvshows",
+                &[media_root.to_string_lossy().to_string()],
+                false,
+            )
+            .unwrap();
+        let now = "2026-12-20T00:00:00Z".to_string();
+        let series_id = stable_id(&format!("series:{}:{}", lib.id, media_root.join("一人之下").display()));
+        let season_id = stable_id(&format!("season:{series_id}:3"));
+        let bad_ep_id = stable_id(&format!("ep:{series_id}:3:2020"));
+
+        db.upsert_media_item(&MediaItemRecord {
+            id: series_id.clone(),
+            library_id: lib.id.clone(),
+            parent_id: Some(lib.id.clone()),
+            series_id: None,
+            item_type: "Series".to_string(),
+            title: "一人之下".to_string(),
+            original_title: Some("The Outcast".to_string()),
+            sort_title: "一人之下".to_string(),
+            year: Some(2016),
+            overview: Some("已锁定的简介".to_string()),
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: Some(8.5),
+            season_number: None,
+            episode_number: None,
+            tmdb_id: Some("99999".to_string()),
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: true,
+            genres: vec!["动画".to_string()],
+            people: vec![],
+            studios: vec![],
+            image_paths: Default::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+        db.upsert_media_item(&MediaItemRecord {
+            id: season_id.clone(),
+            library_id: lib.id.clone(),
+            parent_id: Some(series_id.clone()),
+            series_id: Some(series_id.clone()),
+            item_type: "Season".to_string(),
+            title: "第三季".to_string(),
+            original_title: None,
+            sort_title: "0003".to_string(),
+            year: None,
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: Some(3),
+            episode_number: None,
+            tmdb_id: None,
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: false,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: Default::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+        db.upsert_media_item(&MediaItemRecord {
+            id: bad_ep_id.clone(),
+            library_id: lib.id.clone(),
+            parent_id: Some(season_id.clone()),
+            series_id: Some(series_id.clone()),
+            item_type: "Episode".to_string(),
+            title: "第 2020 集".to_string(),
+            original_title: None,
+            sort_title: "0003-2020".to_string(),
+            year: None,
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: Some(3),
+            episode_number: Some(2020),
+            tmdb_id: None,
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: false,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: Default::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+        for p in &files {
+            let meta = fs::metadata(p).unwrap();
+            let size = meta.len() as i64;
+            let mtime_ms = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            let p_str = p.to_string_lossy().to_string();
+            db.upsert_media_file(&MediaFileRecord {
+                id: stable_id(&format!("file:{p_str}")),
+                item_id: bad_ep_id.clone(),
+                path: p_str,
+                size,
+                mtime_ms,
+                container: "mp4".to_string(),
+                version_label: None,
+                fingerprint: format!("{size}:{mtime_ms}"),
+                probe_status: "light".to_string(),
+                duration_ms: None,
+                bitrate: None,
+                video_codec: None,
+                audio_codec: None,
+                width: None,
+                height: None,
+                chapters_json: "[]".to_string(),
+                probed_at: None,
+                last_seen_at: now.clone(),
+            })
+            .unwrap();
+        }
+
+        // Confirm broken initial state
+        assert_eq!(db.list_media_files_for_item(&bad_ep_id).unwrap().len(), 8);
+
+        // First scan self-heals all 8 files and deletes the orphaned S03E2020 episode
+        scan_library_with_probe(&db, &paths, &lib.id, None, None)
+            .await
+            .unwrap();
+
+        let (episodes, _) = db
+            .query_items(
+                "",
+                &ItemQuery {
+                    series_id: Some(series_id.clone()),
+                    item_types: vec!["Episode".to_string()],
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(episodes.len(), 8, "orphan S03E2020 should be pruned");
+        assert!(
+            db.get_media_item(&bad_ep_id).unwrap().is_none(),
+            "old S03E2020 item must be deleted"
+        );
+        let mut ep_nums: Vec<i32> = episodes
+            .iter()
+            .filter_map(|e| e.episode_number)
+            .collect();
+        ep_nums.sort();
+        assert_eq!(ep_nums, (1..=8).collect::<Vec<_>>());
+
+        let locked_series = db.get_media_item(&series_id).unwrap().unwrap();
+        assert!(locked_series.metadata_locked);
+        assert_eq!(locked_series.overview.as_deref(), Some("已锁定的简介"));
+        assert_eq!(locked_series.tmdb_id.as_deref(), Some("99999"));
+
+        // Second scan skips cleanly without changing items
+        let updated_before = locked_series.updated_at.clone();
+        scan_library_with_probe(&db, &paths, &lib.id, None, None)
+            .await
+            .unwrap();
+        let (episodes_after, _) = db
+            .query_items(
+                "",
+                &ItemQuery {
+                    series_id: Some(series_id.clone()),
+                    item_types: vec!["Episode".to_string()],
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(episodes_after.len(), 8);
+        assert_eq!(
+            db.get_media_item(&series_id).unwrap().unwrap().updated_at,
+            updated_before,
+            "second scan should skip all 8 healed files without rewriting locked series"
+        );
+    }
+}
