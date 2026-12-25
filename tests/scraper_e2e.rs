@@ -1773,3 +1773,411 @@ async fn season_year_separated_episodes_scan_and_self_heal_legacy_s03e2020() {
         );
     }
 }
+
+#[tokio::test]
+async fn six_season_outcast_incremental_heal_and_already_split_merge_e2e() {
+    use qnap_media_hub::core::scanner::scan_library_with_probe;
+    use qnap_media_hub::db::{stable_id, ImagePaths, ItemQuery, MediaFileRecord, MediaItemRecord};
+
+    fn make_six_season_tree(root: &std::path::Path) -> HashMap<i32, Vec<std::path::PathBuf>> {
+        let show = root.join("一人之下");
+        let mut by_season: HashMap<i32, Vec<std::path::PathBuf>> = HashMap::new();
+
+        // S01: 12 eps
+        let s1 = show.join("一人之下S01");
+        fs::create_dir_all(&s1).unwrap();
+        for ep in 1..=12 {
+            let p = s1.join(format!("The Outcast.S01.EP{ep:02}.mp4"));
+            fs::write(&p, format!("S1E{ep:02}")).unwrap();
+            by_season.entry(1).or_default().push(p);
+        }
+
+        // S02: 24 eps (include Chinese title and uppercase .MP4)
+        let s2 = show.join("一人之下S02");
+        fs::create_dir_all(&s2).unwrap();
+        for ep in 1..=24 {
+            let fname = match ep {
+                1 => "The Outcast.S02.EP1. 风起云涌 罗天大醮！ .mp4".to_string(),
+                3 => "The Outcast.S02.EP3.不摇碧莲.MP4".to_string(),
+                _ => format!("The Outcast.S02.EP{ep}.mp4"),
+            };
+            let p = s2.join(fname);
+            fs::write(&p, format!("S2E{ep:02}")).unwrap();
+            by_season.entry(2).or_default().push(p);
+        }
+
+        // S03: 8 eps (year-separated)
+        let s3 = show.join("一人之下S03");
+        fs::create_dir_all(&s3).unwrap();
+        for ep in 1..=8 {
+            let p = s3.join(format!(
+                "The.Outcast.S03.2020.E{ep:02}.WEB-DL.1080p.H264.AAC-PuTao.mp4"
+            ));
+            fs::write(&p, format!("S3E{ep:02}")).unwrap();
+            by_season.entry(3).or_default().push(p);
+        }
+
+        // S04: 12 eps (year-separated)
+        let s4 = show.join("一人之下S04");
+        fs::create_dir_all(&s4).unwrap();
+        for ep in 1..=12 {
+            let p = s4.join(format!(
+                "The.Outcast.S04.2021.E{ep:02}.WEB-DL.1080p.H264.AAC-PuTao.mp4"
+            ));
+            fs::write(&p, format!("S4E{ep:02}")).unwrap();
+            by_season.entry(4).or_default().push(p);
+        }
+
+        // S05: 12 eps
+        let s5 = show.join("一人之下S05");
+        fs::create_dir_all(&s5).unwrap();
+        for ep in 1..=12 {
+            let p = s5.join(format!(
+                "一人之下第五季.The.Outcast.S05E{ep:02}.2022.2160p.WEB-DL.H265.AAC-ADWeb.mp4"
+            ));
+            fs::write(&p, format!("S5E{ep:02}")).unwrap();
+            by_season.entry(5).or_default().push(p);
+        }
+
+        // S06: 26 eps
+        let s6 = show.join("一人之下S06");
+        fs::create_dir_all(&s6).unwrap();
+        for ep in 1..=26 {
+            let p = s6.join(format!("The.Outcast.S06E{ep:02}.mp4"));
+            fs::write(&p, format!("S6E{ep:02}")).unwrap();
+            by_season.entry(6).or_default().push(p);
+        }
+
+        by_season
+    }
+
+    fn attach_file(db: &Database, item_id: &str, path: &std::path::Path, now: &str) {
+        let meta = fs::metadata(path).unwrap();
+        let size = meta.len() as i64;
+        let mtime_ms = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let p_str = path.to_string_lossy().to_string();
+        db.upsert_media_file(&MediaFileRecord {
+            id: stable_id(&format!("file:{p_str}")),
+            item_id: item_id.to_string(),
+            path: p_str,
+            size,
+            mtime_ms,
+            container: path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4")
+                .to_ascii_lowercase(),
+            version_label: None,
+            fingerprint: format!("{size}:{mtime_ms}"),
+            probe_status: "light".to_string(),
+            duration_ms: None,
+            bitrate: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            chapters_json: "[]".to_string(),
+            probed_at: None,
+            last_seen_at: now.to_string(),
+        })
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_rec(
+        id: &str,
+        lib_id: &str,
+        parent_id: Option<&str>,
+        series_id: Option<&str>,
+        item_type: &str,
+        title: &str,
+        sn: Option<i32>,
+        en: Option<i32>,
+        tmdb_id: Option<&str>,
+        plex_guid: Option<&str>,
+        year: Option<i32>,
+        overview: Option<&str>,
+        primary: Option<&str>,
+        now: &str,
+    ) -> MediaItemRecord {
+        MediaItemRecord {
+            id: id.to_string(),
+            library_id: lib_id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            series_id: series_id.map(str::to_string),
+            item_type: item_type.to_string(),
+            title: title.to_string(),
+            original_title: None,
+            sort_title: title.to_ascii_lowercase(),
+            year,
+            overview: overview.map(str::to_string),
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: sn,
+            episode_number: en,
+            tmdb_id: tmdb_id.map(str::to_string),
+            imdb_id: None,
+            plex_guid: plex_guid.map(str::to_string),
+            metadata_locked: false,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: ImagePaths {
+                primary: primary.map(str::to_string),
+                ..Default::default()
+            },
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: json!({}),
+            date_added: now.to_string(),
+            updated_at: now.to_string(),
+        }
+    }
+
+    fn assert_all_six_seasons(db: &Database, lib_id: &str, expected_series_id: &str) {
+        let (series, _) = db
+            .query_items(
+                "",
+                &ItemQuery {
+                    library_id: Some(lib_id.to_string()),
+                    item_types: vec!["Series".to_string()],
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(series.len(), 1, "expected exactly 1 Series, got {:?}", series.iter().map(|s| (&s.id, &s.title)).collect::<Vec<_>>());
+        assert_eq!(series[0].id, expected_series_id);
+
+        let (seasons, _) = db
+            .query_items(
+                "",
+                &ItemQuery {
+                    series_id: Some(expected_series_id.to_string()),
+                    item_types: vec!["Season".to_string()],
+                    sort_by: Some("IndexNumber".to_string()),
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let season_nums: Vec<i32> = seasons.iter().filter_map(|s| s.season_number).collect();
+        assert_eq!(season_nums, vec![1, 2, 3, 4, 5, 6]);
+
+        let expected_counts = [(1, 12), (2, 24), (3, 8), (4, 12), (5, 12), (6, 26)];
+        for (sn, want) in expected_counts {
+            let season = seasons.iter().find(|s| s.season_number == Some(sn)).unwrap();
+            let (eps, _) = db
+                .query_items(
+                    "",
+                    &ItemQuery {
+                        parent_id: Some(season.id.clone()),
+                        item_types: vec!["Episode".to_string()],
+                        limit: 100,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(eps.len(), want, "season {sn} episode count mismatch");
+            let mut nums: Vec<i32> = eps.iter().filter_map(|e| e.episode_number).collect();
+            nums.sort();
+            assert_eq!(nums, (1..=want as i32).collect::<Vec<_>>(), "season {sn} numbering mismatch");
+        }
+    }
+
+    // Sub-test 0: Completely fresh scan from empty DB over all 6 seasons (94 files)
+    {
+        let tmp = TempDir::new().unwrap();
+        let media_root = tmp.path().join("media");
+        make_six_season_tree(&media_root);
+
+        let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+        fs::create_dir_all(&paths.images_dir).unwrap();
+        fs::create_dir_all(paths.db_path.parent().unwrap()).unwrap();
+        let db = Database::open(&paths.db_path).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.enable_public_fallback = false;
+        settings.tmdb_api_key.clear();
+        db.save_settings(&settings).unwrap();
+
+        let lib = db
+            .create_library("动漫", "tvshows", &[media_root.to_string_lossy().to_string()], false)
+            .unwrap();
+        scan_library_with_probe(&db, &paths, &lib.id, None, None).await.unwrap();
+
+        let (series, _) = db
+            .query_items(
+                "",
+                &ItemQuery {
+                    library_id: Some(lib.id.clone()),
+                    item_types: vec!["Series".to_string()],
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].title, "一人之下");
+        assert_all_six_seasons(&db, &lib.id, &series[0].id);
+        assert!(!db.has_same_dir_series_duplicates(&lib.id).unwrap());
+    }
+
+    // Sub-test 1: Incremental self-heal of S03/S04 must NEVER split away from S_OLD
+    {
+        let tmp = TempDir::new().unwrap();
+        let media_root = tmp.path().join("media");
+        let files_by_s = make_six_season_tree(&media_root);
+
+        let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+        fs::create_dir_all(&paths.images_dir).unwrap();
+        fs::create_dir_all(paths.db_path.parent().unwrap()).unwrap();
+        let db = Database::open(&paths.db_path).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.enable_public_fallback = false;
+        settings.tmdb_api_key.clear();
+        db.save_settings(&settings).unwrap();
+
+        let lib = db
+            .create_library("动漫", "tvshows", &[media_root.to_string_lossy().to_string()], false)
+            .unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        let s_old = "series-old-outcast";
+        db.upsert_media_item(&make_rec(
+            s_old,
+            &lib.id,
+            Some(&lib.id),
+            None,
+            "Series",
+            "一人之下",
+            None,
+            None,
+            Some("66858"),
+            None,
+            Some(2016),
+            Some("已有简介"),
+            Some("/Images/old.jpg"),
+            now,
+        ))
+        .unwrap();
+
+        for sn in [1, 2, 5, 6] {
+            let sid = stable_id(&format!("season:{s_old}:{sn}"));
+            db.upsert_media_item(&make_rec(&sid, &lib.id, Some(s_old), Some(s_old), "Season", &format!("第{sn}季"), Some(sn), None, None, None, None, None, None, now)).unwrap();
+            for (idx, fp) in files_by_s[&sn].iter().enumerate() {
+                let en = (idx + 1) as i32;
+                let eid = stable_id(&format!("ep:{s_old}:{sn}:{en}"));
+                db.upsert_media_item(&make_rec(&eid, &lib.id, Some(&sid), Some(s_old), "Episode", &format!("第 {en} 集"), Some(sn), Some(en), None, None, None, None, None, now)).unwrap();
+                attach_file(&db, &eid, fp, now);
+            }
+        }
+        for (sn, bad_en) in [(3, 2020), (4, 2021)] {
+            let sid = stable_id(&format!("season:{s_old}:{sn}"));
+            db.upsert_media_item(&make_rec(&sid, &lib.id, Some(s_old), Some(s_old), "Season", &format!("第{sn}季"), Some(sn), None, None, None, None, None, None, now)).unwrap();
+            let bad_eid = stable_id(&format!("ep:{s_old}:{sn}:{bad_en}"));
+            db.upsert_media_item(&make_rec(&bad_eid, &lib.id, Some(&sid), Some(s_old), "Episode", &format!("第 {bad_en} 集"), Some(sn), Some(bad_en), None, None, None, None, None, now)).unwrap();
+            for fp in &files_by_s[&sn] {
+                attach_file(&db, &bad_eid, fp, now);
+            }
+        }
+
+        scan_library_with_probe(&db, &paths, &lib.id, None, None).await.unwrap();
+        assert_all_six_seasons(&db, &lib.id, s_old);
+        assert!(!db.has_same_dir_series_duplicates(&lib.id).unwrap());
+    }
+
+    // Sub-test 2: Already-split Series (both cross-namespace and conflicting numeric TMDB IDs) auto-merge on scan
+    for (new_tmdb, new_plex_guid) in [
+        (Some("plex:show:different"), Some("plex://show/different")),
+        (Some("229402"), None),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let media_root = tmp.path().join("media");
+        let files_by_s = make_six_season_tree(&media_root);
+
+        let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+        fs::create_dir_all(&paths.images_dir).unwrap();
+        fs::create_dir_all(paths.db_path.parent().unwrap()).unwrap();
+        let db = Database::open(&paths.db_path).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.enable_public_fallback = false;
+        settings.tmdb_api_key.clear();
+        db.save_settings(&settings).unwrap();
+
+        let lib = db
+            .create_library("动漫", "tvshows", &[media_root.to_string_lossy().to_string()], false)
+            .unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        let s_old = "series-old-outcast";
+        let s_new = "series-new-split";
+        db.upsert_media_item(&make_rec(
+            s_old,
+            &lib.id,
+            Some(&lib.id),
+            None,
+            "Series",
+            "一人之下",
+            None,
+            None,
+            Some("66858"),
+            None,
+            Some(2016),
+            Some("已有简介"),
+            Some("/Images/old.jpg"),
+            now,
+        ))
+        .unwrap();
+        db.upsert_media_item(&make_rec(
+            s_new,
+            &lib.id,
+            Some(&lib.id),
+            None,
+            "Series",
+            "一人之下",
+            None,
+            None,
+            new_tmdb,
+            new_plex_guid,
+            Some(2016),
+            None,
+            None,
+            "2026-12-25T10:00:00Z",
+        ))
+        .unwrap();
+
+        for sn in [1, 2, 5, 6] {
+            let sid = stable_id(&format!("season:{s_old}:{sn}"));
+            db.upsert_media_item(&make_rec(&sid, &lib.id, Some(s_old), Some(s_old), "Season", &format!("第{sn}季"), Some(sn), None, None, None, None, None, None, now)).unwrap();
+            for (idx, fp) in files_by_s[&sn].iter().enumerate() {
+                let en = (idx + 1) as i32;
+                let eid = stable_id(&format!("ep:{s_old}:{sn}:{en}"));
+                db.upsert_media_item(&make_rec(&eid, &lib.id, Some(&sid), Some(s_old), "Episode", &format!("第 {en} 集"), Some(sn), Some(en), None, None, None, None, None, now)).unwrap();
+                attach_file(&db, &eid, fp, now);
+            }
+        }
+        for sn in [3, 4] {
+            let sid = stable_id(&format!("season:{s_new}:{sn}"));
+            db.upsert_media_item(&make_rec(&sid, &lib.id, Some(s_new), Some(s_new), "Season", &format!("第{sn}季"), Some(sn), None, None, None, None, None, None, "2026-12-25T10:00:00Z")).unwrap();
+            for (idx, fp) in files_by_s[&sn].iter().enumerate() {
+                let en = (idx + 1) as i32;
+                let eid = stable_id(&format!("ep:{s_new}:{sn}:{en}"));
+                db.upsert_media_item(&make_rec(&eid, &lib.id, Some(&sid), Some(s_new), "Episode", &format!("第 {en} 集"), Some(sn), Some(en), None, None, None, None, None, "2026-12-25T10:00:00Z")).unwrap();
+                attach_file(&db, &eid, fp, "2026-12-25T10:00:00Z");
+            }
+        }
+
+        assert!(db.has_same_dir_series_duplicates(&lib.id).unwrap());
+        scan_library_with_probe(&db, &paths, &lib.id, None, None).await.unwrap();
+        assert_all_six_seasons(&db, &lib.id, s_old);
+        assert!(db.get_media_item(s_new).unwrap().is_none());
+        assert!(!db.has_same_dir_series_duplicates(&lib.id).unwrap());
+    }
+}

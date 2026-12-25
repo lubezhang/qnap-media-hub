@@ -81,6 +81,20 @@ fn is_split_apart(item: &MediaItemRecord) -> bool {
         .unwrap_or(false)
 }
 
+fn tmdb_col_namespace(id: &str) -> &'static str {
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+        "tmdb"
+    } else if id.starts_with("plex:") {
+        "plex"
+    } else if id.starts_with("tvmaze:") {
+        "tvmaze"
+    } else if id.starts_with("imdb:") || id.starts_with("tt") {
+        "imdb"
+    } else {
+        "other"
+    }
+}
+
 fn has_conflicting_ids(
     a_plex: Option<&str>,
     a_tmdb: Option<&str>,
@@ -95,7 +109,7 @@ fn has_conflicting_ids(
         }
     }
     if let (Some(at), Some(bt)) = (clean_opt_id(a_tmdb), clean_opt_id(b_tmdb)) {
-        if at != bt {
+        if tmdb_col_namespace(&at) == tmdb_col_namespace(&bt) && at != bt {
             return true;
         }
     }
@@ -105,6 +119,109 @@ fn has_conflicting_ids(
         }
     }
     false
+}
+
+fn normalize_path_slashes(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn build_lib_roots_for_dedup(paths: &[String]) -> Vec<(usize, String)> {
+    let mut roots: Vec<(usize, String)> = Vec::new();
+    for (idx, raw) in paths.iter().enumerate() {
+        let norm = normalize_path_slashes(raw);
+        if !norm.is_empty() {
+            roots.push((idx, norm.clone()));
+        }
+        if let Ok(canon) = std::fs::canonicalize(raw) {
+            let cnorm = normalize_path_slashes(&canon.to_string_lossy());
+            if !cnorm.is_empty() && cnorm != norm {
+                roots.push((idx, cnorm));
+            }
+        }
+    }
+    // 长前缀优先，避免嵌套根目录误匹配
+    roots.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    roots
+}
+
+fn extract_top_show_dir_key(lib_roots: &[(usize, String)], file_path: &str) -> Option<String> {
+    let norm_file = file_path.trim().replace('\\', "/");
+    for (root_idx, root_norm) in lib_roots {
+        if let Some(rest) = norm_file.strip_prefix(root_norm.as_str()) {
+            let Some(after_slash) = rest.strip_prefix('/') else {
+                continue;
+            };
+            let mut segs = after_slash.split('/').filter(|s| !s.is_empty());
+            let first = segs.next()?;
+            // 至少包含 <show_dir>/<file> 两段，跳过直接平铺在媒体库根目录下的文件
+            let _second = segs.next()?;
+            return Some(format!("{root_idx}:{first}"));
+        }
+    }
+    None
+}
+
+fn collect_same_dir_series_groups(
+    conn: &rusqlite::Connection,
+    library_id: &str,
+    valid_series_ids: &HashSet<&str>,
+) -> Result<Vec<Vec<String>>, String> {
+    if valid_series_ids.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let paths_json: Option<String> = conn
+        .query_row(
+            "SELECT paths_json FROM libraries WHERE id = ?1",
+            params![library_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(pj) = paths_json else {
+        return Ok(Vec::new());
+    };
+    let lib_paths: Vec<String> = serde_json::from_str(&pj).unwrap_or_default();
+    if lib_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lib_roots = build_lib_roots_for_dedup(&lib_paths);
+    if lib_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT ep.series_id, mf.path
+             FROM media_items ep
+             JOIN media_files mf ON mf.item_id = ep.id
+             WHERE ep.library_id = ?1
+               AND ep.item_type = 'Episode'
+               AND ep.trashed_at IS NULL
+               AND ep.series_id IS NOT NULL",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![library_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut dir_to_series: HashMap<String, HashSet<String>> = HashMap::new();
+    for row in rows.flatten() {
+        let (sid, fpath) = row;
+        if !valid_series_ids.contains(sid.as_str()) {
+            continue;
+        }
+        if let Some(dir_key) = extract_top_show_dir_key(&lib_roots, &fpath) {
+            dir_to_series.entry(dir_key).or_default().insert(sid);
+        }
+    }
+    Ok(dir_to_series
+        .into_values()
+        .filter(|s| s.len() >= 2)
+        .map(|s| s.into_iter().collect())
+        .collect())
 }
 
 fn candidate_matches_work(
@@ -300,7 +417,19 @@ fn backfill_primary_metadata(
         primary.rating = dup.rating;
         changed = true;
     }
-    if primary.tmdb_id.is_none() && dup.tmdb_id.is_some() {
+    let dup_tmdb_is_numeric = dup
+        .tmdb_id
+        .as_deref()
+        .and_then(|s| clean_opt_id(Some(s)))
+        .is_some_and(|s| tmdb_col_namespace(&s) == "tmdb");
+    let primary_tmdb_is_numeric = primary
+        .tmdb_id
+        .as_deref()
+        .and_then(|s| clean_opt_id(Some(s)))
+        .is_some_and(|s| tmdb_col_namespace(&s) == "tmdb");
+    if (dup_tmdb_is_numeric && !primary_tmdb_is_numeric)
+        || (primary.tmdb_id.is_none() && dup.tmdb_id.is_some())
+    {
         primary.tmdb_id = dup.tmdb_id.clone();
         changed = true;
     }
@@ -400,7 +529,7 @@ fn merge_series_into_conn(
             .prepare(
                 "SELECT id, COALESCE(season_number, 1) FROM media_items
                  WHERE parent_id = ?1 AND item_type = 'Season'
-                 ORDER BY metadata_locked DESC, date_added ASC, id ASC",
+                 ORDER BY (trashed_at IS NOT NULL) ASC, metadata_locked DESC, date_added ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1980,6 +2109,38 @@ impl Database {
                 }
             }
         }
+        if matches.is_empty() && item_type == "Series" {
+            let norm_title = normalize_dedup_title(title);
+            if !norm_title.is_empty() {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                         WHERE library_id = ?1 AND item_type = 'Series' AND trashed_at IS NULL"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![library_id], row_to_media_item)
+                    .map_err(|e| e.to_string())?;
+                for item in rows.flatten() {
+                    if !seen_ids.contains(&item.id)
+                        && !is_split_apart(&item)
+                        && normalize_dedup_title(&item.title) == norm_title
+                        && !has_conflicting_ids(
+                            item.plex_guid.as_deref(),
+                            item.tmdb_id.as_deref(),
+                            item.imdb_id.as_deref(),
+                            plex_guid,
+                            tmdb_id,
+                            imdb_id,
+                        )
+                        && (year.is_none() || item.year.is_none() || item.year == year)
+                    {
+                        seen_ids.insert(item.id.clone());
+                        matches.push(item);
+                    }
+                }
+            }
+        }
         matches.sort_by(|a, b| {
             b.metadata_locked
                 .cmp(&a.metadata_locked)
@@ -1988,6 +2149,100 @@ impl Database {
                 .then_with(|| a.id.cmp(&b.id))
         });
         Ok(matches.into_iter().next().map(|it| it.id))
+    }
+
+    pub fn find_series_for_dir(
+        &self,
+        library_id: &str,
+        series_dir: &str,
+    ) -> Result<Option<MediaItemRecord>, String> {
+        let base = series_dir.trim().trim_end_matches(['/', '\\']);
+        if base.is_empty() {
+            return Ok(None);
+        }
+        let mut variants: Vec<String> = vec![base.to_string()];
+        if let Ok(canon) = std::fs::canonicalize(base) {
+            let cs = canon.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+            if !cs.is_empty() && !variants.contains(&cs) {
+                variants.push(cs);
+            }
+        }
+        let mut like_clauses: Vec<String> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = vec![library_id.to_string().into()];
+        for v in &variants {
+            let esc = escape_like(v);
+            like_clauses.push("mf.path LIKE ? ESCAPE '\\'".to_string());
+            args.push(format!("{esc}/%").into());
+            like_clauses.push("mf.path LIKE ? ESCAPE '\\'".to_string());
+            args.push(format!("{esc}\\%").into());
+        }
+        let cols_s = MEDIA_ITEM_COLS_M.replace("m.", "s.");
+        let sql = format!(
+            "SELECT {cols_s}
+             FROM media_items s
+             JOIN media_items ep
+               ON ep.series_id = s.id AND ep.item_type = 'Episode' AND ep.trashed_at IS NULL
+             JOIN media_files mf ON mf.item_id = ep.id
+             WHERE s.library_id = ?
+               AND s.item_type = 'Series'
+               AND s.trashed_at IS NULL
+               AND ({})
+             GROUP BY s.id
+             ORDER BY s.metadata_locked DESC, COUNT(DISTINCT ep.id) DESC, s.date_added ASC, s.id ASC",
+            like_clauses.join(" OR ")
+        );
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), row_to_media_item)
+            .map_err(|e| e.to_string())?;
+        for s in rows.flatten() {
+            if !is_split_apart(&s) {
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn find_season_by_number(
+        &self,
+        series_id: &str,
+        season_number: i32,
+    ) -> Result<Option<String>, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        conn.query_row(
+            "SELECT id FROM media_items
+             WHERE series_id = ?1 AND item_type = 'Season'
+               AND season_number = ?2 AND trashed_at IS NULL
+             ORDER BY metadata_locked DESC, date_added ASC, id ASC
+             LIMIT 1",
+            params![series_id, season_number],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn has_same_dir_series_duplicates(&self, library_id: &str) -> Result<bool, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                 WHERE library_id = ?1 AND item_type = 'Series' AND trashed_at IS NULL"
+            ))
+            .map_err(|e| e.to_string())?;
+        let series_list: Vec<MediaItemRecord> = stmt
+            .query_map(params![library_id], row_to_media_item)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let valid_ids: HashSet<&str> = series_list
+            .iter()
+            .filter(|s| !is_split_apart(s))
+            .map(|s| s.id.as_str())
+            .collect();
+        let groups = collect_same_dir_series_groups(&conn, library_id, &valid_ids)?;
+        Ok(!groups.is_empty())
     }
 
     pub fn find_episode_by_number(
@@ -2061,7 +2316,63 @@ impl Database {
                     ep_counts.insert(row.0, row.1);
                 }
             }
-            for mut idxs in cluster_same_work(&series_list) {
+            let id_to_idx: HashMap<&str, usize> = series_list
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.id.as_str(), i))
+                .collect();
+            let valid_ids: HashSet<&str> = series_list
+                .iter()
+                .filter(|s| !is_split_apart(s))
+                .map(|s| s.id.as_str())
+                .collect();
+            let same_dir_groups = collect_same_dir_series_groups(&conn, library_id, &valid_ids)?;
+
+            let n = series_list.len();
+            let mut uf_parent: Vec<usize> = (0..n).collect();
+            fn uf_find(p: &mut [usize], mut x: usize) -> usize {
+                while p[x] != x {
+                    p[x] = p[p[x]];
+                    x = p[x];
+                }
+                x
+            }
+            let uf_union = |p: &mut [usize], a: usize, b: usize| {
+                let ra = uf_find(p, a);
+                let rb = uf_find(p, b);
+                if ra != rb {
+                    p[rb] = ra;
+                }
+            };
+            // 1a. 同一作品（外部 ID / 年份+片名）聚类
+            for group in cluster_same_work(&series_list) {
+                let first = group[0];
+                for &idx in &group[1..] {
+                    uf_union(&mut uf_parent, first, idx);
+                }
+            }
+            // 1b. 同物理剧集目录（<lib_root>/<show_dir>/...）无条件归并（忽略 split_apart 除外）
+            for dir_group in same_dir_groups {
+                let mut indices: Vec<usize> = dir_group
+                    .iter()
+                    .filter_map(|sid| id_to_idx.get(sid.as_str()).copied())
+                    .collect();
+                if indices.len() >= 2 {
+                    let first = indices.remove(0);
+                    for idx in indices {
+                        uf_union(&mut uf_parent, first, idx);
+                    }
+                }
+            }
+            let mut merged_clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+            for i in 0..n {
+                let root = uf_find(&mut uf_parent, i);
+                merged_clusters.entry(root).or_default().push(i);
+            }
+            for (_, mut idxs) in merged_clusters {
+                if idxs.len() < 2 {
+                    continue;
+                }
                 idxs.sort_by(|&a, &b| {
                     let ia = &series_list[a];
                     let ib = &series_list[b];
@@ -3286,4 +3597,53 @@ fn row_to_media_extra(r: &rusqlite::Row) -> rusqlite::Result<MediaExtraRecord> {
         container: r.get(8)?,
         updated_at: r.get(9)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tmdb_namespace_aware_conflict_detection() {
+        assert!(!has_conflicting_ids(
+            None,
+            Some("66858"),
+            None,
+            Some("plex://show/abc"),
+            Some("plex:show:abc"),
+            None,
+        ));
+        assert!(!has_conflicting_ids(
+            None,
+            Some("66858"),
+            None,
+            None,
+            Some("tvmaze:123"),
+            None,
+        ));
+        assert!(has_conflicting_ids(
+            None,
+            Some("66858"),
+            None,
+            None,
+            Some("99999"),
+            None,
+        ));
+        assert!(has_conflicting_ids(
+            None,
+            Some("plex:show:a"),
+            None,
+            None,
+            Some("plex:show:b"),
+            None,
+        ));
+        assert!(has_conflicting_ids(
+            Some("plex://show/a"),
+            None,
+            None,
+            Some("plex://show/b"),
+            None,
+            None,
+        ));
+    }
 }

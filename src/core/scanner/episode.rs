@@ -70,6 +70,52 @@ pub(super) async fn process_episode(
         if let Some(cached) = seen_series.get(&series_dir_key) {
             cached.clone()
         } else {
+        // 先按物理剧集目录锚定库内已有 Series（避免增量自愈只重扫部分季时误建第二条 Series）；
+        // 再回退到当前文件旧 Episode 所属的 Series。
+        let anchored_series: Option<MediaItemRecord> = if series_dir != library_root {
+            db.find_series_for_dir(&lib.id, &series_dir_key)?
+        } else {
+            None
+        }
+        .or_else(|| {
+            let old_ep_id = prev_item_id.as_deref()?;
+            let old_ep = db.get_media_item(old_ep_id).ok().flatten()?;
+            let old_sid = old_ep.series_id.as_deref()?;
+            db.get_media_item(old_sid).ok().flatten().filter(|s| {
+                s.item_type == "Series"
+                    && s.trashed_at.is_none()
+                    && !s
+                        .item_prefs
+                        .get("split_apart")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+            })
+        });
+
+        let fast_reuse_anchor = anchored_series.as_ref().is_some_and(|ex| {
+            let has_id = ex
+                .plex_guid
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || ex.tmdb_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || ex.imdb_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let has_core_meta = ex
+                .overview
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && ex.image_paths.primary.is_some()
+                && !nfo::looks_like_raw_filename_title(&ex.title);
+            ex.metadata_locked || (has_id && has_core_meta)
+        });
+
+        if fast_reuse_anchor {
+            let ex = anchored_series.unwrap();
+            seen_series.insert(
+                series_dir_key,
+                (ex.id.clone(), ex.tmdb_id.clone(), ex.plex_guid.clone()),
+            );
+            (ex.id, ex.tmdb_id, ex.plex_guid)
+        } else {
         let show_nfo = if allow_local_assets {
             nfo::find_tvshow_nfo(&series_dir).and_then(|p| nfo::parse_nfo_file(&p))
         } else {
@@ -137,6 +183,35 @@ pub(super) async fn process_episode(
         let mut s_plex_guid: Option<String> = None;
         let mut s_tagline: Option<String> = show_nfo.as_ref().and_then(|n| n.tagline.clone());
         let mut s_content_rating: Option<String> = show_nfo.as_ref().and_then(|n| n.mpaa.clone());
+        if let Some(ref ex) = anchored_series {
+            if s_tmdb.is_none() {
+                s_tmdb = ex.tmdb_id.clone();
+            }
+            if s_imdb.is_none() {
+                s_imdb = ex.imdb_id.clone();
+            }
+            if s_plex_guid.is_none() {
+                s_plex_guid = ex.plex_guid.clone();
+            }
+            if s_year.is_none() {
+                s_year = ex.year;
+            }
+            if s_overview.is_none() {
+                s_overview = ex.overview.clone();
+            }
+            if s_images.primary.is_none() {
+                s_images.primary = ex.image_paths.primary.clone();
+            }
+            if s_images.backdrop.is_none() {
+                s_images.backdrop = ex.image_paths.backdrop.clone();
+            }
+            if s_images.logo.is_none() {
+                s_images.logo = ex.image_paths.logo.clone();
+            }
+            if s_images.thumb.is_none() {
+                s_images.thumb = ex.image_paths.thumb.clone();
+            }
+        }
         let mut s_online_filled = false;
         let mut pending_art_source: Option<&'static str> = None;
         let mut pending_poster: Option<String> = None;
@@ -383,32 +458,37 @@ pub(super) async fn process_episode(
         }
         }
 
-        // 先按外部 ID 或 (规范标题, 年份) 匹配同库已有剧集，确保分散在不同文件夹的同一剧集只有一个入口
-        let matched_series = db.find_matching_media_item(
-            &lib.id,
-            "Series",
-            s_plex_guid.as_deref(),
-            s_tmdb.as_deref(),
-            s_imdb.as_deref(),
-            &s_title,
-            s_year,
-        )?;
-        let series_id = if let Some(existing_id) = matched_series {
-            existing_id
+        // 若已通过目录/旧分集锚定到未锁定的 stub Series，强制沿用其 id，绝不分裂新 Series；
+        // 否则按外部 ID 或规范片名匹配同库已有剧集。
+        let series_id = if let Some(ref ex) = anchored_series {
+            ex.id.clone()
         } else {
-            let norm_title = crate::db::normalize_dedup_title(&s_title);
-            let s_key = if let Some(pg) = s_plex_guid.as_deref().filter(|s| !s.trim().is_empty()) {
-                format!("series:{}:plex:{}", lib.id, pg.trim().to_ascii_lowercase())
-            } else if let Some(tid) = s_tmdb.as_deref().filter(|s| !s.trim().is_empty()) {
-                format!("series:{}:tmdb:{}", lib.id, tid.trim().to_ascii_lowercase())
-            } else if let Some(iid) = s_imdb.as_deref().filter(|s| !s.trim().is_empty()) {
-                format!("series:{}:imdb:{}", lib.id, iid.trim().to_ascii_lowercase())
-            } else if let Some(y) = s_year.filter(|_| !norm_title.is_empty()) {
-                format!("series:{}:title:{}:{}", lib.id, norm_title, y)
+            let matched_series = db.find_matching_media_item(
+                &lib.id,
+                "Series",
+                s_plex_guid.as_deref(),
+                s_tmdb.as_deref(),
+                s_imdb.as_deref(),
+                &s_title,
+                s_year,
+            )?;
+            if let Some(existing_id) = matched_series {
+                existing_id
             } else {
-                format!("series:{}:{}", lib.id, series_dir_key)
-            };
-            stable_id(&s_key)
+                let norm_title = crate::db::normalize_dedup_title(&s_title);
+                let s_key = if let Some(pg) = s_plex_guid.as_deref().filter(|s| !s.trim().is_empty()) {
+                    format!("series:{}:plex:{}", lib.id, pg.trim().to_ascii_lowercase())
+                } else if let Some(tid) = s_tmdb.as_deref().filter(|s| !s.trim().is_empty()) {
+                    format!("series:{}:tmdb:{}", lib.id, tid.trim().to_ascii_lowercase())
+                } else if let Some(iid) = s_imdb.as_deref().filter(|s| !s.trim().is_empty()) {
+                    format!("series:{}:imdb:{}", lib.id, iid.trim().to_ascii_lowercase())
+                } else if let Some(y) = s_year.filter(|_| !norm_title.is_empty()) {
+                    format!("series:{}:title:{}:{}", lib.id, norm_title, y)
+                } else {
+                    format!("series:{}:{}", lib.id, series_dir_key)
+                };
+                stable_id(&s_key)
+            }
         };
 
         let existing_series_opt = db.get_media_item(&series_id).ok().flatten();
@@ -528,6 +608,7 @@ pub(super) async fn process_episode(
             (series_id.clone(), s_tmdb.clone(), s_plex_guid.clone()),
         );
         (series_id, s_tmdb, s_plex_guid)
+        }
     };
 
     let ep_nfo = if allow_local_assets {
@@ -769,7 +850,11 @@ pub(super) async fn process_episode(
         }
     }
 
-    let season_id = stable_id(&format!("season:{series_id}:{season_num}"));
+    let season_id = if let Some(existing_sid) = db.find_season_by_number(&series_id, season_num)? {
+        existing_sid
+    } else {
+        stable_id(&format!("season:{series_id}:{season_num}"))
+    };
     let existing_season_opt = db.get_media_item(&season_id).ok().flatten();
     let season_poster_locked = existing_season_opt.as_ref().is_some_and(|it| {
         it.metadata_locked

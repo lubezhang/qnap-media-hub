@@ -1205,13 +1205,16 @@ async fn scan_single_library_inner(
         }
     }
 
-    // 仅在本次存在新增/变更/删除/自愈文件时才执行去重与 passive checkpoint，空跑增量扫描零写入
+    // 仅在本次存在新增/变更/删除/自愈文件或同目录存在分裂剧集时才执行去重与 passive checkpoint，空跑增量扫描零写入
     let had_changes = healed_any
         || !stale_paths.is_empty()
         || seen_paths.iter().any(|p| !existing_states.contains_key(p))
         || processed != matched
         || total != existing_states.len() as i64;
-    if had_changes {
+    let has_dup_series = !had_changes
+        && lib.collection_type == "tvshows"
+        && db.has_same_dir_series_duplicates(&lib.id).unwrap_or(false);
+    if had_changes || has_dup_series {
         match db.deduplicate_library_items(&lib.id) {
             Ok(merged) if merged > 0 => {
                 tracing::info!(library = %lib.name, merged, "已自动合并同库重复影视条目");
@@ -1554,6 +1557,7 @@ pub async fn scan_library_dirs_with_probe(
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
     let mut season_poster_used: HashMap<String, HashSet<String>> = HashMap::new();
     let total: i64 = candidate_files.len() as i64;
+    let mut healed_any = false;
     for (root, file_path) in candidate_files {
         let p_str = file_path.to_string_lossy().to_string();
         seen_in_dirs.insert(p_str.clone());
@@ -1575,6 +1579,7 @@ pub async fn scan_library_dirs_with_probe(
                         continue;
                     }
                     force_rescrape = true;
+                    healed_any = true;
                     reparse_old_item_id = Some(st.item_id.clone());
                 }
             }
@@ -1664,6 +1669,12 @@ pub async fn scan_library_dirs_with_probe(
         } else {
             let _ = db.mark_stale_files_trashed_by_paths(&lib.id, &stale_paths);
         }
+    }
+    if healed_any
+        || (lib.collection_type == "tvshows"
+            && db.has_same_dir_series_duplicates(&lib.id).unwrap_or(false))
+    {
+        let _ = db.deduplicate_library_items(&lib.id);
     }
     db.checkpoint_passive();
     db.finish_scan_job(job_id, "completed", total, processed, matched, failed, None)?;
