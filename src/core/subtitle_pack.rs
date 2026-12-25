@@ -301,11 +301,7 @@ fn is_safe_zip_rel_path(rel_path: &str) -> bool {
         return false;
     }
     let lower = normalized.to_ascii_lowercase();
-    if lower.starts_with("__macosx/") || lower.contains("/__macosx/") || lower.ends_with(".ds_store")
-    {
-        return false;
-    }
-    true
+    !(lower.starts_with("__macosx/") || lower.contains("/__macosx/") || lower.ends_with(".ds_store"))
 }
 
 fn is_supported_sub_ext(ext: &str) -> bool {

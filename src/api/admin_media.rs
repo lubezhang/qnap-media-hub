@@ -306,7 +306,7 @@ pub async fn get_media_detail(
         };
         let (seasons, _) = state.db.query_items(&user.id, &sq).unwrap_or_default();
         let season_values = enrich_items_full_batch(&state, &user.id, &seasons);
-        for (s, sv) in seasons.into_iter().zip(season_values.into_iter()) {
+        for (s, sv) in seasons.into_iter().zip(season_values) {
             let eq = crate::db::ItemQuery {
                 series_id: Some(item.id.clone()),
                 parent_id: Some(s.id.clone()),

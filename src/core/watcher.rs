@@ -276,10 +276,7 @@ fn is_watch_relevant_path(path: &Path, kind: &EventKind) -> bool {
         kind,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
     );
-    if is_dir_structural_event && (path.is_dir() || (!path.exists() && path.extension().is_none())) {
-        return true;
-    }
-    false
+    is_dir_structural_event && (path.is_dir() || (!path.exists() && path.extension().is_none()))
 }
 
 fn should_ignore_path(path: &Path) -> bool {

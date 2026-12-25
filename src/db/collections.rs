@@ -373,20 +373,19 @@ impl Database {
 
     pub fn add_playlist_items(&self, playlist_id: &str, item_ids: &[String]) -> Result<(), String> {
         let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
-        let mut next_pos: i32 = conn
+        let base_pos: i32 = conn
             .query_row(
                 "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?1",
                 params![playlist_id],
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        for item_id in item_ids {
+        for (next_pos, item_id) in (base_pos..).zip(item_ids.iter()) {
             conn.execute(
                 "INSERT INTO playlist_items (playlist_id, item_id, position) VALUES (?1, ?2, ?3)",
                 params![playlist_id, item_id, next_pos],
             )
             .map_err(|e| e.to_string())?;
-            next_pos += 1;
         }
         conn.execute(
             "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",

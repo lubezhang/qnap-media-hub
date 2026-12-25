@@ -1077,10 +1077,8 @@ pub fn parse_subtitlecat_detail_srts(html: &str, target_lang: &str) -> Vec<(Stri
         let norm = normalize_lang_code(lang_code);
         let want = if target_lang == "all" {
             matches!(norm.as_str(), "zh-CN" | "zh-TW" | "en" | "ja" | "ko")
-        } else if target_lang == "zh-CN" {
+        } else if target_lang == "zh-CN" || target_lang == "zh-TW" {
             norm == "zh-CN" || norm == "zh-TW"
-        } else if target_lang == "zh-TW" {
-            norm == "zh-TW" || norm == "zh-CN"
         } else {
             norm == target_lang
         };
@@ -1789,13 +1787,13 @@ pub fn compute_opensubtitles_hash(path: &Path) -> Result<String, String> {
     let mut buf = [0u8; 65536];
     f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
-    for c in buf.chunks_exact(8) {
-        hash = hash.wrapping_add(u64::from_le_bytes(c.try_into().unwrap()));
+    for &c in buf.as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(c));
     }
     f.seek(SeekFrom::Start(len - 65536)).map_err(|e| e.to_string())?;
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
-    for c in buf.chunks_exact(8) {
-        hash = hash.wrapping_add(u64::from_le_bytes(c.try_into().unwrap()));
+    for &c in buf.as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(c));
     }
     Ok(format!("{hash:016x}"))
 }
@@ -1827,7 +1825,7 @@ fn md5_hex(data: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
     let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -1877,7 +1875,7 @@ fn sha1_hex_upper(data: &[u8]) -> String {
         0x10325476u32,
         0xC3D2E1F0u32,
     );
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());

@@ -1226,7 +1226,7 @@ impl PlexAgentClient {
             }
         }
         let mut out: Vec<TmdbSearchCandidate> = best_by_key.into_values().collect();
-        out.sort_by(|a, b| b.score.cmp(&a.score));
+        out.sort_by_key(|a| std::cmp::Reverse(a.score));
         Ok(out)
     }
 
@@ -1391,7 +1391,7 @@ impl PlexAgentClient {
             }
         }
         let mut out: Vec<TmdbSearchCandidate> = best_by_key.into_values().collect();
-        out.sort_by(|a, b| b.score.cmp(&a.score));
+        out.sort_by_key(|a| std::cmp::Reverse(a.score));
         Ok(out)
     }
 
@@ -2369,10 +2369,8 @@ fn extract_artwork(meta: &Value, localized_artwork: bool, lang: &str) -> Extract
                         backdrops.push(url.to_string());
                     }
                 }
-                "clearLogo" => {
-                    if logo.is_none() {
-                        logo = Some(url.to_string());
-                    }
+                "clearLogo" if logo.is_none() => {
+                    logo = Some(url.to_string());
                 }
                 _ => {}
             }

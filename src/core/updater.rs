@@ -1200,11 +1200,10 @@ impl UpdaterManager {
                 let _ = fs::remove_file(&part_path);
                 format!("写入临时更新文件失败: {e}")
             })?;
-            let pct = if total > 0 {
-                ((downloaded.saturating_mul(100)) / total).min(100) as u8
-            } else {
-                0
-            };
+            let pct = downloaded
+                .saturating_mul(100)
+                .checked_div(total)
+                .map_or(0, |v| v.min(100) as u8);
             self.update_runtime(|rt| {
                 rt.downloaded_bytes = downloaded;
                 rt.total_bytes = total;

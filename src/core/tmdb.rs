@@ -424,7 +424,7 @@ impl TmdbClient {
             }
         }
         let mut candidates: Vec<TmdbSearchCandidate> = best_by_id.into_values().collect();
-        candidates.sort_by(|a, b| b.score.cmp(&a.score));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
         Ok(candidates)
     }
 
@@ -614,7 +614,7 @@ impl TmdbClient {
             }
         }
         let mut candidates: Vec<TmdbSearchCandidate> = best_by_id.into_values().collect();
-        candidates.sort_by(|a, b| b.score.cmp(&a.score));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
         Ok(candidates)
     }
 

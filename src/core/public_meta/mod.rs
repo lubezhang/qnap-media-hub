@@ -204,7 +204,7 @@ impl PublicMetadataClient {
         }
 
         let mut list: Vec<TmdbSearchCandidate> = best_by_id.into_values().collect();
-        list.sort_by(|a, b| b.score.cmp(&a.score));
+        list.sort_by_key(|a| std::cmp::Reverse(a.score));
 
         // 中文模式下对 Top 3 候选通过 Wikidata 补全中文片名与描述
         if self.wants_zh() {
@@ -533,7 +533,7 @@ impl PublicMetadataClient {
         }
 
         let mut list: Vec<TmdbSearchCandidate> = best_by_id.into_values().collect();
-        list.sort_by(|a, b| b.score.cmp(&a.score));
+        list.sort_by_key(|a| std::cmp::Reverse(a.score));
 
         if self.wants_zh() {
             for cand in list.iter_mut().take(3) {

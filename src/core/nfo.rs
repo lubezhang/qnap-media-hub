@@ -228,10 +228,8 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
                         Some("tmdb") => meta.tmdb_id = Some(text),
                         Some("imdb") => meta.imdb_id = Some(text),
                         Some("tvdb") => meta.tvdb_id = Some(text),
-                        _ if cur_uid_default && meta.imdb_id.is_none() => {
-                            if text.starts_with("tt") {
-                                meta.imdb_id = Some(text);
-                            }
+                        _ if cur_uid_default && meta.imdb_id.is_none() && text.starts_with("tt") => {
+                            meta.imdb_id = Some(text);
                         }
                         _ => {}
                     },
@@ -352,13 +350,9 @@ pub fn is_filename_like_title(title: &str, raw_file_stem: &str) -> bool {
         return true;
     }
     let stem = raw_file_stem.trim();
-    if !stem.is_empty()
+    !stem.is_empty()
         && title.trim().eq_ignore_ascii_case(stem)
         && (stem.contains('.') || stem.contains('_') || looks_like_raw_filename_title(stem))
-    {
-        return true;
-    }
-    false
 }
 
 const IMG_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "tbn"];

@@ -582,7 +582,7 @@ async fn run_batch_job(
                             false,
                         );
                         let mut pack_hits = 0usize;
-                        for (t, sug) in season_targets.iter().zip(suggestions.into_iter()) {
+                        for (t, sug) in season_targets.iter().zip(suggestions) {
                             let Some(idx) = sug.matched_entry_index else {
                                 continue;
                             };
