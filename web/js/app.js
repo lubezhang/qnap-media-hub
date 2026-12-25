@@ -519,7 +519,7 @@
       const el = $(sel);
       return el && !el.classList.contains('hidden');
     };
-    if (isOpen('#player-modal') || isOpen('#generic-modal') || isOpen('#rematch-modal') || isOpen('#lib-modal')) {
+    if (isOpen('#confirm-modal') || isOpen('#player-modal') || isOpen('#generic-modal') || isOpen('#rematch-modal') || isOpen('#lib-modal')) {
       return false;
     }
     if (isOpen('#pp-sub-menu') || isOpen('#pp-nextup-popover') || Boolean(document.querySelector('.ctx-menu'))) {
@@ -1150,7 +1150,7 @@
       b.onclick = () => { $('#user-menu-dropdown').classList.add('hidden'); navigate(b.dataset.nav); };
     });
     $('#logout-btn').onclick = logout;
-    $('#close-generic-modal').onclick = () => $('#generic-modal').classList.add('hidden');
+    $('#close-generic-modal').onclick = () => window.QI.closeModal();
     $('#close-lib-modal').onclick = () => $('#lib-modal').classList.add('hidden');
     $('#cancel-lib-modal').onclick = () => $('#lib-modal').classList.add('hidden');
     $('#lib-add-path-btn').onclick = () => { libModalPaths.push(''); renderLibPaths(); };

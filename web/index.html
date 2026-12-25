@@ -208,6 +208,24 @@
     </div>
   </div>
 
+  <!-- 统一确认弹窗 -->
+  <div id="confirm-modal" class="modal confirm-modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card confirm-modal-card">
+      <div class="modal-head confirm-modal-head">
+        <div class="confirm-modal-title-wrap">
+          <span class="confirm-modal-icon" id="confirm-modal-icon" aria-hidden="true"></span>
+          <h3 id="confirm-modal-title">确认操作</h3>
+        </div>
+        <button type="button" class="btn ghost small icon-close" id="close-confirm-modal" aria-label="关闭"><svg class="qi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="confirm-modal-body" id="confirm-modal-body"></div>
+      <div class="actions end confirm-modal-actions">
+        <button type="button" class="btn" id="confirm-modal-cancel">取消</button>
+        <button type="button" class="btn primary" id="confirm-modal-ok">确定</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Fix Match 匹配修正弹窗 -->
   <div id="rematch-modal" class="modal hidden">
     <div class="modal-card match-modal">

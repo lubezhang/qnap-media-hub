@@ -1,5 +1,5 @@
 (() => {
-  const { $, escapeHtml, toast, api, state, dict } = window.QI;
+  const { $, escapeHtml, toast, api, state, dict, confirmDialog } = window.QI;
 
   function advToggleHtml() {
     return `<button class="btn small ${state.showAdvanced ? 'primary' : ''}" id="toggle-adv-btn">${state.showAdvanced ? '隐藏高级' : '显示高级'}</button>`;
@@ -816,11 +816,41 @@
       if (btnInst) {
         btnInst.onclick = async () => {
           const isQts = Boolean(st.qts && st.qts.is_qts);
-          const promptMsg = isQts
-            ? `确认下载并升级到 v${st.latest_release?.version || ''}？升级前会自动热备份数据库，完成后服务会自动重启。`
-            : `当前非 QNAP QTS 环境，将下载更新包 v${st.latest_release?.version || ''} 并执行 4 重完整性校验（不执行安装）。是否继续？`;
-          if (!confirm(promptMsg)) return;
-          btnInst.disabled = true;
+          const rel = st.latest_release;
+          const fmtBytes = window.QI.formatBytes || ((n) => `${n} B`);
+          const details = [
+            { label: '当前版本', value: `v${st.current_version}`, code: true },
+            { label: '目标版本', value: `v${rel?.version || ''}`, code: true },
+          ];
+          if (rel?.asset_name) {
+            details.push({
+              label: '更新包',
+              value: `${rel.asset_name}${rel.asset_size ? ` (${fmtBytes(rel.asset_size)})` : ''}`,
+              code: true,
+            });
+          }
+          const ok = await confirmDialog(isQts ? {
+            title: '确认下载并安装更新',
+            iconName: 'download',
+            tone: 'primary',
+            message: '即将从 GitHub Releases 下载更新包并执行 4 重完整性校验，校验通过后开始安装升级。',
+            details,
+            hint: '升级前会自动热备份数据库，安装完成后服务将自动重启，页面恢复后会自动刷新。',
+            hintTone: 'info',
+            confirmText: '确认下载并安装',
+            cancelText: '取消',
+          } : {
+            title: '确认下载并校验更新包',
+            iconName: 'download',
+            tone: 'primary',
+            message: '当前非 QNAP QTS 环境，仅下载更新包并执行 4 重完整性校验，不会自动安装或重启服务。',
+            details,
+            confirmText: '开始下载并校验',
+            cancelText: '取消',
+          });
+          if (!ok) return;
+          const curBtn = $('#btn-upd-install', root) || btnInst;
+          curBtn.disabled = true;
           try {
             st = await api('/api/admin/updater/install', {
               method: 'POST',
@@ -960,7 +990,7 @@
 
     const btnUpload = $('#btn-upd-upload', root);
     if (btnUpload) {
-      btnUpload.onclick = () => {
+      btnUpload.onclick = async () => {
         const fileInp = $('#upd-upload-file', root);
         const allowDownEl = $('#upd-allow-downgrade', root);
         const progWrap = $('#upd-upload-progress', root);
@@ -983,10 +1013,28 @@
         const isQts = Boolean(st.qts && st.qts.is_qts);
         const allowDowngrade = Boolean(allowDownEl?.checked);
         const fmtBytes = window.QI.formatBytes || ((n) => `${n} B`);
-        const msg = isQts
-          ? `确认上传并校验「${file.name}」（${fmtBytes(file.size)}）？\n当前运行版本：v${st.current_version}${allowDowngrade ? '\n注意：已勾选允许覆盖同版本或降级安装。' : ''}\n校验通过后将自动热备数据库并重启服务完成升级。`
-          : `确认上传并校验「${file.name}」（${fmtBytes(file.size)}）？\n当前非 QTS 环境，仅执行完整性与版本检查（不执行安装）。`;
-        if (!confirm(msg)) return;
+        const ok = await confirmDialog({
+          title: isQts ? '确认上传并安装更新包' : '确认上传并校验更新包',
+          iconName: 'upload',
+          tone: 'primary',
+          message: isQts
+            ? '即将上传并校验本地 .qpkg 更新包，校验通过后开始安装升级。'
+            : '当前非 QNAP QTS 环境，仅执行完整性与版本检查（不执行安装）。',
+          details: [
+            { label: '更新包文件', value: file.name, code: true },
+            { label: '文件大小', value: fmtBytes(file.size) },
+            { label: '当前版本', value: `v${st.current_version}`, code: true },
+          ],
+          hint: isQts
+            ? (allowDowngrade
+              ? '注意：已勾选允许覆盖同版本或降级安装。校验通过后将自动热备份数据库并重启服务完成升级。'
+              : '校验通过后将自动热备份数据库并重启服务完成升级。')
+            : '',
+          hintTone: allowDowngrade ? 'warn' : 'info',
+          confirmText: isQts ? '确认上传并安装' : '确认上传并校验',
+          cancelText: '取消',
+        });
+        if (!ok) return;
 
         btnUpload.disabled = true;
         if (resBox) { resBox.classList.add('hidden'); resBox.className = 'hidden'; resBox.textContent = ''; }

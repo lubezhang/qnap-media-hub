@@ -176,8 +176,97 @@
     runModalCloseCallbacks();
   }
 
+  let confirmResolver = null;
+
+  function resolveConfirm(result) {
+    const modal = $('#confirm-modal');
+    if (modal) modal.classList.add('hidden');
+    const resolver = confirmResolver;
+    confirmResolver = null;
+    if (resolver) resolver(Boolean(result));
+  }
+
+  function confirmDialog({
+    title = '确认操作',
+    message = '',
+    details = [],
+    hint = '',
+    hintTone = 'info',
+    confirmText = '确定',
+    cancelText = '取消',
+    tone = 'primary',
+    iconName = '',
+  } = {}) {
+    if (confirmResolver) resolveConfirm(false);
+    const modal = $('#confirm-modal');
+    if (!modal) {
+      return Promise.resolve(false);
+    }
+    const safeTone = tone === 'danger' || tone === 'info' ? tone : 'primary';
+    const safeHintTone = hintTone === 'warn' || hintTone === 'danger' ? hintTone : 'info';
+    const defaultIcon = safeTone === 'danger' ? 'trash' : (safeTone === 'info' ? 'info' : 'info');
+    const iconEl = $('#confirm-modal-icon');
+    const titleEl = $('#confirm-modal-title');
+    const bodyEl = $('#confirm-modal-body');
+    const cancelBtn = $('#confirm-modal-cancel');
+    const okBtn = $('#confirm-modal-ok');
+    const closeBtn = $('#close-confirm-modal');
+
+    titleEl.textContent = title;
+    iconEl.className = `confirm-modal-icon ${safeTone}`;
+    iconEl.innerHTML = icon(iconName || defaultIcon);
+
+    const parts = [];
+    if (message) {
+      parts.push(`<p class="confirm-modal-message">${escapeHtml(message)}</p>`);
+    }
+    const validDetails = Array.isArray(details)
+      ? details.filter((d) => d && d.label != null && d.value != null && String(d.value).trim() !== '')
+      : [];
+    if (validDetails.length) {
+      parts.push(`<div class="confirm-detail-list">${validDetails.map((d) => {
+        const valHtml = d.code
+          ? `<code>${escapeHtml(String(d.value))}</code>`
+          : escapeHtml(String(d.value));
+        return `<div class="confirm-detail-row"><span class="confirm-detail-label">${escapeHtml(String(d.label))}</span><span class="confirm-detail-value">${valHtml}</span></div>`;
+      }).join('')}</div>`);
+    }
+    if (hint) {
+      parts.push(`<div class="confirm-modal-hint ${safeHintTone}">${escapeHtml(hint)}</div>`);
+    }
+    bodyEl.innerHTML = parts.join('');
+
+    cancelBtn.textContent = cancelText;
+    okBtn.textContent = confirmText;
+    okBtn.className = safeTone === 'danger' ? 'btn danger' : 'btn primary';
+
+    okBtn.onclick = () => resolveConfirm(true);
+    cancelBtn.onclick = () => resolveConfirm(false);
+    closeBtn.onclick = () => resolveConfirm(false);
+    modal.onclick = (e) => {
+      if (e.target === modal) resolveConfirm(false);
+    };
+
+    modal.classList.remove('hidden');
+    setTimeout(() => {
+      try {
+        (safeTone === 'danger' ? cancelBtn : okBtn).focus();
+      } catch { /* ignore */ }
+    }, 0);
+
+    return new Promise((resolve) => {
+      confirmResolver = resolve;
+    });
+  }
+
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !document.querySelector('.ctx-menu')) {
+      const cm = $('#confirm-modal');
+      if (cm && !cm.classList.contains('hidden')) {
+        e.preventDefault();
+        resolveConfirm(false);
+        return;
+      }
       const gm = $('#generic-modal');
       if (gm && !gm.classList.contains('hidden')) closeModal();
     }
@@ -330,6 +419,7 @@
     openModal,
     closeModal,
     onModalClose,
+    confirmDialog,
     connectWs,
     disconnectWs,
     updateActivityIndicator,

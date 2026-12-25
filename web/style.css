@@ -785,6 +785,94 @@ input[type="checkbox"], input[type="radio"] {
 .modal-head h3 { margin: 0; }
 .modal-card form { display: flex; flex-direction: column; gap: 12px; }
 
+/* Unified Confirm Modal */
+@keyframes confirmModalIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.modal.confirm-modal { z-index: 120; backdrop-filter: blur(2px); }
+.modal-card.confirm-modal-card {
+  max-width: 460px;
+  padding: 20px 22px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.58);
+  animation: confirmModalIn .14s ease-out;
+}
+.confirm-modal-head { gap: 12px; }
+.confirm-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.confirm-modal-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.confirm-modal-icon .qi-icon { width: 17px; height: 17px; }
+.confirm-modal-icon.primary { background: var(--accent-dim); color: var(--accent); }
+.confirm-modal-icon.danger { background: var(--danger-dim); color: #ff8b8b; }
+.confirm-modal-icon.info { background: rgba(52, 152, 219, 0.16); color: #7cc4fa; }
+.confirm-modal-body { display: flex; flex-direction: column; gap: 12px; }
+.confirm-modal-message {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text);
+}
+.confirm-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--bg-deep);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.confirm-detail-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.confirm-detail-label { color: var(--muted); flex-shrink: 0; }
+.confirm-detail-value { color: var(--text); text-align: right; word-break: break-all; }
+.confirm-modal-hint {
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  border: 1px solid transparent;
+}
+.confirm-modal-hint.info {
+  background: rgba(52, 152, 219, 0.12);
+  border-color: rgba(52, 152, 219, 0.32);
+  color: #a9d9fb;
+}
+.confirm-modal-hint.warn {
+  background: var(--warn-dim);
+  border-color: rgba(243, 156, 18, 0.36);
+  color: #f7d78d;
+}
+.confirm-modal-hint.danger {
+  background: var(--danger-dim);
+  border-color: rgba(229, 83, 83, 0.38);
+  color: #ffb0b0;
+}
+.confirm-modal-actions {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
 .detail-hero {
   position: relative;
   min-height: 280px;
