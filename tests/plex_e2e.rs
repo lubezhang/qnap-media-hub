@@ -76,9 +76,12 @@ fn schema_v1_migrates_losslessly_to_v9() {
         .unwrap();
     }
 
-    // 用新 Database::open() 自动迁移到 v10
+    // 用新 Database::open() 自动迁移到最新版本
     let db = Database::open(&db_path).unwrap();
-    assert_eq!(db.schema_version(), 10);
+    assert_eq!(
+        db.schema_version(),
+        qnap_media_hub::db::migrations::LATEST_SCHEMA_VERSION
+    );
     assert_eq!(db.get_user_by_username("legacy_admin").unwrap().unwrap().id, "u1");
     assert_eq!(db.get_library("lib1").unwrap().unwrap().name, "老电影库");
 

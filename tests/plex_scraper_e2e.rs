@@ -406,7 +406,7 @@ fn schema_migrates_v5_database_to_v9_idempotently() {
     let ver: i32 = conn_check
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 10);
+    assert_eq!(ver, qnap_media_hub::db::migrations::LATEST_SCHEMA_VERSION);
 
     // 再次打开确认幂等且数据保留
     drop(db1);

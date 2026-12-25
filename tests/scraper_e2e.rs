@@ -627,7 +627,9 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
         )
         .unwrap();
     let s1 = bb_seasons.iter().find(|s| s.season_number == Some(1)).unwrap();
-    assert_eq!(s1.title, "本地覆盖第一季");
+    // 默认按顺序命名（第一季），本地 season01.nfo 的副标题保留到 original_title
+    assert_eq!(s1.title, "第一季");
+    assert_eq!(s1.original_title.as_deref(), Some("本地覆盖第一季"));
     // 校验中文缺失 overview 时回退 en-US
     assert_eq!(s1.overview.as_deref(), Some("EN Season 1 overview"));
     assert_eq!(fs::read(s1.image_paths.primary.as_deref().unwrap()).unwrap(), IMG_SEASON_POSTER);
