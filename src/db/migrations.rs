@@ -2,9 +2,9 @@ use rusqlite::{params, Connection};
 
 use crate::db::now_iso;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 7;
+pub const LATEST_SCHEMA_VERSION: i32 = 8;
 
-pub fn run_migrations(conn: &Connection) -> Result<(), String> {
+pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version    INTEGER PRIMARY KEY,
@@ -53,6 +53,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     }
     if current_version < 7 {
         migrate_v7(conn)?;
+    }
+    if current_version < 8 {
+        migrate_v8(conn)?;
     }
     Ok(())
 }
@@ -426,6 +429,69 @@ SELECT id, title, COALESCE(original_title, ''), COALESCE(people_json, '') FROM m
 
     tx.commit()
         .map_err(|e| format!("提交 v7 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+/// v8：将 FTS5 触发器切换为按 `media_items.rowid` $O(\log N)$ 定位删除/更新，并补齐高频缺失索引。
+fn migrate_v8(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("开启 v8 迁移事务失败: {e}"))?;
+
+    tx.execute_batch(
+        r#"
+CREATE INDEX IF NOT EXISTS idx_playback_history_started_at
+    ON playback_history(started_at);
+CREATE INDEX IF NOT EXISTS idx_playlist_items_item_id
+    ON playlist_items(item_id);
+CREATE INDEX IF NOT EXISTS idx_access_tokens_user_last_used
+    ON access_tokens(user_id, last_used_at DESC);
+
+DROP TRIGGER IF EXISTS trg_media_items_fts_ai;
+DROP TRIGGER IF EXISTS trg_media_items_fts_au;
+DROP TRIGGER IF EXISTS trg_media_items_fts_ad;
+DROP TABLE IF EXISTS media_items_fts;
+
+CREATE VIRTUAL TABLE media_items_fts USING fts5(
+    item_id UNINDEXED,
+    title,
+    original_title,
+    people_json,
+    tokenize = 'trigram'
+);
+
+INSERT INTO media_items_fts(rowid, item_id, title, original_title, people_json)
+SELECT rowid, id, title, COALESCE(original_title, ''), COALESCE(people_json, '') FROM media_items;
+
+CREATE TRIGGER trg_media_items_fts_ai AFTER INSERT ON media_items
+BEGIN
+    INSERT INTO media_items_fts(rowid, item_id, title, original_title, people_json)
+    VALUES (NEW.rowid, NEW.id, NEW.title, COALESCE(NEW.original_title, ''), COALESCE(NEW.people_json, ''));
+END;
+
+CREATE TRIGGER trg_media_items_fts_au AFTER UPDATE OF title, original_title, people_json ON media_items
+BEGIN
+    DELETE FROM media_items_fts WHERE rowid = OLD.rowid;
+    INSERT INTO media_items_fts(rowid, item_id, title, original_title, people_json)
+    VALUES (NEW.rowid, NEW.id, NEW.title, COALESCE(NEW.original_title, ''), COALESCE(NEW.people_json, ''));
+END;
+
+CREATE TRIGGER trg_media_items_fts_ad AFTER DELETE ON media_items
+BEGIN
+    DELETE FROM media_items_fts WHERE rowid = OLD.rowid;
+END;
+"#,
+    )
+    .map_err(|e| format!("执行 v8 FTS5 与索引迁移失败: {e}"))?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v8 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v8 迁移事务失败: {e}"))?;
     Ok(())
 }
 

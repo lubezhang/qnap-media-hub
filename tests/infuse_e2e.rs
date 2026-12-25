@@ -26,6 +26,13 @@ mod http_body_util_stub {
     }
 }
 
+fn disable_online_scrapers(db: &Database) {
+    let mut s = db.get_settings().unwrap_or_default();
+    s.plex_metadata_enabled = false;
+    s.enable_public_fallback = false;
+    db.save_settings(&s).unwrap();
+}
+
 async fn send_json(
     app: &axum::Router,
     req: Request<Body>,
@@ -103,6 +110,7 @@ async fn infuse_direct_mode_full_flow() {
     let paths = AppPaths::from_data_dir(&data_dir);
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let app = build_app(AppState::new(
         Arc::new(AppConfig { port: 8620, ..cfg }),
         Arc::new(paths),
@@ -323,7 +331,7 @@ async fn infuse_direct_mode_full_flow() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("x-emby-token", &token)
                 .body(Body::from(
-                    json!({ "ItemId": movie_id, "PositionTicks": 120_000_0000i64 }).to_string(),
+                    json!({ "ItemId": movie_id, "PositionTicks": 1_200_000_000_i64 }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -752,6 +760,7 @@ async fn library_add_and_update_auto_scrape_reports_activity() {
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let state = AppState::new(Arc::new(cfg), Arc::new(paths), db);
     let app = build_app(state);
 
@@ -905,6 +914,7 @@ async fn file_deletion_and_media_mutations_sync_library_and_emit_events() {
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let state = AppState::new(Arc::new(cfg), Arc::new(paths), db);
     let mut rx = state.events.subscribe();
     let app = build_app(state);
@@ -1164,6 +1174,7 @@ async fn scattered_folders_unify_series_and_movies_and_deduplicate_legacy_rows()
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let state = AppState::new(Arc::new(cfg), Arc::new(paths), db.clone());
     let app = build_app(state);
 
@@ -1441,6 +1452,7 @@ async fn seasons_are_named_and_ordered_in_chinese_with_specials_last() {
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let state = AppState::new(Arc::new(cfg), Arc::new(paths), db);
     let app = build_app(state);
 
@@ -1546,6 +1558,7 @@ async fn job_pause_resume_and_stop_controls_preserve_unscanned_files() {
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let state = AppState::new(Arc::new(cfg), Arc::new(paths.clone()), db.clone());
     let events = state.events.clone();
     let app = build_app(state);
@@ -1773,6 +1786,7 @@ async fn tv_incremental_scan_skips_unchanged_episodes_and_deduplicates_concurren
     let paths = Arc::new(AppPaths::from_data_dir(tmp.path().join("data")));
     let cfg = Arc::new(paths.load_or_create_config().unwrap());
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let state = AppState::new(cfg, paths.clone(), db.clone());
     let app = build_app(state);
 
@@ -1964,6 +1978,7 @@ async fn jellyfin_downloaded_external_subtitles_work_for_infuse_direct() {
     let paths = Arc::new(AppPaths::from_data_dir(tmp.path().join("data")));
     let cfg = Arc::new(paths.load_or_create_config().unwrap());
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let state = AppState::new(cfg, paths.clone(), db.clone());
     let app = build_app(state);
 

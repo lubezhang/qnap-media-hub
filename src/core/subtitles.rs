@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -674,12 +674,11 @@ pub async fn download_cached_subtitle(
         .get("content-disposition")
         .and_then(|v| v.to_str().ok())
         .and_then(infer_ext_from_str);
-    let bytes = resp
-        .bytes()
+    let bytes = crate::core::net_guard::read_response_bytes_limited(resp, MAX_SUBTITLE_DOWNLOAD_BYTES)
         .await
         .map_err(|e| format!("读取字幕内容失败: {e}"))?;
-    if bytes.is_empty() || bytes.len() > MAX_SUBTITLE_DOWNLOAD_BYTES {
-        return Err("下载的字幕文件为空或超过 10MB 上限".to_string());
+    if bytes.is_empty() {
+        return Err("下载的字幕文件为空".to_string());
     }
     let ext = disp_ext
         .or_else(|| infer_ext_from_str(&url))
@@ -1044,9 +1043,12 @@ async fn search_shooter(
 // ---------- Provider 3: SubtitleCat Keyword (Zero-Key) ----------
 
 pub fn parse_subtitlecat_search_rows(html: &str, max_pages: usize) -> Vec<(String, String, Option<i64>)> {
-    let re_row = Regex::new(r"(?s)<tr[^>]*>(.*?)</tr>").unwrap();
-    let re_link = Regex::new(r#"href="((?:/?subs/)[^"]+\.html)"[^>]*>([^<]+)<"#).unwrap();
-    let re_dl = Regex::new(r"(\d+)\s*downloads").unwrap();
+    static RE_ROW: OnceLock<Regex> = OnceLock::new();
+    static RE_LINK: OnceLock<Regex> = OnceLock::new();
+    static RE_DL: OnceLock<Regex> = OnceLock::new();
+    let re_row = RE_ROW.get_or_init(|| Regex::new(r"(?s)<tr[^>]*>(.*?)</tr>").unwrap());
+    let re_link = RE_LINK.get_or_init(|| Regex::new(r#"href="((?:/?subs/)[^"]+\.html)"[^>]*>([^<]+)<"#).unwrap());
+    let re_dl = RE_DL.get_or_init(|| Regex::new(r"(\d+)\s*downloads").unwrap());
     let mut pages = Vec::new();
     for cap in re_row.captures_iter(html) {
         let row = &cap[1];
@@ -1066,7 +1068,8 @@ pub fn parse_subtitlecat_search_rows(html: &str, max_pages: usize) -> Vec<(Strin
 }
 
 pub fn parse_subtitlecat_detail_srts(html: &str, target_lang: &str) -> Vec<(String, String)> {
-    let re_srt = Regex::new(r#"id="download_([^"]+)"[^>]*href="([^"]+\.srt)""#).unwrap();
+    static RE_SRT: OnceLock<Regex> = OnceLock::new();
+    let re_srt = RE_SRT.get_or_init(|| Regex::new(r#"id="download_([^"]+)"[^>]*href="([^"]+\.srt)""#).unwrap());
     let mut matches = Vec::new();
     for cap in re_srt.captures_iter(html) {
         let lang_code = cap[1].trim();
@@ -1228,6 +1231,7 @@ async fn search_subtitlecat(
 
 // ---------- Provider 4: OpenSubtitles REST API v1 (Optional API Key) ----------
 
+#[allow(clippy::too_many_arguments)]
 async fn search_opensubtitles(
     client: &Client,
     settings: &AppSettings,
@@ -1714,10 +1718,15 @@ pub async fn search_assrt_season_pack(
         if !zr.status().is_success() {
             continue;
         }
-        let Ok(bytes) = zr.bytes().await else {
+        let Ok(bytes) = crate::core::net_guard::read_response_bytes_limited(
+            zr,
+            crate::core::subtitle_pack::MAX_PACK_UPLOAD_BYTES,
+        )
+        .await
+        else {
             continue;
         };
-        if bytes.is_empty() || bytes.len() > crate::core::subtitle_pack::MAX_PACK_UPLOAD_BYTES {
+        if bytes.is_empty() {
             continue;
         }
         // 确认是合法 ZIP 且至少包含 2 个字幕文件（避免误把单集包当季包）
@@ -1877,7 +1886,7 @@ fn sha1_hex_upper(data: &[u8]) -> String {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
         let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for i in 0..80 {
+        for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
                 20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
@@ -1889,7 +1898,7 @@ fn sha1_hex_upper(data: &[u8]) -> String {
                 .wrapping_add(f)
                 .wrapping_add(e)
                 .wrapping_add(k)
-                .wrapping_add(w[i]);
+                .wrapping_add(wi);
             e = d;
             d = c;
             c = b.rotate_left(30);

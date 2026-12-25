@@ -151,6 +151,8 @@ pub fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            // 剔除 XML 1.0 非法控制字符，避免严格客户端解析失败
+            '\u{00}'..='\u{08}' | '\u{0B}' | '\u{0C}' | '\u{0E}'..='\u{1F}' => {}
             _ => out.push(c),
         }
     }

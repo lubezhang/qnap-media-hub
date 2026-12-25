@@ -113,6 +113,7 @@ impl SchedulerHandle {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_task(
         &self,
         name: &str,

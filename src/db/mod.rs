@@ -9,9 +9,11 @@ mod playback;
 pub mod schema;
 mod users;
 
+use std::collections::{HashMap, VecDeque};
+use std::ops::Deref;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, Row, Transaction};
@@ -24,13 +26,52 @@ pub use models::*;
 const READ_POOL_SIZE: usize = 4;
 
 struct ReadPool {
-    conns: Vec<Mutex<Connection>>,
-    next: AtomicUsize,
+    idle: Mutex<VecDeque<Connection>>,
+    cvar: Condvar,
+}
+
+pub(crate) struct ReadConnGuard<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        // Drop 前 conn 始终为 Some
+        self.conn.as_ref().expect("ReadConnGuard connection missing")
+    }
+}
+
+impl Drop for ReadConnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut q) = self.pool.idle.lock() {
+                q.push_back(conn);
+                self.pool.cvar.notify_one();
+            }
+        }
+    }
+}
+
+pub(crate) enum DbReadGuard<'a> {
+    Pooled(ReadConnGuard<'a>),
+    Direct(MutexGuard<'a, Connection>),
+}
+
+impl Deref for DbReadGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            DbReadGuard::Pooled(g) => g.deref(),
+            DbReadGuard::Direct(g) => g.deref(),
+        }
+    }
 }
 
 impl ReadPool {
     fn open(path: &Path, size: usize) -> Option<Self> {
-        let mut conns = Vec::with_capacity(size);
+        let mut conns = VecDeque::with_capacity(size);
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         for _ in 0..size {
             let conn = Connection::open_with_flags(path, flags).ok()?;
@@ -41,33 +82,31 @@ impl ReadPool {
                  PRAGMA temp_store = MEMORY;",
             )
             .ok()?;
-            conns.push(Mutex::new(conn));
+            conns.push_back(conn);
         }
         Some(Self {
-            conns,
-            next: AtomicUsize::new(0),
+            idle: Mutex::new(conns),
+            cvar: Condvar::new(),
         })
     }
 
-    fn acquire(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        let len = self.conns.len();
-        if len == 0 {
-            return Err("只读连接池为空".to_string());
-        }
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
-        for offset in 0..len {
-            let idx = (start + offset) % len;
-            match self.conns[idx].try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(std::sync::TryLockError::WouldBlock) => continue,
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err("只读数据库锁异常".to_string());
-                }
-            }
-        }
-        self.conns[start]
+    fn acquire(&self) -> Result<ReadConnGuard<'_>, String> {
+        let mut q = self
+            .idle
             .lock()
-            .map_err(|_| "只读数据库锁异常".to_string())
+            .map_err(|_| "只读数据库锁异常".to_string())?;
+        loop {
+            if let Some(conn) = q.pop_front() {
+                return Ok(ReadConnGuard {
+                    pool: self,
+                    conn: Some(conn),
+                });
+            }
+            q = self
+                .cvar
+                .wait(q)
+                .map_err(|_| "只读数据库条件变量异常".to_string())?;
+        }
     }
 }
 
@@ -75,6 +114,7 @@ impl ReadPool {
 pub struct Database {
     write_conn: Arc<Mutex<Connection>>,
     read_pool: Option<Arc<ReadPool>>,
+    pub(crate) token_touch_cache: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 pub fn now_iso() -> String {
@@ -102,13 +142,20 @@ impl Database {
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
              PRAGMA cache_size = -16000;
-             PRAGMA temp_store = MEMORY;",
+             PRAGMA temp_store = MEMORY;
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA wal_autocheckpoint = 1000;",
         )
         .map_err(|e| format!("设置 SQLite PRAGMA 失败: {e}"))?;
         conn.execute_batch(schema::INIT_SQL)
             .map_err(|e| format!("初始化数据库 schema 失败: {e}"))?;
-        migrations::run_migrations(&conn)?;
-        normalize_existing_season_items(&conn)?;
+        let mut conn = conn;
+        let prev_ver = migrations::current_version(&conn);
+        migrations::run_migrations(&mut conn)?;
+        // 存量季规范化已收敛至 v8 迁移；仅在此次刚升级至 v8 时执行一次
+        if prev_ver < 8 {
+            normalize_existing_season_items(&conn)?;
+        }
 
         let read_pool = if path.to_str() == Some(":memory:") {
             None
@@ -122,6 +169,7 @@ impl Database {
         let db = Self {
             write_conn: Arc::new(Mutex::new(conn)),
             read_pool,
+            token_touch_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         db.ensure_default_admin()?;
         Ok(db)
@@ -133,11 +181,11 @@ impl Database {
             .map_err(|_| "数据库写锁异常".to_string())
     }
 
-    pub(crate) fn read_lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
+    pub(crate) fn read_lock(&self) -> Result<DbReadGuard<'_>, String> {
         if let Some(pool) = &self.read_pool {
-            pool.acquire()
+            pool.acquire().map(DbReadGuard::Pooled)
         } else {
-            self.write_lock()
+            self.write_lock().map(DbReadGuard::Direct)
         }
     }
 
@@ -173,6 +221,12 @@ impl Database {
         }
     }
 
+    pub fn checkpoint_passive(&self) {
+        if let Ok(conn) = self.write_lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
     pub fn vacuum_into_backup(&self, dest_path: &Path) -> Result<u64, String> {
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败: {e}"))?;
@@ -199,7 +253,7 @@ impl Database {
         };
         if count == 0 {
             self.create_user("admin", "admin123", true)?;
-            tracing::info!("已初始化默认管理员账号: admin / admin123（请登录后及时修改）");
+            tracing::info!("已初始化默认管理员账号 admin，请登录后尽快修改默认密码");
         }
         Ok(())
     }
@@ -529,6 +583,12 @@ mod season_normalize_tests {
 
         db.upsert_media_item(&make_series("ser2", &lib_custom.id, "自定义")).unwrap();
         db.upsert_media_item(&make_season("sc1", &lib_custom.id, "ser2", 1, "黎明前", false)).unwrap();
+        // 模拟从旧版 (< v8) 数据库升级以触发一次性存量季规范化
+        {
+            let conn = db.write_lock().unwrap();
+            conn.execute("DELETE FROM schema_migrations WHERE version >= 8", [])
+                .unwrap();
+        }
         drop(db);
 
         let reopened = Database::open(&db_path).unwrap();

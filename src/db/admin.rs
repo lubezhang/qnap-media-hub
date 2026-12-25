@@ -144,7 +144,10 @@ impl Database {
 
     pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
         let now = now_iso();
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启设置保存事务失败: {e}"))?;
         let b = |v: bool| if v { "true" } else { "false" };
         let entries: Vec<(&str, String)> = vec![
             ("tmdb_api_key", s.tmdb_api_key.clone()),
@@ -220,13 +223,14 @@ impl Database {
             ),
         ];
         for (k, v) in entries {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![k, v, now],
             )
             .map_err(|e| e.to_string())?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -262,6 +266,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_scan_job(
         &self,
         job_id: i64,
@@ -330,7 +335,7 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
+            .query_map(params![limit.clamp(1, 500) as i64], |r| {
                 Ok(ScanJobRecord {
                     id: r.get(0)?,
                     library_id: r.get(1)?,

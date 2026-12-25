@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
@@ -193,9 +192,10 @@ pub fn build_bilingual_query_variants(query: &str) -> Vec<String> {
     for (i, &c) in chars.iter().enumerate() {
         let touches_cjk = (i > 0 && is_cjk_char(chars[i - 1]))
             || chars.get(i + 1).is_some_and(|n| is_cjk_char(*n));
-        if c.is_ascii_alphabetic() || matches!(c, '\'' | '-' | '&' | ' ') {
-            latin_buf.push(c);
-        } else if c.is_ascii_digit() && !touches_cjk {
+        if c.is_ascii_alphabetic()
+            || matches!(c, '\'' | '-' | '&' | ' ')
+            || (c.is_ascii_digit() && !touches_cjk)
+        {
             latin_buf.push(c);
         } else if is_cjk_char(c) && !latin_buf.ends_with(' ') && !latin_buf.is_empty() {
             latin_buf.push(' ');
@@ -224,14 +224,13 @@ impl TmdbClient {
         let api_base = s.tmdb_api_base.trim().trim_end_matches('/').to_string();
         let image_base = s.tmdb_image_base.trim().trim_end_matches('/').to_string();
 
-        let mut builder = Client::builder().timeout(Duration::from_secs(15));
-        let proxy = s.http_proxy.trim();
-        if !proxy.is_empty() {
-            if let Ok(p) = reqwest::Proxy::all(proxy) {
-                builder = builder.proxy(p);
-            }
-        }
-        let http = builder.build().ok()?;
+        let http = crate::core::net_guard::build_http_client(
+            15,
+            s.http_proxy.trim(),
+            reqwest::redirect::Policy::limited(5),
+            None,
+        )
+        .ok()?;
         Some(Self {
             http,
             api_base,
@@ -964,13 +963,21 @@ impl TmdbClient {
             return true;
         }
         let url = self.image_url(size, remote_path);
+        let allowed_custom = crate::core::net_guard::url_matches_allowed_host(&url, &self.image_base);
+        if !allowed_custom
+            && crate::core::net_guard::validate_outbound_url_async(&url, false)
+                .await
+                .is_err()
+        {
+            return false;
+        }
         let Ok(resp) = self.http.get(&url).send().await else {
             return false;
         };
         if !resp.status().is_success() {
             return false;
         }
-        let Ok(bytes) = resp.bytes().await else {
+        let Ok(bytes) = crate::core::net_guard::read_response_bytes_limited(resp, 16 * 1024 * 1024).await else {
             return false;
         };
         if let Some(parent) = dst.parent() {
@@ -1011,13 +1018,22 @@ impl TmdbClient {
             } else {
                 raw
             };
+            let allowed_custom =
+                crate::core::net_guard::url_matches_allowed_host(&dl_url, &self.image_base);
+            if !allowed_custom
+                && crate::core::net_guard::validate_outbound_url_async(&dl_url, false)
+                    .await
+                    .is_err()
+            {
+                return (idx, None);
+            }
             let Ok(resp) = self.http.get(&dl_url).send().await else {
                 return (idx, None);
             };
             if !resp.status().is_success() {
                 return (idx, None);
             }
-            let Ok(bytes) = resp.bytes().await else {
+            let Ok(bytes) = crate::core::net_guard::read_response_bytes_limited(resp, 8 * 1024 * 1024).await else {
                 return (idx, None);
             };
             let cached = crate::core::save_person_avatar(images_dir, &key, &bytes);

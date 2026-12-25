@@ -19,7 +19,8 @@ pkg_post_install() {
     "$QPKG_INSTALL_DIR/data/logs" \
     "$QPKG_INSTALL_DIR/data/tmp"
 
-  /bin/chown -R 0:0 "$QPKG_INSTALL_DIR/data/tmp" 2>/dev/null || true
+  /bin/chown -R 0:0 "$QPKG_INSTALL_DIR/data/db" "$QPKG_INSTALL_DIR/data/logs" "$QPKG_INSTALL_DIR/data/tmp" "$QPKG_INSTALL_DIR/data/cache" 2>/dev/null || true
+  /bin/chmod 700 "$QPKG_INSTALL_DIR/data/db" "$QPKG_INSTALL_DIR/data/logs" "$QPKG_INSTALL_DIR/data/tmp" 2>/dev/null || true
   /bin/chmod 755 "$QPKG_INSTALL_DIR/qnap-media-hub" "$QPKG_INSTALL_DIR/QnapMediaHub.sh" 2>/dev/null || true
 
   SYS_QPKG_SERVICE_ENABLED="TRUE"
@@ -32,7 +33,13 @@ PKG_PRE_REMOVE="{
   if [ -n \"\$QPKG_INSTALL_DIR\" ] && [ -x \"\$QPKG_INSTALL_DIR/QnapMediaHub.sh\" ]; then
     \"\$QPKG_INSTALL_DIR/QnapMediaHub.sh\" stop >/dev/null 2>&1 || true
   fi
-  if /bin/mount | /bin/grep -q '/share/QnapMediaHubData/data'; then
-    /bin/umount -f '/share/QnapMediaHubData/data' >/dev/null 2>&1 || true
+  if [ -r /proc/mounts ]; then
+    REAL_SHARE=\$(cd /share/QnapMediaHubData 2>/dev/null && pwd -P || true)
+    if [ -n \"\$REAL_SHARE\" ] && awk -v t=\"\${REAL_SHARE}/data\" '\$2 == t { f=1 } END { exit !f }' /proc/mounts 2>/dev/null; then
+      /bin/umount -f \"\${REAL_SHARE}/data\" >/dev/null 2>&1 || true
+    fi
+    if awk '\$2 == \"/share/QnapMediaHubData/data\" { f=1 } END { exit !f }' /proc/mounts 2>/dev/null; then
+      /bin/umount -f '/share/QnapMediaHubData/data' >/dev/null 2>&1 || true
+    fi
   fi
 }"

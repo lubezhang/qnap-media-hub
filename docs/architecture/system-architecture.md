@@ -14,7 +14,7 @@ ARM 架构 QNAP NAS 通常配备 **2–4 GB 内存**、弱 CPU 与有限的硬�
 
 | 核心目标 | 指标 / 策略 |
 | :--- | :--- |
-| **极致轻量** | v0.1 实测 Release 二进制 **`7.0 MB`**，启动常驻 RSS **`7.7 MB`**，目标长期运行 15–40 MB |
+| **极致轻量** | Release 全静态二进制约 **`11 MB`**，目标长期常驻 15–40 MB，零 GC 抖动 |
 | **零转码高吞吐直连** | 默认向 Infuse 宣告 `Direct Play`，通过异步 HTTP `Range`（`206 Partial Content`）恒定低内存直传 4K Remux |
 | **零宿主机依赖** | Rust + `musl` 全静态链接，彻底规避不同 QTS 版本的 glibc 差异 |
 | **数据与程序彻底分离** | 升级、重装、QTS 卷迁移不丢失数据库与用户进度；严格保护 QTS `/tmp` 内存盘 |
@@ -56,7 +56,7 @@ ARM 架构 QNAP NAS 通常配备 **2–4 GB 内存**、弱 CPU 与有限的硬�
 | 密码与凭证 | `pbkdf2` + `sha2` + `hmac` + `rand` | PBKDF2-HMAC-SHA256 加盐哈希 + 32 字节随机 hex Token |
 | 前端静态嵌入 | `rust-embed` + `mime_guess` | 将 `web/` 编译进单一二进制 |
 | 日志与 CLI | `tracing` + `tracing-subscriber` + `clap` | 支持 `RUST_LOG` 与 `--data-dir` / `--port` |
-| 媒体探测与转码 | 外置 `ffprobe` / `ffmpeg`（v1.0 Phase 2） | 不编入主二进制；自动发现，缺失时平滑降级 |
+| 媒体探测与传输 | 可选外置 `ffprobe`（纯 Direct Play 零转码） | 不编入主二进制；`Semaphore(1)` 单并发探测，缺失时平滑降级 |
 
 ---
 
@@ -111,7 +111,7 @@ flowchart TD
     Scraper --> SQLite
 ```
 
-> v1.0 升级后的跨协议架构（原生 Plex API + `ffprobe`/`ffmpeg` + 多用户 ACL + 合集/播放列表 + Web 播放器 + WS + GDM）见 [v1.0 复刻设计](../requirements/2026-12-21-plex-core-replica/replica-design.md)。
+> 当前架构已演进至 **纯 Direct Play 零转码双协议架构**：原生 Plex API（XML/JSON + WS + 可选 GDM UDP `32414`）、Jellyfin/Emby Direct Mode、多用户 ACL、合集/播放列表、批量中文字幕与 ZIP 字幕包匹配、Plex 默认刮削器 + TMDB + 零 Key 公开聚合源、Web 直连播放器、作业暂停/恢复/停止、GitHub 自动更新与离线 `.qpkg` 升级；服务端视频转码端点明确返回 `501`。详见 [v1.0 复刻设计](../requirements/2026-12-21-plex-core-replica/replica-design.md)。
 
 ### 2.2 Infuse Direct Mode 播放闭环时序图
 
@@ -191,10 +191,11 @@ sequenceDiagram
 
 ## 四、核心子系统概述
 
-- **媒体扫描与解析（`src/core/parser.rs`、`src/core/scanner.rs`）**：增量指纹 `(size, mtime_ms)` 跳过未变更文件；支持电影 `Title (Year)`、剧集 `SxxExx` / `1x02` / `Specials` / `第01集`、多版本聚合及外挂字幕语言/强制/默认识别；自动忽略 `.@__thumb`、`@Recycle`、`#recycle`、`@Recently-Snapshot`、`._*` 与小体积 `sample`。
-- **元数据刮削（`src/core/nfo.rs`、`src/core/tmdb.rs`）**：优先级为 `本地 NFO & 本地图片` > `TMDB API v3`（`zh-CN` 优先、`en-US` 补全简介，支持自定义 API Base URL、图片 CDN Base URL 与 HTTP/SOCKS5 代理）；支持 Web 后台按 TMDB ID 手动重新刮削并锁定（`metadata_locked = 1`）。
-- **高性能流式引擎（`src/api/stream.rs`）**：基于 `tokio::fs::File` + `ReaderStream::with_capacity(256 KiB)`，支持 `bytes=start-end`、`bytes=start-`、`bytes=-suffix` 与 `If-None-Match`（`304`），内存占用与视频文件体积脱钩。
-- **内嵌 Web 管理端（`src/web.rs`、`web/`）**：`rust-embed` 编译进单一二进制，提供登录、仪表盘与 Infuse 连接信息卡片、`/share` 目录浏览、媒体库增删与扫描、媒体列表与 TMDB 手动绑定、系统设置与改密。
+- **媒体扫描与解析（`src/core/parser.rs`、`src/core/scanner/`）**：模块化拆分为 `mod.rs`、`movie.rs`、`episode.rs`、`other.rs`、`maintenance.rs`；增量指纹 `(size, mtime_ms)` 跳过未变更文件（`WalkDir` 卸载至 `spawn_blocking` 且 `follow_links(false)`）；支持电影/剧集/SP/动漫/多版本聚合与 `split_apart` 独立保留；自动忽略 `.@__thumb`、`@Recycle`、`#recycle`、`@Recently-Snapshot`、`._*` 与小体积 `sample`。
+- **元数据刮削与字幕（`src/core/nfo.rs`、`plex_agent.rs`、`tmdb.rs`、`public_meta/`、`subtitles.rs`、`subtitle_pack.rs`、`subtitle_batch.rs`）**：优先级为 `.plexmatch` > 本地 NFO & 本地图片 > Plex 默认代理 / TMDB API v3 / 无 Key 公开聚合源；全站出站请求经 `src/core/net_guard.rs` 执行 SSRF 防护与分块流式限长。
+- **高性能流式引擎（`src/api/stream.rs`）**：基于 `tokio::fs::File` + `ReaderStream::with_capacity(256 KiB)`，支持 `bytes=start-end`、`bytes=start-`、`bytes=-suffix` 与 `If-None-Match`（`304`），纯 Rust SRT/ASS → WebVTT 实时转换，内存占用与视频文件体积脱钩。
+- **安全与自更新（`src/auth/`、`src/core/updater.rs`、`src/core/log_capture.rs`）**：会话 Token SHA-256 哈希落库（兼容旧明文）+ 改密/降权自动吊销 + 登录失败滑动窗口限流；鉴权走只读连接池并节流刷 `last_used_at`；日志经独立写盘线程轮转并全量脱敏；更新器强制校验 `SHA256SUMS.txt`、限制 128MB、`apply-update.sh` 显式收敛 `TMPDIR` 并支持二进制失败回滚。
+- **内嵌 Web 管理端（`src/web.rs`、`web/`）**：`rust-embed` 编译进单一二进制并下发 `CSP` / `X-Frame-Options` / `Referrer-Policy` / `nosniff` 安全头；提供海报墙分页浏览、HTML5 直连播放器、多用户 ACL、批量字幕与 ZIP 包匹配、后台任务暂停/恢复/停止、实时日志与更新管理。
 
 ---
 
@@ -216,7 +217,7 @@ ${DATA_DIR}/
 └── qnap-media-hub.pid        # 进程 PID 文件
 ```
 
-### 5.2 SQLite PRAGMA 与核心表
+### 5.2 SQLite PRAGMA 与核心表（Schema v8）
 
 ```sql
 PRAGMA page_size = 4096;
@@ -224,11 +225,13 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
-PRAGMA cache_size = -16000;   -- 约 16MB 页缓存
+PRAGMA cache_size = -16000;            -- 写连接 16MB 页缓存（另有 4 连接只读池各 8MB）
 PRAGMA temp_store = MEMORY;
+PRAGMA journal_size_limit = 67108864;  -- 限制 WAL 体积 64MB
+PRAGMA wal_autocheckpoint = 1000;
 ```
 
-核心表（共 10 张，源码见 [schema.rs](../../src/db/schema.rs)）：`users`、`access_tokens`、`libraries`、`media_items`（Movie/Series/Season/Episode 统一树形模型）、`media_files`、`media_streams`、`external_subtitles`、`user_item_data`、`settings`、`scan_jobs`。
+核心表（Schema v8，源码见 [schema.rs](../../src/db/schema.rs) 与 [migrations.rs](../../src/db/migrations.rs)）：`users`、`user_library_permissions`、`user_preferences`、`access_tokens`、`libraries`、`media_items`、`media_items_fts`（FTS5 trigram，按 `rowid` 定位更新）、`media_files`、`media_streams`、`external_subtitles`、`user_media_stream_prefs`、`user_item_data`、`collections`、`collection_items`、`playlists`、`playlist_items`、`playback_history`、`webhooks`、`alerts_log`、`settings`、`scan_jobs`、`schema_migrations`。
 
 ---
 
@@ -241,5 +244,5 @@ PRAGMA temp_store = MEMORY;
 | **QTS `/tmp` 爆满** | 约 64MB 内存盘写入大图或转码分片引发系统异常 | 运行时须将 `TMPDIR` 收敛至 `${DATA_DIR}/tmp` |
 | **4K Range 句柄耗尽** | 频繁拖拽 seek 触发 `Too many open files` | 启动脚本设置 `ulimit -n 8192` |
 | **国内 TMDB 访问受限** | 刮削超时、海报裂图 | 支持自定义 API 镜像、图片 CDN 与 HTTP/SOCKS5 代理，且本地 NFO 优先 |
-| **2GB ARM 设备 OOM** | 并发解码大图/拉起多个 `ffprobe`/`ffmpeg` | 探测并发 `1`、转码并发默认 `1–2`、流式固定 `256 KiB` 缓冲 |
+| **2GB ARM 设备 OOM** | 并发解码大图/拉起多个 `ffprobe` | `ffprobe` 单并发 + `kill_on_drop` + 4MB stdout 上限；缩略图并发 `2` + 离散档位；流式固定 `256 KiB` 缓冲 |
 | **大体积 `.qpkg` 入库** | 参考包 95MB 污染 Git 历史 | `.gitignore` 严格忽略 `*.qpkg`、`target/`、`*.db*` |

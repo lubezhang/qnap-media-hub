@@ -94,6 +94,20 @@ impl SubtitlePackCache {
             .map_err(|e| format!("写入暂存字幕包失败: {e}"))?;
 
         if let Ok(mut map) = self.inner.lock() {
+            const MAX_CACHED_PACKS: usize = 16;
+            while map.len() >= MAX_CACHED_PACKS {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(old) = map.remove(&oldest_key) {
+                        let _ = fs::remove_file(old.zip_path);
+                    }
+                } else {
+                    break;
+                }
+            }
             map.insert(
                 pack_id.clone(),
                 CachedPack {
@@ -584,6 +598,9 @@ pub fn is_path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
         return true;
     }
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if roots.is_empty() {
+        return false;
+    }
     roots.iter().any(|r| {
         let rc = fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
         canon.starts_with(&rc)
@@ -652,6 +669,13 @@ pub fn save_and_attach_subtitle(
         ));
     }
 
+    if dest.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() {
+                return Err("出于安全考虑，拒绝覆盖符号链接目标路径".into());
+            }
+        }
+    }
     fs::write(&dest, &norm_bytes).map_err(|e| format!("保存字幕文件失败: {e}"))?;
     let (size, mtime_ms) = file_size_and_mtime_ms(&dest);
     let dest_str = dest.to_string_lossy().to_string();
@@ -711,18 +735,38 @@ mod tests {
 
     fn make_zip(files: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut patches: Vec<(String, Vec<u8>)> = Vec::new();
         {
             let mut zw = ZipWriter::new(&mut cursor);
             let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            for (name, data) in files {
-                // 使用原始字节写入，支持测试 GBK 条目名
-                let name_str = unsafe { std::str::from_utf8_unchecked(name) };
-                let _ = zw.start_file(name_str, opts);
-                let _ = zw.write_all(data);
+            for (idx, (name, data)) in files.iter().enumerate() {
+                if let Ok(utf8_name) = std::str::from_utf8(name) {
+                    let _ = zw.start_file(utf8_name, opts);
+                    let _ = zw.write_all(data);
+                } else {
+                    // 无 unsafe 构造非 UTF-8 编码文件名 ZIP：先用等长 ASCII 占位，结束后在缓冲区原地替换字节
+                    let placeholder = format!("P{:0width$}", idx, width = name.len().saturating_sub(1));
+                    let _ = zw.start_file(&placeholder, opts);
+                    let _ = zw.write_all(data);
+                    patches.push((placeholder, name.to_vec()));
+                }
             }
             zw.finish().unwrap();
         }
-        cursor.into_inner()
+        let mut buf = cursor.into_inner();
+        for (placeholder, raw) in patches {
+            let needle = placeholder.as_bytes();
+            let mut pos = 0;
+            while pos + needle.len() <= buf.len() {
+                if &buf[pos..pos + needle.len()] == needle {
+                    buf[pos..pos + needle.len()].copy_from_slice(&raw);
+                    pos += needle.len();
+                } else {
+                    pos += 1;
+                }
+            }
+        }
+        buf
     }
 
     #[test]

@@ -42,6 +42,7 @@ async fn send_json(app: &axum::Router, req: Request<Body>) -> (StatusCode, Value
     (status, val)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_item(
     id: &str,
     lib_id: &str,
@@ -99,7 +100,7 @@ fn make_file(id: &str, item_id: &str, path: &std::path::Path) -> MediaFileRecord
         version_label: None,
         fingerprint: format!("fp-{id}"),
         probe_status: "ok".into(),
-        duration_ms: Some(1400_000),
+        duration_ms: Some(1_400_000),
         bitrate: None,
         video_codec: Some("h264".into()),
         audio_codec: Some("aac".into()),
@@ -139,6 +140,12 @@ async fn subtitle_summary_zip_pack_and_batch_skip_e2e() {
     paths.ensure_dirs().unwrap();
     let cfg = Arc::new(AppConfig::default());
     let db = Database::open(&paths.db_path).unwrap();
+    {
+        let mut s = db.get_settings().unwrap_or_default();
+        s.plex_metadata_enabled = false;
+        s.enable_public_fallback = false;
+        db.save_settings(&s).unwrap();
+    }
 
     let user = db.create_user("sub_admin", "pass1234", true).unwrap();
     let token = db

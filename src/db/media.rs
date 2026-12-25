@@ -19,6 +19,17 @@ fn fts5_escape_phrase(raw: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn normalize_dedup_title(title: &str) -> String {
     title
         .trim()
@@ -575,6 +586,9 @@ fn deduplicate_seasons_and_episodes_conn(
 
 fn cluster_same_work(items: &[MediaItemRecord]) -> Vec<Vec<usize>> {
     let n = items.len();
+    if n < 2 {
+        return Vec::new();
+    }
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -583,44 +597,64 @@ fn cluster_same_work(items: &[MediaItemRecord]) -> Vec<Vec<usize>> {
         }
         x
     }
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if !items_represent_same_work(&items[i], &items[j]) {
+    // 使用 HashMap 按外部 ID 和 (year, normalized_title) 分桶，避免大库全量 O(N^4) 两两比较
+    let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, it) in items.iter().enumerate() {
+        if is_split_apart(it) {
+            continue;
+        }
+        if let Some(pg) = clean_opt_id(it.plex_guid.as_deref()) {
+            buckets.entry(format!("p:{pg}")).or_default().push(i);
+        }
+        if let Some(tid) = clean_opt_id(it.tmdb_id.as_deref()) {
+            buckets.entry(format!("t:{tid}")).or_default().push(i);
+        }
+        if let Some(iid) = clean_opt_id(it.imdb_id.as_deref()) {
+            buckets.entry(format!("i:{iid}")).or_default().push(i);
+        }
+        if let Some(y) = it.year {
+            let norm = normalize_dedup_title(&it.title);
+            if !norm.is_empty() {
+                buckets.entry(format!("y:{y}:{norm}")).or_default().push(i);
+            }
+        }
+    }
+    // 对每个桶内元素做并查集连接（并检查两簇间是否存在外部 ID 冲突）
+    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    for idxs in buckets.into_values() {
+        if idxs.len() < 2 {
+            continue;
+        }
+        let first = idxs[0];
+        for &j in &idxs[1..] {
+            if !items_represent_same_work(&items[first], &items[j]) {
                 continue;
             }
-            let ri = find(&mut parent, i);
+            let ri = find(&mut parent, first);
             let rj = find(&mut parent, j);
             if ri == rj {
                 continue;
             }
-            // 防止跨集群传递合并导致两个外部 ID 冲突的不同作品误合并
-            let conflict = (0..n).any(|a| {
-                if find(&mut parent, a) != ri {
-                    return false;
-                }
-                (0..n).any(|b| {
-                    find(&mut parent, b) == rj
-                        && has_conflicting_ids(
-                            items[a].plex_guid.as_deref(),
-                            items[a].tmdb_id.as_deref(),
-                            items[a].imdb_id.as_deref(),
-                            items[b].plex_guid.as_deref(),
-                            items[b].tmdb_id.as_deref(),
-                            items[b].imdb_id.as_deref(),
-                        )
+            let conflict = members[ri].iter().any(|&a| {
+                members[rj].iter().any(|&b| {
+                    has_conflicting_ids(
+                        items[a].plex_guid.as_deref(),
+                        items[a].tmdb_id.as_deref(),
+                        items[a].imdb_id.as_deref(),
+                        items[b].plex_guid.as_deref(),
+                        items[b].tmdb_id.as_deref(),
+                        items[b].imdb_id.as_deref(),
+                    )
                 })
             });
             if !conflict {
+                let moved = std::mem::take(&mut members[rj]);
                 parent[rj] = ri;
+                members[ri].extend(moved);
             }
         }
     }
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..n {
-        let r = find(&mut parent, i);
-        groups.entry(r).or_default().push(i);
-    }
-    groups.into_values().filter(|g| g.len() > 1).collect()
+    members.into_iter().filter(|g| g.len() > 1).collect()
 }
 
 impl Database {
@@ -780,7 +814,7 @@ impl Database {
             if allowed.is_empty() {
                 return Ok((Vec::new(), 0));
             }
-            let ph = std::iter::repeat("?").take(allowed.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", allowed.len()).collect::<Vec<_>>().join(",");
             where_clauses.push(format!("m.library_id IN ({ph})"));
             for id in allowed {
                 args.push(id.clone().into());
@@ -807,16 +841,21 @@ impl Database {
             args.push(series_id.clone().into());
         }
         if !q.item_types.is_empty() {
-            let ph = std::iter::repeat("?").take(q.item_types.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", q.item_types.len()).collect::<Vec<_>>().join(",");
             where_clauses.push(format!("m.item_type IN ({ph})"));
             for t in &q.item_types {
                 args.push(t.clone().into());
             }
         }
         if !q.ids.is_empty() {
-            let ph = std::iter::repeat("?").take(q.ids.len()).collect::<Vec<_>>().join(",");
+            let capped = if q.ids.len() > BATCH_CHUNK {
+                &q.ids[..BATCH_CHUNK]
+            } else {
+                &q.ids[..]
+            };
+            let ph = std::iter::repeat_n("?", capped.len()).collect::<Vec<_>>().join(",");
             where_clauses.push(format!("m.id IN ({ph})"));
-            for id in &q.ids {
+            for id in capped {
                 args.push(id.clone().into());
             }
         }
@@ -833,9 +872,11 @@ impl Database {
                             .into(),
                     );
                 } else {
-                    let like = format!("%{trimmed}%");
-                    where_clauses
-                        .push("(m.title LIKE ? OR COALESCE(m.original_title,'') LIKE ?)".to_string());
+                    let like = format!("%{}%", escape_like(trimmed));
+                    where_clauses.push(
+                        "(m.title LIKE ? ESCAPE '\\' OR COALESCE(m.original_title,'') LIKE ? ESCAPE '\\')"
+                            .to_string(),
+                    );
                     args.push(like.clone().into());
                     args.push(like.into());
                 }
@@ -855,8 +896,8 @@ impl Database {
                 );
                 args.push(fts5_escape_phrase(person).into());
             } else {
-                where_clauses.push("m.people_json LIKE ?".to_string());
-                args.push(format!("%{person}%").into());
+                where_clauses.push("m.people_json LIKE ? ESCAPE '\\'".to_string());
+                args.push(format!("%{}%", escape_like(person)).into());
             }
         }
         if q.only_played {
@@ -877,40 +918,38 @@ impl Database {
 
         let mut count_args = vec![rusqlite::types::Value::from(user_id.to_string())];
         count_args.extend(args.clone());
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM media_items m
-             LEFT JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?
-             {where_sql}"
-        );
-        let total: i64 = conn
-            .query_row(&count_sql, rusqlite::params_from_iter(count_args), |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-
-        let order_col = match q.sort_by.as_deref() {
-            Some("DateCreated") | Some("DateAdded") => "m.date_added",
-            Some("PremiereDate") | Some("ProductionYear") => "COALESCE(m.premiere_date, CAST(m.year AS TEXT))",
-            Some("CommunityRating") => "COALESCE(m.rating, 0)",
+        let dir = if q.sort_desc { "DESC" } else { "ASC" };
+        let order_expr = match q.sort_by.as_deref() {
+            Some("DateCreated") | Some("DateAdded") => format!("m.date_added {dir}"),
+            Some("PremiereDate") | Some("ProductionYear") => {
+                format!("COALESCE(m.premiere_date, CAST(m.year AS TEXT)) {dir}")
+            }
+            Some("CommunityRating") => format!("COALESCE(m.rating, 0) {dir}"),
             Some("IndexNumber") => {
                 if q.item_types.len() == 1 && q.item_types[0] == "Season" {
-                    "CASE WHEN COALESCE(m.season_number, 0) <= 0 THEN 1 ELSE 0 END, COALESCE(m.season_number, 0)"
+                    format!(
+                        "CASE WHEN COALESCE(m.season_number, 0) <= 0 THEN 1 ELSE 0 END ASC, COALESCE(m.season_number, 0) {dir}"
+                    )
                 } else {
-                    "COALESCE(m.season_number, 0), COALESCE(m.episode_number, 0)"
+                    format!(
+                        "COALESCE(m.season_number, 0) {dir}, COALESCE(m.episode_number, 0) {dir}"
+                    )
                 }
             }
-            _ => "m.sort_title",
+            _ => format!("m.sort_title {dir}"),
         };
-        let dir = if q.sort_desc { "DESC" } else { "ASC" };
         let limit = if q.limit == 0 { 100 } else { q.limit.min(500) };
+        let start_index = q.start_index.min(1_000_000);
 
         if let Some(ref target_person) = person_filter {
-            // 有演职员精确筛选时，先通过 LIKE 预筛，再在内存按精确人名过滤并完成分页与 total 校正
+            // 有演职员精确筛选时跳过无意义的 count_sql，仅预筛后在内存精确过滤并校正 total
             let mut list_args = vec![rusqlite::types::Value::from(user_id.to_string())];
             list_args.extend(args);
             let sql = format!(
                 "SELECT {MEDIA_ITEM_COLS_M} FROM media_items m
                  LEFT JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?
                  {where_sql}
-                 ORDER BY {order_col} {dir}, m.title ASC"
+                 ORDER BY {order_expr}, m.title ASC"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
@@ -930,22 +969,31 @@ impl Database {
             let exact_total = filtered.len() as i64;
             let paged = filtered
                 .into_iter()
-                .skip(q.start_index)
+                .skip(start_index)
                 .take(limit)
                 .collect();
             return Ok((paged, exact_total));
         }
 
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM media_items m
+             LEFT JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?
+             {where_sql}"
+        );
+        let total: i64 = conn
+            .query_row(&count_sql, rusqlite::params_from_iter(count_args), |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+
         let mut list_args = vec![rusqlite::types::Value::from(user_id.to_string())];
         list_args.extend(args);
         list_args.push((limit as i64).into());
-        list_args.push((q.start_index as i64).into());
+        list_args.push((start_index as i64).into());
 
         let sql = format!(
             "SELECT {MEDIA_ITEM_COLS_M} FROM media_items m
              LEFT JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?
              {where_sql}
-             ORDER BY {order_col} {dir}, m.title ASC
+             ORDER BY {order_expr}, m.title ASC
              LIMIT ? OFFSET ?"
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -979,7 +1027,7 @@ impl Database {
             args.push(pid.to_string().into());
         }
         if let Some(libs) = allowed_libs {
-            let ph = std::iter::repeat("?").take(libs.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
             clauses.push(format!("library_id IN ({ph})"));
             for id in libs {
                 args.push(id.clone().into());
@@ -1015,7 +1063,7 @@ impl Database {
         let mut lib_clause = String::new();
         let mut args: Vec<rusqlite::types::Value> = vec![user_id.to_string().into()];
         if let Some(libs) = allowed_libs {
-            let ph = std::iter::repeat("?").take(libs.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
             lib_clause = format!("AND m.library_id IN ({ph})");
             for id in libs {
                 args.push(id.clone().into());
@@ -1027,7 +1075,7 @@ impl Database {
              JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?
              WHERE m.item_type IN ('Movie', 'Episode')
                AND m.trashed_at IS NULL
-               AND u.played = 0 AND u.position_ticks > 0
+               AND u.position_ticks > 0
                {lib_clause}
              ORDER BY COALESCE(u.last_played_at, u.updated_at) DESC
              LIMIT ?"
@@ -1062,7 +1110,7 @@ impl Database {
             let mut lib_clause = String::new();
             let mut args: Vec<rusqlite::types::Value> = vec![user_id.to_string().into()];
             if let Some(libs) = allowed_libs {
-                let ph = std::iter::repeat("?").take(libs.len()).collect::<Vec<_>>().join(",");
+                let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
                 lib_clause = format!("AND m.library_id IN ({ph})");
                 for id in libs {
                     args.push(id.clone().into());
@@ -1131,7 +1179,7 @@ impl Database {
         }
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         let (sql, args): (String, Vec<rusqlite::types::Value>) = if let Some(libs) = allowed_libs {
-            let ph = std::iter::repeat("?").take(libs.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
             (
                 format!("SELECT genres_json FROM media_items WHERE item_type IN ('Movie', 'Series') AND trashed_at IS NULL AND library_id IN ({ph})"),
                 libs.iter().map(|id| id.clone().into()).collect(),
@@ -1147,14 +1195,12 @@ impl Database {
             .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut set = std::collections::BTreeSet::new();
-        for row in rows {
-            if let Ok(json) = row {
-                if let Ok(gs) = serde_json::from_str::<Vec<String>>(&json) {
-                    for g in gs {
-                        let t = g.trim();
-                        if !t.is_empty() {
-                            set.insert(t.to_string());
-                        }
+        for json in rows.flatten() {
+            if let Ok(gs) = serde_json::from_str::<Vec<String>>(&json) {
+                for g in gs {
+                    let t = g.trim();
+                    if !t.is_empty() {
+                        set.insert(t.to_string());
                     }
                 }
             }
@@ -1175,7 +1221,7 @@ impl Database {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         let count_type = |item_type: &str| -> i64 {
             if let Some(libs) = allowed_libs {
-                let ph = std::iter::repeat("?").take(libs.len()).collect::<Vec<_>>().join(",");
+                let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
                 let sql = format!(
                     "SELECT COUNT(*) FROM media_items WHERE item_type = ? AND trashed_at IS NULL AND library_id IN ({ph})"
                 );
@@ -1230,7 +1276,8 @@ impl Database {
     }
 
     pub fn empty_trash(&self, library_id: Option<&str>) -> Result<usize, String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut conn_guard = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let conn = conn_guard.transaction().map_err(|e| e.to_string())?;
         let removed = if let Some(lid) = library_id {
             let n = conn
                 .execute(
@@ -1262,26 +1309,44 @@ impl Database {
             .map_err(|e| e.to_string())?;
             n
         };
-        conn.execute(
-            "DELETE FROM media_items
-             WHERE item_type = 'Season'
-               AND id NOT IN (SELECT DISTINCT parent_id FROM media_items WHERE item_type = 'Episode' AND parent_id IS NOT NULL)",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM media_items
-             WHERE item_type = 'Series'
-               AND id NOT IN (SELECT DISTINCT series_id FROM media_items WHERE item_type = 'Episode' AND series_id IS NOT NULL)",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
+        if let Some(lid) = library_id {
+            conn.execute(
+                "DELETE FROM media_items
+                 WHERE library_id = ?1 AND item_type = 'Season'
+                   AND id NOT IN (SELECT DISTINCT parent_id FROM media_items WHERE item_type = 'Episode' AND parent_id IS NOT NULL)",
+                params![lid],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM media_items
+                 WHERE library_id = ?1 AND item_type = 'Series'
+                   AND id NOT IN (SELECT DISTINCT series_id FROM media_items WHERE item_type = 'Episode' AND series_id IS NOT NULL)",
+                params![lid],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "DELETE FROM media_items
+                 WHERE item_type = 'Season'
+                   AND id NOT IN (SELECT DISTINCT parent_id FROM media_items WHERE item_type = 'Episode' AND parent_id IS NOT NULL)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM media_items
+                 WHERE item_type = 'Series'
+                   AND id NOT IN (SELECT DISTINCT series_id FROM media_items WHERE item_type = 'Episode' AND series_id IS NOT NULL)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         conn.execute(
             "DELETE FROM collections WHERE is_manual = 0
                AND id NOT IN (SELECT DISTINCT collection_id FROM collection_items)",
             [],
         )
         .map_err(|e| e.to_string())?;
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(removed)
     }
 
@@ -1557,7 +1622,8 @@ impl Database {
         }
         let mut created = Vec::new();
         let now = now_iso();
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut conn_guard = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let conn = conn_guard.transaction().map_err(|e| e.to_string())?;
         let genres_json = serde_json::to_string(&orig.genres).unwrap_or_else(|_| "[]".into());
         let people_json = serde_json::to_string(&orig.people).unwrap_or_else(|_| "[]".into());
         let studios_json = serde_json::to_string(&orig.studios).unwrap_or_else(|_| "[]".into());
@@ -1574,6 +1640,12 @@ impl Database {
         }
         let item_prefs_json =
             serde_json::to_string(&split_prefs).unwrap_or_else(|_| "{\"split_apart\":true}".into());
+        // 原条目同样标记 split_apart，防止重扫或自动去重时被重新合并
+        conn.execute(
+            "UPDATE media_items SET item_prefs_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![item_prefs_json, now, orig.id],
+        )
+        .map_err(|e| e.to_string())?;
         for f in files.iter().skip(1) {
             let new_id = stable_id(&format!("split:{}:{}", f.id, uuid::Uuid::new_v4()));
             let suffix = f
@@ -1587,15 +1659,15 @@ impl Database {
                 "INSERT INTO media_items (
                     id, library_id, parent_id, series_id, item_type, title, original_title, sort_title,
                     year, overview, premiere_date, runtime_ticks, rating, season_number, episode_number,
-                    tmdb_id, imdb_id, metadata_locked, genres_json, people_json, studios_json,
+                    tmdb_id, imdb_id, plex_guid, metadata_locked, genres_json, people_json, studios_json,
                     image_paths_json, trashed_at, tagline, content_rating,
                     locked_fields_json, labels_json, item_prefs_json, date_added, updated_at
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19, ?20, ?21,
-                    ?22, NULL, ?23, ?24,
-                    ?25, ?26, ?27, ?28, ?29
+                    ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                    ?23, NULL, ?24, ?25,
+                    ?26, ?27, ?28, ?29, ?30
                  )",
                 params![
                     new_id,
@@ -1615,6 +1687,7 @@ impl Database {
                     orig.episode_number,
                     orig.tmdb_id,
                     orig.imdb_id,
+                    orig.plex_guid,
                     orig.metadata_locked as i32,
                     genres_json,
                     people_json,
@@ -1644,6 +1717,7 @@ impl Database {
             rec.updated_at = now.clone();
             created.push(rec);
         }
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(created)
     }
 
@@ -1659,19 +1733,69 @@ impl Database {
         year: Option<i32>,
     ) -> Result<Option<String>, String> {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {MEDIA_ITEM_COLS} FROM media_items
-                 WHERE library_id = ?1 AND item_type = ?2 AND trashed_at IS NULL"
-            ))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![library_id, item_type], row_to_media_item)
-            .map_err(|e| e.to_string())?;
         let mut matches: Vec<MediaItemRecord> = Vec::new();
-        for item in rows.flatten() {
-            if candidate_matches_work(&item, plex_guid, tmdb_id, imdb_id, title, year) {
-                matches.push(item);
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        // 优先走 v7/v8 部分索引精确命中外部 ID，避免大库全表反序列化
+        let mut query_by = |sql: &str, val: &str| -> Result<(), String> {
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![library_id, item_type, val], row_to_media_item)
+                .map_err(|e| e.to_string())?;
+            for item in rows.flatten() {
+                if seen_ids.insert(item.id.clone())
+                    && candidate_matches_work(&item, plex_guid, tmdb_id, imdb_id, title, year)
+                {
+                    matches.push(item);
+                }
+            }
+            Ok(())
+        };
+        if let Some(pg) = plex_guid.map(str::trim).filter(|s| !s.is_empty()) {
+            query_by(
+                &format!(
+                    "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                     WHERE library_id = ?1 AND item_type = ?2 AND plex_guid = ?3 AND trashed_at IS NULL"
+                ),
+                pg,
+            )?;
+        }
+        if let Some(tid) = tmdb_id.map(str::trim).filter(|s| !s.is_empty()) {
+            query_by(
+                &format!(
+                    "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                     WHERE library_id = ?1 AND item_type = ?2 AND tmdb_id = ?3 AND trashed_at IS NULL"
+                ),
+                tid,
+            )?;
+        }
+        if let Some(iid) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
+            query_by(
+                &format!(
+                    "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                     WHERE library_id = ?1 AND item_type = ?2 AND imdb_id = ?3 AND trashed_at IS NULL"
+                ),
+                iid,
+            )?;
+        }
+        if matches.is_empty() {
+            if let Some(y) = year {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                         WHERE library_id = ?1 AND item_type = ?2 AND year = ?3 AND trashed_at IS NULL"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![library_id, item_type, y], row_to_media_item)
+                    .map_err(|e| e.to_string())?;
+                for item in rows.flatten() {
+                    if seen_ids.insert(item.id.clone())
+                        && candidate_matches_work(&item, plex_guid, tmdb_id, imdb_id, title, year)
+                    {
+                        matches.push(item);
+                    }
+                }
             }
         }
         matches.sort_by(|a, b| {
@@ -1718,7 +1842,8 @@ impl Database {
     }
 
     pub fn deduplicate_library_items(&self, library_id: &str) -> Result<usize, String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut conn_guard = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let conn = conn_guard.transaction().map_err(|e| e.to_string())?;
         let mut merged = 0usize;
 
         // 1. 合并同一媒体库内的重复 Series
@@ -1821,6 +1946,7 @@ impl Database {
             }
         }
 
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(merged)
     }
 
@@ -1862,7 +1988,8 @@ impl Database {
             }
             srcs.push(src);
         }
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut conn_guard = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let conn = conn_guard.transaction().map_err(|e| e.to_string())?;
         for src in &srcs {
             let _ = backfill_primary_metadata(&conn, &mut primary, src);
             if primary.item_type == "Series" {
@@ -1880,7 +2007,8 @@ impl Database {
                 Some(primary_id),
             )?;
         }
-        drop(conn);
+        conn.commit().map_err(|e| e.to_string())?;
+        drop(conn_guard);
         self.get_media_item(primary_id)?
             .ok_or_else(|| "合并后主条目丢失".to_string())
     }
@@ -1896,7 +2024,7 @@ impl Database {
         };
         let mut target_ids = vec![item.id.clone()];
         if item.item_type == "Series" || item.item_type == "Season" {
-            let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+            let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
             let sql = if item.item_type == "Series" {
                 "SELECT id FROM media_items WHERE series_id = ?1 OR parent_id = ?1"
             } else {
@@ -1911,9 +2039,28 @@ impl Database {
             }
         }
         let count = target_ids.len();
-        for tid in &target_ids {
-            let _ = self.set_played(user_id, tid, played)?;
+        let now = now_iso();
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO user_item_data (user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+                     VALUES (?1, ?2, 0, ?3, ?4, 0, ?5, ?5)
+                     ON CONFLICT(user_id, item_id) DO UPDATE SET
+                        position_ticks = 0,
+                        played = excluded.played,
+                        play_count = CASE WHEN excluded.played = 1 THEN MAX(user_item_data.play_count, 1) ELSE user_item_data.play_count END,
+                        last_played_at = excluded.last_played_at,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| e.to_string())?;
+            for tid in &target_ids {
+                stmt.execute(params![user_id, tid, played as i32, played as i32, now])
+                    .map_err(|e| e.to_string())?;
+            }
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(count)
     }
 
@@ -2047,26 +2194,31 @@ impl Database {
         &self,
         series_id: &str,
     ) -> Result<Vec<(MediaItemRecord, Vec<MediaFileRecord>)>, String> {
-        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {MEDIA_ITEM_COLS} FROM media_items
-                 WHERE series_id = ?1 AND item_type = 'Episode' AND trashed_at IS NULL
-                 ORDER BY COALESCE(season_number, 0) ASC, COALESCE(episode_number, 0) ASC"
-            ))
-            .map_err(|e| e.to_string())?;
-        let eps = stmt
-            .query_map(params![series_id], row_to_media_item)
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        drop(stmt);
-        drop(conn);
-        let mut out = Vec::with_capacity(eps.len());
-        for ep in eps {
-            let files = self.list_media_files_for_item(&ep.id)?;
-            out.push((ep, files));
-        }
+        let eps = {
+            let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                     WHERE series_id = ?1 AND item_type = 'Episode' AND trashed_at IS NULL
+                     ORDER BY COALESCE(season_number, 0) ASC, COALESCE(episode_number, 0) ASC"
+                ))
+                .map_err(|e| e.to_string())?;
+            let collected = stmt
+                .query_map(params![series_id], row_to_media_item)
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            collected
+        };
+        let ep_ids: Vec<&str> = eps.iter().map(|e| e.id.as_str()).collect();
+        let mut file_map = self.batch_list_media_files(&ep_ids)?;
+        let out = eps
+            .into_iter()
+            .map(|ep| {
+                let files = file_map.remove(&ep.id).unwrap_or_default();
+                (ep, files)
+            })
+            .collect();
         Ok(out)
     }
 
@@ -2083,7 +2235,7 @@ impl Database {
         }
         let conn = self.read_lock()?;
         for chunk in item_ids.chunks(BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at
                  FROM user_item_data WHERE user_id = ? AND item_id IN ({ph})"
@@ -2127,7 +2279,7 @@ impl Database {
         }
         let conn = self.read_lock()?;
         for chunk in series_ids.chunks(BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT m.series_id, COUNT(*),
                         SUM(CASE WHEN COALESCE(u.played, 0) = 0 THEN 1 ELSE 0 END)
@@ -2157,7 +2309,7 @@ impl Database {
             }
         }
         for chunk in season_ids.chunks(BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT m.parent_id, COUNT(*),
                         SUM(CASE WHEN COALESCE(u.played, 0) = 0 THEN 1 ELSE 0 END)
@@ -2199,7 +2351,7 @@ impl Database {
         }
         let conn = self.read_lock()?;
         for chunk in item_ids.chunks(BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!("SELECT id, title FROM media_items WHERE id IN ({ph})");
             let args: Vec<rusqlite::types::Value> =
                 chunk.iter().map(|id| (*id).to_string().into()).collect();

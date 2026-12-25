@@ -628,15 +628,15 @@ pub(super) async fn process_episode(
     let mut season_imgs =
         nfo::discover_season_images_with_dir(&series_dir, season_dir_opt, season_num);
     if season_from_plex {
-        if let (Some(pa), Some(ref pp)) = (plex_agent, season_poster_opt.as_ref()) {
+        if let (Some(pa), Some(pp)) = (plex_agent, season_poster_opt.as_ref()) {
             pa.cache_still_image(&paths.images_dir, &season_id, pp, &mut season_imgs)
                 .await;
         }
-    } else if let (Some(client), Some(ref pp)) = (tmdb, season_poster_opt.as_ref()) {
+    } else if let (Some(client), Some(pp)) = (tmdb, season_poster_opt.as_ref()) {
         client
             .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
             .await;
-    } else if let (Some(pub_client), Some(ref pp)) = (public_meta, season_poster_opt.as_ref()) {
+    } else if let (Some(pub_client), Some(pp)) = (public_meta, season_poster_opt.as_ref()) {
         pub_client
             .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
             .await;
@@ -704,7 +704,25 @@ pub(super) async fn process_episode(
         updated_at: now.clone(),
     })?;
 
-    let ep_id = if ep_num > 0 {
+    let existing_split_ep_id = db
+        .get_media_file_by_path(&path_str)?
+        .and_then(|mf| {
+            db.get_media_item(&mf.item_id)
+                .ok()
+                .flatten()
+                .filter(|it| {
+                    it.item_type == "Episode"
+                        && it
+                            .item_prefs
+                            .get("split_apart")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                })
+                .map(|it| it.id)
+        });
+    let ep_id = if let Some(sid) = existing_split_ep_id {
+        sid
+    } else if ep_num > 0 {
         if let Some(existing_ep_id) = db.find_episode_by_number(&series_id, season_num, ep_num)? {
             existing_ep_id
         } else {
@@ -715,19 +733,19 @@ pub(super) async fn process_episode(
     };
     let mut ep_images = nfo::discover_episode_images(video_path);
     if season_from_plex {
-        if let (Some(pa), Some(ref tep)) = (plex_agent, matched_tmdb_ep.as_ref()) {
+        if let (Some(pa), Some(tep)) = (plex_agent, matched_tmdb_ep.as_ref()) {
             if let Some(ref sp) = tep.still_path {
                 pa.cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)
                     .await;
             }
         }
-    } else if let (Some(client), Some(ref tep)) = (tmdb, matched_tmdb_ep.as_ref()) {
+    } else if let (Some(client), Some(tep)) = (tmdb, matched_tmdb_ep.as_ref()) {
         if let Some(ref sp) = tep.still_path {
             client
                 .cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)
                 .await;
         }
-    } else if let (Some(pub_client), Some(ref tep)) = (public_meta, matched_tmdb_ep.as_ref()) {
+    } else if let (Some(pub_client), Some(tep)) = (public_meta, matched_tmdb_ep.as_ref()) {
         if let Some(ref sp) = tep.still_path {
             pub_client
                 .cache_still_image(&paths.images_dir, &ep_id, sp, &mut ep_images)

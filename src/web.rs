@@ -35,6 +35,22 @@ fn serve_asset(path: &str) -> Response {
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("no-cache, must-revalidate"),
                 )
+                .header(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                )
+                .header(
+                    header::X_FRAME_OPTIONS,
+                    HeaderValue::from_static("DENY"),
+                )
+                .header(
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                )
+                .header(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; script-src 'self' 'unsafe-inline'"),
+                )
                 .body(Body::from(content.data.into_owned()))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }

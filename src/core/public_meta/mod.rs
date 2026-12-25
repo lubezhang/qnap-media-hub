@@ -48,16 +48,20 @@ pub struct PublicMetadataClient {
 
 impl PublicMetadataClient {
     pub fn from_settings(s: &AppSettings) -> Self {
-        let mut builder = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .user_agent("QnapMediaHub/1.0 (https://github.com/qnap-media-hub)");
-        let proxy = s.http_proxy.trim();
-        if !proxy.is_empty() {
-            if let Ok(p) = reqwest::Proxy::all(proxy) {
-                builder = builder.proxy(p);
-            }
-        }
-        let http = builder.build().unwrap_or_else(|_| Client::new());
+        let http = crate::core::net_guard::build_http_client(
+            12,
+            s.http_proxy.trim(),
+            reqwest::redirect::Policy::limited(5),
+            Some("QnapMediaHub/1.0 (https://github.com/qnap-media-hub)"),
+        )
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "公开元数据客户端代理无效，回退至直连（保留 12s 超时）");
+            Client::builder()
+                .timeout(Duration::from_secs(12))
+                .user_agent("QnapMediaHub/1.0 (https://github.com/qnap-media-hub)")
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        });
         let language = if s.language.trim().is_empty() {
             "zh-CN".to_string()
         } else {
@@ -139,7 +143,7 @@ impl PublicMetadataClient {
             let q_lower = qv.to_lowercase();
             let movie_items: Vec<ImdbSuggestItem> = items
                 .into_iter()
-                .filter(|it| is_imdb_movie(it))
+                .filter(is_imdb_movie)
                 .collect();
 
             for (rank, it) in movie_items.into_iter().enumerate() {
@@ -893,6 +897,26 @@ impl PublicMetadataClient {
         }
     }
 
+    async fn is_allowed_image_url(&self, url: &str) -> bool {
+        let configured_match = [
+            &self.imdb_suggest_base,
+            &self.wikidata_base,
+            &self.zhwiki_base,
+            &self.enwiki_base,
+            &self.commons_base,
+            &self.bangumi_base,
+            &self.tvmaze_base,
+        ]
+        .into_iter()
+        .any(|b| crate::core::net_guard::url_matches_allowed_host(url, b));
+        if configured_match {
+            return true;
+        }
+        crate::core::net_guard::validate_outbound_url_async(url, false)
+            .await
+            .is_ok()
+    }
+
     pub async fn cache_people_avatars(&self, images_dir: &Path, people: &mut [PersonEntry]) {
         let targets: Vec<(usize, String)> = people
             .iter()
@@ -923,13 +947,16 @@ impl PublicMetadataClient {
                 {
                     return (idx, Some(cached_url));
                 }
+                if !self.is_allowed_image_url(&url).await {
+                    return (idx, None);
+                }
                 let Ok(resp) = self.http.get(&url).send().await else {
                     return (idx, None);
                 };
                 if !resp.status().is_success() {
                     return (idx, None);
                 }
-                let Ok(bytes) = resp.bytes().await else {
+                let Ok(bytes) = crate::core::net_guard::read_response_bytes_limited(resp, 8 * 1024 * 1024).await else {
                     return (idx, None);
                 };
                 let cached = crate::core::save_person_avatar(images_dir, &key, &bytes);
@@ -951,13 +978,16 @@ impl PublicMetadataClient {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return false;
         }
+        if !self.is_allowed_image_url(url).await {
+            return false;
+        }
         let Ok(resp) = self.http.get(url).send().await else {
             return false;
         };
         if !resp.status().is_success() {
             return false;
         }
-        let Ok(bytes) = resp.bytes().await else {
+        let Ok(bytes) = crate::core::net_guard::read_response_bytes_limited(resp, 16 * 1024 * 1024).await else {
             return false;
         };
         if bytes.is_empty() {

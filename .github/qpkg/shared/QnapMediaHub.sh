@@ -23,51 +23,81 @@ log_err() {
   /sbin/log_tool -t 2 -a "[QnapMediaHub] $1" 2>/dev/null || true
 }
 
+pid_matches_app() {
+  _pid="$1"
+  [ -n "$_pid" ] && [ -d "/proc/$_pid" ] || return 1
+  if /bin/grep -q "$BIN_NAME" "/proc/$_pid/comm" 2>/dev/null; then
+    return 0
+  fi
+  if tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | /bin/grep -qF "$BIN_NAME"; then
+    return 0
+  fi
+  return 1
+}
+
 is_running() {
   if [ -f "$PID_FILE" ]; then
     PID=$(/bin/cat "$PID_FILE" 2>/dev/null)
-    if [ -n "$PID" ] && [ -d "/proc/$PID" ]; then
-      if /bin/grep -q "$BIN_NAME" "/proc/$PID/comm" 2>/dev/null; then
-        return 0
-      fi
-      if tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | /bin/grep -q "$BIN_NAME"; then
-        return 0
-      fi
+    if pid_matches_app "$PID"; then
+      return 0
     fi
   fi
   return 1
 }
 
-rotate_log_if_large() {
-  if [ -f "$BOOT_LOG" ]; then
-    SIZE=$(wc -c < "$BOOT_LOG" 2>/dev/null | tr -dc '0-9')
-    # Rotate when bootstrap.log exceeds 10MB
-    if [ -n "$SIZE" ] && [ "$SIZE" -gt 10485760 ]; then
-      /bin/mv -f "$BOOT_LOG" "${BOOT_LOG}.1" 2>/dev/null || true
-    fi
-  fi
+resolve_real_dir() {
+  _p="$1"
+  [ -d "$_p" ] || return 1
+  (cd "$_p" 2>/dev/null && pwd -P)
+}
+
+is_mount_active() {
+  _target="$1"
+  [ -n "$_target" ] || return 1
+  [ -r /proc/mounts ] || return 1
+  awk -v t="$_target" '$2 == t { found=1 } END { exit !found }' /proc/mounts 2>/dev/null
 }
 
 mount_optional_data_share() {
   # Auto bind-mount when user creates /share/QnapMediaHubData for convenient backups/logs
   if [ -e "/share/QnapMediaHubData" ] && [ ! -e "${DATA_DIR}/.disableDataBind" ]; then
-    LINK_TARGET=$(readlink /share/QnapMediaHubData 2>/dev/null || true)
-    REAL_SHARE="${LINK_TARGET:+/share/${LINK_TARGET}}"
+    REAL_SHARE="$(resolve_real_dir "/share/QnapMediaHubData" || true)"
     if [ -n "$REAL_SHARE" ] && [ -d "$REAL_SHARE" ]; then
-      if /bin/mount | /bin/grep -q "/share/QnapMediaHubData/data"; then
+      MOUNT_POINT="${REAL_SHARE}/data"
+      if is_mount_active "$MOUNT_POINT"; then
+        /bin/umount -f "$MOUNT_POINT" 2>/dev/null || true
+      fi
+      if is_mount_active "/share/QnapMediaHubData/data"; then
         /bin/umount -f "/share/QnapMediaHubData/data" 2>/dev/null || true
       fi
-      /bin/mkdir -p "/share/QnapMediaHubData/data"
-      /bin/mount --bind "$DATA_DIR" "/share/QnapMediaHubData/data" 2>/dev/null || \
+      /bin/mkdir -p "$MOUNT_POINT"
+      /bin/mount --bind "$DATA_DIR" "$MOUNT_POINT" 2>/dev/null || \
         log_err "Failed to bind-mount QnapMediaHubData"
     fi
   fi
 }
 
 unmount_optional_data_share() {
-  if /bin/mount | /bin/grep -q "/share/QnapMediaHubData/data"; then
+  REAL_SHARE="$(resolve_real_dir "/share/QnapMediaHubData" || true)"
+  if [ -n "$REAL_SHARE" ] && is_mount_active "${REAL_SHARE}/data"; then
+    /bin/umount -f "${REAL_SHARE}/data" 2>/dev/null || true
+  fi
+  if is_mount_active "/share/QnapMediaHubData/data"; then
     /bin/umount -f "/share/QnapMediaHubData/data" 2>/dev/null || true
   fi
+}
+
+find_stray_pids() {
+  _app_bin="${QPKG_DIR}/${BIN_NAME}"
+  [ -n "$QPKG_DIR" ] || return 0
+  for _proc in /proc/[0-9]*; do
+    _p="${_proc##*/}"
+    [ -r "${_proc}/cmdline" ] || continue
+    _cmd="$(tr '\0' ' ' < "${_proc}/cmdline" 2>/dev/null || true)"
+    case "$_cmd" in
+      *"$_app_bin"*) echo "$_p" ;;
+    esac
+  done
 }
 
 case "$1" in
@@ -91,7 +121,18 @@ case "$1" in
     [ -f "$PID_FILE" ] && /bin/rm -f "$PID_FILE"
 
     /bin/mkdir -p "$DATA_DIR/db/backups" "$DATA_DIR/cache/images" "$LOG_DIR" "$TMP_DIR"
-    rotate_log_if_large
+    LOCK_DIR="${DATA_DIR}/.start.lock"
+    if ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
+      log_err "Another start operation is already in progress."
+      exit 1
+    fi
+    trap '/bin/rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+    if [ -f "$BOOT_LOG" ]; then
+      SIZE=$(wc -c < "$BOOT_LOG" 2>/dev/null | tr -dc '0-9')
+      if [ -n "$SIZE" ] && [ "$SIZE" -gt 10485760 ]; then
+        /bin/mv -f "$BOOT_LOG" "${BOOT_LOG}.1" 2>/dev/null || true
+      fi
+    fi
     mount_optional_data_share
 
     export LC_ALL="en_US.UTF-8"
@@ -129,6 +170,7 @@ case "$1" in
     if is_running; then
       log_info "Started successfully (PID $(/bin/cat "$PID_FILE"))."
     else
+      /bin/rm -f "$PID_FILE"
       TAIL_ERR="$(tail -n 3 "$BOOT_LOG" 2>/dev/null | tr '\r\n' ' ' | cut -c 1-240)"
       if [ -n "$TAIL_ERR" ]; then
         log_err "Failed to start: $TAIL_ERR (see $BOOT_LOG)"
@@ -140,25 +182,36 @@ case "$1" in
     ;;
 
   stop)
+    if [ -z "$QPKG_DIR" ]; then
+      log_err "Install_Path not found for $QPKG_NAME"
+      exit 1
+    fi
     if is_running; then
       PID=$(/bin/cat "$PID_FILE")
       log_info "Stopping QnapMediaHub (PID $PID)..."
       kill -15 "$PID" 2>/dev/null || true
-      COUNT=15
-      while [ "$COUNT" -gt 0 ] && [ -d "/proc/$PID" ]; do
+      # 对齐 qpkg.cfg QPKG_TIMEOUT="10,30"，给 SQLite WAL checkpoint 预留 25s
+      COUNT=25
+      while [ "$COUNT" -gt 0 ] && pid_matches_app "$PID"; do
         /bin/sleep 1
         COUNT=$((COUNT - 1))
       done
-      if [ -d "/proc/$PID" ]; then
+      if pid_matches_app "$PID"; then
         log_info "Graceful stop timed out; sending SIGKILL to $PID"
         kill -9 "$PID" 2>/dev/null || true
         /bin/sleep 1
       fi
     fi
 
-    STRAY_PIDS=$(ps -ef 2>/dev/null | grep "${QPKG_DIR}/${BIN_NAME}" | grep -v grep | awk '{print $1}' || true)
+    STRAY_PIDS="$(find_stray_pids)"
     if [ -n "$STRAY_PIDS" ]; then
-      kill -9 $STRAY_PIDS 2>/dev/null || true
+      for _sp in $STRAY_PIDS; do
+        pid_matches_app "$_sp" && kill -15 "$_sp" 2>/dev/null || true
+      done
+      /bin/sleep 3
+      for _sp in $STRAY_PIDS; do
+        pid_matches_app "$_sp" && kill -9 "$_sp" 2>/dev/null || true
+      done
     fi
 
     unmount_optional_data_share

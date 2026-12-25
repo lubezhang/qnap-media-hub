@@ -136,10 +136,26 @@ impl LibraryWatcher {
 
         let mut active_count = 0usize;
         for dir in dirs_to_watch {
-            match watcher.watch(&dir, RecursiveMode::Recursive) {
-                Ok(()) => active_count += 1,
-                Err(e) => {
-                    tracing::warn!(dir = %dir.display(), error = %e, "监听媒体库目录失败");
+            // 手动遍历并仅按 NonRecursive 注册非系统噪音目录，节省 QNAP inotify 配额并避免唤醒
+            let walker = walkdir::WalkDir::new(&dir)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    if !e.file_type().is_dir() {
+                        return false;
+                    }
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    let name = e.file_name().to_string_lossy();
+                    !parser::is_ignored_dir_name(&name)
+                });
+            for entry in walker.filter_map(|e| e.ok()) {
+                match watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
+                    Ok(()) => active_count += 1,
+                    Err(e) => {
+                        tracing::warn!(dir = %entry.path().display(), error = %e, "监听媒体库目录失败");
+                    }
                 }
             }
         }

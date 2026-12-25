@@ -106,6 +106,9 @@ pub fn try_reserve_all_scan(paths: &AppPaths) -> Result<ActiveScanGuard, Option<
     if entry.all_job_id.is_some() {
         return Err(entry.all_job_id);
     }
+    if let Some(&existing_id) = entry.libraries.values().next() {
+        return Err(Some(existing_id));
+    }
     entry.all_job_id = Some(0);
     Ok(ActiveScanGuard {
         db_key,
@@ -187,8 +190,8 @@ struct ScanProgressReporter<'a> {
     base_processed: i64,
     base_matched: i64,
     base_failed: i64,
-    last_db_flush: Instant,
-    last_event_flush: Instant,
+    last_db_flush: Option<Instant>,
+    last_event_flush: Option<Instant>,
 }
 
 impl<'a> ScanProgressReporter<'a> {
@@ -200,7 +203,6 @@ impl<'a> ScanProgressReporter<'a> {
         library_id: Option<String>,
         library_name: Option<String>,
     ) -> Self {
-        let past = Instant::now() - Duration::from_secs(10);
         Self {
             db,
             events,
@@ -212,8 +214,8 @@ impl<'a> ScanProgressReporter<'a> {
             base_processed: 0,
             base_matched: 0,
             base_failed: 0,
-            last_db_flush: past,
-            last_event_flush: past,
+            last_db_flush: None,
+            last_event_flush: None,
         }
     }
 
@@ -244,7 +246,7 @@ impl<'a> ScanProgressReporter<'a> {
             .db
             .update_scan_job_progress(self.job_id, total, processed, matched, failed);
         let _ = self.db.update_scan_job_status(self.job_id, "paused");
-        self.last_db_flush = Instant::now();
+        self.last_db_flush = Some(Instant::now());
         if let Some(ev) = self.events {
             ev.publish(ServerEvent::ScanProgress {
                 job_id: Some(self.job_id),
@@ -259,7 +261,7 @@ impl<'a> ScanProgressReporter<'a> {
                 current_item: current_item.map(str::to_string),
                 detail: Some("已暂停（点击继续可恢复刮削）".to_string()),
             });
-            self.last_event_flush = Instant::now();
+            self.last_event_flush = Some(Instant::now());
         }
         let keep_going = ctrl.wait_if_paused().await;
         if keep_going {
@@ -278,7 +280,7 @@ impl<'a> ScanProgressReporter<'a> {
                     current_item: current_item.map(str::to_string),
                     detail: Some("已恢复扫描刮削…".to_string()),
                 });
-                self.last_event_flush = Instant::now();
+                self.last_event_flush = Some(Instant::now());
             }
         }
         keep_going
@@ -300,11 +302,16 @@ impl<'a> ScanProgressReporter<'a> {
         let processed = self.base_processed + lib_processed;
         let matched = self.base_matched + lib_matched;
         let failed = self.base_failed + lib_failed;
-        if force || self.last_db_flush.elapsed() >= Duration::from_millis(300) {
+        if force
+            || self
+                .last_db_flush
+                .map(|t| t.elapsed() >= Duration::from_millis(300))
+                .unwrap_or(true)
+        {
             let _ = self
                 .db
                 .update_scan_job_progress(self.job_id, total, processed, matched, failed);
-            self.last_db_flush = Instant::now();
+            self.last_db_flush = Some(Instant::now());
         }
         if self
             .control
@@ -315,7 +322,12 @@ impl<'a> ScanProgressReporter<'a> {
             return;
         }
         if let Some(ev) = self.events {
-            if force || self.last_event_flush.elapsed() >= Duration::from_millis(150) {
+            if force
+                || self
+                    .last_event_flush
+                    .map(|t| t.elapsed() >= Duration::from_millis(150))
+                    .unwrap_or(true)
+            {
                 ev.publish(ServerEvent::ScanProgress {
                     job_id: Some(self.job_id),
                     library_id: self.library_id.clone(),
@@ -329,7 +341,7 @@ impl<'a> ScanProgressReporter<'a> {
                     current_item: current_item.map(str::to_string),
                     detail,
                 });
-                self.last_event_flush = Instant::now();
+                self.last_event_flush = Some(Instant::now());
             }
         }
     }
@@ -467,9 +479,8 @@ pub async fn run_library_scan_job(
     probe: Option<&ProbeManager>,
     events: Option<&EventBus>,
 ) -> Result<ScanJobRecord, String> {
-    let guard = try_reserve_library_scan(paths, library_id).ok().map(|g| {
+    let guard = try_reserve_library_scan(paths, library_id).ok().inspect(|g| {
         g.set_job_id(job_id);
-        g
     });
     run_library_scan_job_inner(db, paths, library_id, job_id, probe, events, guard).await
 }
@@ -646,13 +657,29 @@ async fn scan_single_library_inner(
     probe: Option<&ProbeManager>,
     mut reporter: Option<&mut ScanProgressReporter<'_>>,
 ) -> Result<ScanLibOutcome, String> {
-    // 对齐 Plex `PMS ScanRefresh = 1`：仅在此处加锁，避免与 scan_all/run_library_scan_job 嵌套死锁
-    let _scan_permit = scan_refresh_semaphore()
+    // 暂停等待时释放 SCAN_REFRESH_SEMAPHORE，避免暂停一个库阻塞全站其他库扫描
+    let mut _scan_permit = scan_refresh_semaphore()
         .acquire()
         .await
         .map_err(|_| "扫描调度信号量已关闭".to_string())?;
     if let Some(rep) = reporter.as_deref_mut() {
-        if !rep.checkpoint("discovering", 0, 0, 0, 0, None).await {
+        if rep.control.as_ref().map(|c| c.is_paused()).unwrap_or(false) {
+            drop(_scan_permit);
+            let keep = rep.checkpoint("discovering", 0, 0, 0, 0, None).await;
+            if !keep {
+                return Ok(ScanLibOutcome {
+                    total: 0,
+                    processed: 0,
+                    matched: 0,
+                    failed: 0,
+                    stopped: true,
+                });
+            }
+            _scan_permit = scan_refresh_semaphore()
+                .acquire()
+                .await
+                .map_err(|_| "扫描调度信号量已关闭".to_string())?;
+        } else if !rep.checkpoint("discovering", 0, 0, 0, 0, None).await {
             return Ok(ScanLibOutcome {
                 total: 0,
                 processed: 0,
@@ -719,24 +746,6 @@ async fn scan_single_library_inner(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && !s.starts_with('#'))
         .collect();
-    let matches_custom_ignore = |p: &Path| -> bool {
-        if custom_ignores.is_empty() {
-            return false;
-        }
-        let s = p.to_string_lossy().to_ascii_lowercase();
-        let name = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        custom_ignores.iter().any(|pat| {
-            let pat_clean = pat.trim_matches('*');
-            if pat_clean.is_empty() {
-                return false;
-            }
-            name.contains(pat_clean) || s.contains(pat_clean)
-        })
-    };
 
     if let Some(rep) = reporter.as_deref_mut() {
         rep.report(
@@ -770,59 +779,86 @@ async fn scan_single_library_inner(
             tracing::warn!(path = %root_str, "媒体库目录不存在或不可读");
             continue;
         }
-        let root_ignore = PlexIgnoreRules::load_for_dir(root, root);
-
-        let files: Vec<PathBuf> = WalkDir::new(root)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.file_type().is_dir() {
-                    if e.depth() == 0 {
-                        return true;
-                    }
-                    let name = e.file_name().to_string_lossy();
-                    if parser::is_ignored_dir_name(&name) {
-                        return false;
-                    }
-                    if root_ignore.is_dir_ignored(e.path()) {
-                        return false;
-                    }
-                    if matches_custom_ignore(e.path()) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                if !e.file_type().is_file() || !parser::is_video_file(e.path()) {
+        let root_buf = root.to_path_buf();
+        let lib_type = lib.collection_type.clone();
+        let custom_pats = custom_ignores.clone();
+        let mut walk_ignore_cache = std::mem::take(&mut ignore_cache);
+        let (files, next_cache) = tokio::task::spawn_blocking(move || {
+            let root_ignore = PlexIgnoreRules::load_for_dir(&root_buf, &root_buf);
+            let match_custom = |p: &Path| -> bool {
+                if custom_pats.is_empty() {
                     return false;
                 }
-                if matches_custom_ignore(e.path()) {
-                    return false;
-                }
-                let dir = e.path().parent().unwrap_or(root);
-                let rules = ignore_cache
-                    .entry(dir.to_path_buf())
-                    .or_insert_with(|| PlexIgnoreRules::load_for_dir(root, dir));
-                !rules.is_file_ignored(e.path())
-            })
-            .filter(|e| {
-                if lib.collection_type != "tvshows" && lib.collection_type != "other" {
-                    let fname = e
-                        .path()
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if parser::looks_like_episode_filename(fname) {
-                        tracing::debug!(file = %e.path().display(), "电影库跳过疑似剧集文件");
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let s = p.to_string_lossy().to_ascii_lowercase();
+                custom_pats.iter().any(|pat| {
+                    let pat_clean = pat.trim_matches('*');
+                    if pat_clean.is_empty() {
                         return false;
                     }
-                }
-                true
-            })
-            .map(|e| e.into_path())
-            .collect();
+                    name.contains(pat_clean) || s.contains(pat_clean)
+                })
+            };
+            let found: Vec<PathBuf> = WalkDir::new(&root_buf)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.file_type().is_dir() {
+                        if e.depth() == 0 {
+                            return true;
+                        }
+                        let name = e.file_name().to_string_lossy();
+                        if parser::is_ignored_dir_name(&name) {
+                            return false;
+                        }
+                        if root_ignore.is_dir_ignored(e.path()) {
+                            return false;
+                        }
+                        if match_custom(e.path()) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    if !e.file_type().is_file() || !parser::is_video_file(e.path()) {
+                        return false;
+                    }
+                    if match_custom(e.path()) {
+                        return false;
+                    }
+                    let dir = e.path().parent().unwrap_or(&root_buf);
+                    let rules = walk_ignore_cache
+                        .entry(dir.to_path_buf())
+                        .or_insert_with(|| PlexIgnoreRules::load_for_dir(&root_buf, dir));
+                    !rules.is_file_ignored(e.path())
+                })
+                .filter(|e| {
+                    if lib_type != "tvshows" && lib_type != "other" {
+                        let fname = e
+                            .path()
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if parser::looks_like_episode_filename(fname) {
+                            tracing::debug!(file = %e.path().display(), "电影库跳过疑似剧集文件");
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|e| e.into_path())
+                .collect();
+            (found, walk_ignore_cache)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), HashMap::new()));
+        ignore_cache = next_cache;
 
         // 预先统计电影目录下文件数量（用于跳过误放的剧集文件与单电影目录名覆盖）
         let mut dir_counts: HashMap<PathBuf, usize> = HashMap::new();
@@ -854,7 +890,20 @@ async fn scan_single_library_inner(
                 .unwrap_or("")
                 .to_string();
             if let Some(rep) = reporter.as_deref_mut() {
-                if !rep
+                if rep.control.as_ref().map(|c| c.is_paused()).unwrap_or(false) {
+                    drop(_scan_permit);
+                    let keep = rep
+                        .checkpoint("scraping", total, processed, matched, failed, Some(&fname))
+                        .await;
+                    if !keep {
+                        stopped = true;
+                        break 'outer;
+                    }
+                    _scan_permit = scan_refresh_semaphore()
+                        .acquire()
+                        .await
+                        .map_err(|_| "扫描调度信号量已关闭".to_string())?;
+                } else if !rep
                     .checkpoint("scraping", total, processed, matched, failed, Some(&fname))
                     .await
                 {
@@ -875,6 +924,7 @@ async fn scan_single_library_inner(
                                     .map(crate::core::nfo::looks_like_raw_filename_title)
                                     .unwrap_or(false);
                         let needs_title_heal = !st.metadata_locked
+                            && !st.split_apart
                             && lib.collection_type != "other"
                             && raw_title;
                         if !needs_title_heal {
@@ -999,7 +1049,7 @@ async fn scan_single_library_inner(
     }
 
     if total > 0 {
-        if let Some(rep) = reporter.as_deref_mut() {
+        if let Some(rep) = reporter {
             rep.report(
                 "cleaning",
                 total,
@@ -1033,6 +1083,7 @@ async fn scan_single_library_inner(
             tracing::warn!(library = %lib.name, error = %e, "自动合并重复影视条目失败");
         }
     }
+    db.checkpoint_passive();
     Ok(ScanLibOutcome {
         total,
         processed,

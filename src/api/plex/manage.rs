@@ -606,6 +606,13 @@ pub async fn part_upload_subtitle(
     Query(query): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
 ) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
     let Some(file) = state.db.get_media_file_by_id(&part_id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "分片不存在");
     };

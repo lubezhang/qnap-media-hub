@@ -403,15 +403,34 @@ pub(super) async fn process_movie(
     }
 
     // 在线刮削完成、规范 ID 与标题年份确定后再解析统一 item_id，跨目录自动归并为同一入口
-    let matched_existing = db.find_matching_media_item(
-        &lib.id,
-        "Movie",
-        plex_guid.as_deref(),
-        tmdb_id.as_deref(),
-        imdb_id.as_deref(),
-        &title,
-        year,
-    )?;
+    // 若该文件所属条目已被用户手动 Split Apart，则强制保留原 item_id，绝不自动重新合并
+    let existing_split_id = db
+        .get_media_file_by_path(&path_str)?
+        .and_then(|mf| {
+            db.get_media_item(&mf.item_id)
+                .ok()
+                .flatten()
+                .filter(|it| {
+                    it.item_prefs
+                        .get("split_apart")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                })
+                .map(|it| it.id)
+        });
+    let matched_existing = if existing_split_id.is_some() {
+        existing_split_id
+    } else {
+        db.find_matching_media_item(
+            &lib.id,
+            "Movie",
+            plex_guid.as_deref(),
+            tmdb_id.as_deref(),
+            imdb_id.as_deref(),
+            &title,
+            year,
+        )?
+    };
     let item_id = if let Some(eid) = matched_existing {
         eid
     } else {

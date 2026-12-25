@@ -191,9 +191,9 @@ pub async fn list_devices(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let filter = if user.is_admin && query.get("scope").map(|s| s.as_str()) == Some("all") {
-        None
-    } else if user.is_admin && !query.contains_key("scope") {
+    let filter = if user.is_admin
+        && (!query.contains_key("scope") || query.get("scope").map(|s| s.as_str()) == Some("all"))
+    {
         None
     } else {
         Some(user.id.as_str())
@@ -251,12 +251,10 @@ pub async fn list_webhooks(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let filter = if user.is_admin {
-        None
-    } else {
-        Some(user.id.as_str())
-    };
-    match state.db.list_webhooks(filter) {
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    match state.db.list_webhooks(None) {
         Ok(list) => Json(list).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
@@ -272,9 +270,12 @@ pub async fn create_webhook(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
     let url = req.url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return json_error(StatusCode::BAD_REQUEST, "Webhook URL 必须以 http:// 或 https:// 开头");
+    if let Err(e) = crate::core::net_guard::validate_outbound_url(url, false) {
+        return json_error(StatusCode::BAD_REQUEST, &e);
     }
     let name = req
         .name
@@ -302,15 +303,15 @@ pub async fn update_webhook(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
     let Some(existing) = state.db.get_webhook(&id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "Webhook 不存在");
     };
-    if !user.is_admin && existing.user_id != user.id {
-        return json_error(StatusCode::FORBIDDEN, "无权修改该 Webhook");
-    }
     let url = req.url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return json_error(StatusCode::BAD_REQUEST, "Webhook URL 必须以 http:// 或 https:// 开头");
+    if let Err(e) = crate::core::net_guard::validate_outbound_url(url, false) {
+        return json_error(StatusCode::BAD_REQUEST, &e);
     }
     let name = req
         .name
@@ -340,11 +341,11 @@ pub async fn delete_webhook(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let Some(existing) = state.db.get_webhook(&id).ok().flatten() else {
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    if state.db.get_webhook(&id).ok().flatten().is_none() {
         return json_error(StatusCode::NOT_FOUND, "Webhook 不存在");
-    };
-    if !user.is_admin && existing.user_id != user.id {
-        return json_error(StatusCode::FORBIDDEN, "无权删除该 Webhook");
     }
     match state.db.delete_webhook(&id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -362,12 +363,12 @@ pub async fn test_webhook(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
     let Some(hook) = state.db.get_webhook(&id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "Webhook 不存在");
     };
-    if !user.is_admin && hook.user_id != user.id {
-        return json_error(StatusCode::FORBIDDEN, "无权测试该 Webhook");
-    }
     match webhook::send_test_webhook(&state.db, &hook, &state.effective_server_name()).await {
         Ok(code) => Json(json!({ "ok": true, "status": code })).into_response(),
         Err(err) => (
@@ -445,18 +446,27 @@ pub async fn get_dashboard(
     let settings = state.db.get_settings().unwrap_or_default();
     let uptime_sec = (chrono::Utc::now() - state.started_at).num_seconds().max(0);
 
-    let db_size = dir_size_bytes(&state.paths.db_path);
-    let cache_size = dir_size_bytes(&state.paths.images_dir);
-    let logs_size = dir_size_bytes(&state.paths.logs_dir);
-    let tmp_size = dir_size_bytes(&state.paths.tmp_dir);
-    let backups_size = dir_size_bytes(
-        &state
-            .paths
-            .db_path
-            .parent()
-            .unwrap_or(&state.paths.data_dir)
-            .join("backups"),
-    );
+    let db_p = state.paths.db_path.clone();
+    let img_p = state.paths.images_dir.clone();
+    let logs_p = state.paths.logs_dir.clone();
+    let tmp_p = state.paths.tmp_dir.clone();
+    let backups_p = state
+        .paths
+        .db_path
+        .parent()
+        .unwrap_or(&state.paths.data_dir)
+        .join("backups");
+    let (db_size, cache_size, logs_size, tmp_size, backups_size) = tokio::task::spawn_blocking(move || {
+        (
+            dir_size_bytes(&db_p),
+            dir_size_bytes(&img_p),
+            dir_size_bytes(&logs_p),
+            dir_size_bytes(&tmp_p),
+            dir_size_bytes(&backups_p),
+        )
+    })
+    .await
+    .unwrap_or((0, 0, 0, 0, 0));
 
     Json(json!({
         "server_name": state.effective_server_name(),
@@ -1040,23 +1050,22 @@ pub async fn set_media_artwork(
         return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
     };
     let url = req.url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return json_error(StatusCode::BAD_REQUEST, "图片地址必须以 http:// 或 https:// 开头");
+    if let Err(e) = crate::core::net_guard::validate_outbound_url_async(url, false).await {
+        return json_error(StatusCode::BAD_REQUEST, &e);
     }
     let kind = match req.image_type.to_ascii_lowercase().as_str() {
         "backdrop" | "art" | "fanart" => "backdrop",
         _ => "primary",
     };
     let settings = state.db.get_settings().unwrap_or_default();
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(20));
-    if !settings.http_proxy.trim().is_empty() {
-        if let Ok(p) = reqwest::Proxy::all(settings.http_proxy.trim()) {
-            builder = builder.proxy(p);
-        }
-    }
-    let client = match builder.build() {
+    let client = match crate::core::net_guard::build_http_client(
+        20,
+        &settings.http_proxy,
+        reqwest::redirect::Policy::none(),
+        None,
+    ) {
         Ok(c) => c,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
     let resp = match client.get(url).send().await {
         Ok(r) if r.status().is_success() => r,
@@ -1068,15 +1077,21 @@ pub async fn set_media_artwork(
         }
         Err(e) => return json_error(StatusCode::BAD_GATEWAY, &format!("下载图片失败: {e}")),
     };
-    let bytes = match resp.bytes().await {
-        Ok(b) if !b.is_empty() && b.len() <= 15 * 1024 * 1024 => b,
+    let bytes = match crate::core::net_guard::read_response_bytes_limited(resp, 15 * 1024 * 1024).await {
+        Ok(b) if !b.is_empty() => b,
         _ => return json_error(StatusCode::BAD_REQUEST, "图片为空或超过 15MB 上限"),
+    };
+    let ext = match image::guess_format(&bytes) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(image::ImageFormat::Jpeg) => "jpg",
+        _ => return json_error(StatusCode::BAD_REQUEST, "仅支持有效的 JPEG / PNG / WebP 图片"),
     };
     let _ = fs::create_dir_all(&state.paths.images_dir);
     let dest: PathBuf = state
         .paths
         .images_dir
-        .join(format!("{}-{kind}-custom.jpg", item.id));
+        .join(format!("{}-{kind}-custom.{ext}", item.id));
     if let Err(e) = fs::write(&dest, &bytes) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存图片失败: {e}"));
     }
@@ -1338,10 +1353,17 @@ pub async fn download_logs(
     if !mem.is_empty() {
         body.push_str("--- 内存环形缓冲区 ---\n");
         body.push_str(&mem);
-    } else if let Ok(disk) = fs::read_to_string(&log_file) {
-        let start = disk.len().saturating_sub(256 * 1024);
-        body.push_str("--- 磁盘日志尾部 ---\n");
-        body.push_str(&disk[start..]);
+    } else if let Ok(mut file) = fs::File::open(&log_file) {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_TAIL: u64 = 256 * 1024;
+        if let Ok(meta) = file.metadata() {
+            let start = meta.len().saturating_sub(MAX_TAIL);
+            let _ = file.seek(SeekFrom::Start(start));
+            let mut buf = Vec::new();
+            let _ = file.take(MAX_TAIL).read_to_end(&mut buf);
+            body.push_str("--- 磁盘日志尾部 ---\n");
+            body.push_str(&String::from_utf8_lossy(&buf));
+        }
     }
     Response::builder()
         .status(StatusCode::OK)
@@ -1374,25 +1396,57 @@ pub async fn download_database(
         "db-export-{}.db",
         uuid::Uuid::new_v4().simple()
     ));
-    if let Err(e) = state.db.vacuum_into_backup(&tmp_backup) {
+    let db_c = state.db.clone();
+    let backup_path_c = tmp_backup.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || db_c.vacuum_into_backup(&backup_path_c))
+        .await
+        .unwrap_or_else(|e| Err(format!("导出任务异常: {e}")))
+    {
+        let _ = fs::remove_file(&tmp_backup);
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
-    let bytes = fs::read(&tmp_backup).unwrap_or_default();
-    let _ = fs::remove_file(&tmp_backup);
-    if bytes.is_empty() {
+    let file = match tokio::fs::File::open(&tmp_backup).await {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = fs::remove_file(&tmp_backup);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "打开数据库快照失败");
+        }
+    };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        let _ = fs::remove_file(&tmp_backup);
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "导出数据库快照为空");
     }
+    // 使用流式读取并删除临时快照文件，防止大库整包读入内存 OOM
+    let cleanup_path = tmp_backup.clone();
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024);
+    let body = axum::body::Body::from_stream(futures_util::stream::unfold(
+        (stream, Some(cleanup_path)),
+        |(mut st, path_opt)| async move {
+            use futures_util::StreamExt;
+            match st.next().await {
+                Some(item) => Some((item, (st, path_opt))),
+                None => {
+                    if let Some(p) = path_opt {
+                        let _ = tokio::fs::remove_file(p).await;
+                    }
+                    None
+                }
+            }
+        },
+    ));
     Response::builder()
         .status(StatusCode::OK)
         .header(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         )
+        .header(header::CONTENT_LENGTH, len.to_string())
         .header(
             header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment; filename=\"qnap-media-hub-backup.db\""),
         )
-        .body(axum::body::Body::from(bytes))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -1519,12 +1573,15 @@ pub async fn test_agent(
             }))
             .into_response()
         }
-        Err(e) => Json(json!({
-            "ok": false,
-            "provider": provider,
-            "error": e.to_string(),
-            "message": format!("{provider} 连接失败：{e}")
-        }))
+        Err(e) => {
+            let safe_err = crate::core::log_capture::redact_secrets(&e.to_string());
+            Json(json!({
+                "ok": false,
+                "provider": provider,
+                "error": safe_err,
+                "message": format!("{provider} 连接失败：{safe_err}")
+            }))
+        }
         .into_response(),
     }
 }
@@ -1694,18 +1751,23 @@ pub async fn updater_download(
     let Some((full_path, filename)) = state.updater.get_downloaded_package_path(&state.paths) else {
         return json_error(StatusCode::NOT_FOUND, "暂无已校验完成的可下载更新包");
     };
-    let Ok(bytes) = fs::read(&full_path) else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取更新包失败");
+    let file = match tokio::fs::File::open(&full_path).await {
+        Ok(f) => f,
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "打开更新包失败"),
     };
-    let disp = format!("attachment; filename=\"{filename}\"");
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let safe_name = filename.replace('"', "_").replace(['\r', '\n'], "");
+    let disp = format!("attachment; filename=\"{safe_name}\"");
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024);
     Response::builder()
         .status(StatusCode::OK)
         .header(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         )
+        .header(header::CONTENT_LENGTH, len.to_string())
         .header(header::CONTENT_DISPOSITION, disp)
-        .body(axum::body::Body::from(bytes))
+        .body(axum::body::Body::from_stream(stream))
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "响应构造失败"))
 }
 

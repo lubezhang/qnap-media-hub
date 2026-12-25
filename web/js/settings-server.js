@@ -85,7 +85,7 @@
         <div class="setting-info"><strong>启用可选 ffprobe 精准轨道探测</strong><div class="muted small">自动发现宿主机的 ffprobe 提取 HDR10/DV/声道与章节信息；缺失时平滑降级轻量解析</div></div>
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-ffprobe" ${s.enable_ffprobe !== false ? 'checked' : ''}> 开启</label></div>
       </div>`);
-    bindAdvToggle(root, () => renderGeneral(root));
+    bindAdvToggle(root);
     const gotoUpd = $('#btn-goto-updates', root);
     if (gotoUpd) gotoUpd.onclick = () => { location.hash = '#!/settings/server/updates'; };
     $('#srv-set-form', root).onsubmit = async (e) => {
@@ -116,7 +116,7 @@
         <div class="setting-info"><strong>手动指定公网端口</strong><div class="muted small">0 表示与监听端口一致</div></div>
         <div class="setting-control narrow"><input type="number" min="0" max="65535" id="s-pub-port" value="${s.public_port || 0}"></div>
       </div>`, { extraHead: `<button type="button" class="btn small" id="btn-test-remote">检测连通性</button>` });
-    bindAdvToggle(root, () => renderRemoteAccess(root));
+    bindAdvToggle(root);
     $('#btn-test-remote', root).onclick = async () => {
       const box = $('#remote-check-box', root);
       box.textContent = '正在检测…';
@@ -291,7 +291,7 @@
         <div class="setting-info"><strong>追加自定义忽略规则（每行一条）</strong><div class="muted small">内置 <code>.@__thumb</code>、<code>@Recycle</code>、<code>#recycle</code>、<code>@Recently-Snapshot</code> 强制永久过滤，不可关闭</div></div>
         <div class="setting-control"><textarea id="s-ignores" placeholder="例如：\n*sample*\nextras\n预告片">${escapeHtml(s.custom_ignore_patterns || '')}</textarea></div>
       </div>`);
-    bindAdvToggle(root, () => renderLibrarySettings(root));
+    bindAdvToggle(root);
     $('#srv-set-form', root).onsubmit = async (e) => {
       e.preventDefault();
       await savePatch(s, {
@@ -329,7 +329,7 @@
         <div class="setting-info"><strong>允许免鉴权网段 (慎用)</strong><div class="muted small">默认留空，推荐始终启用 Token 鉴权</div></div>
         <div class="setting-control"><input id="s-no-auth" value="${escapeHtml(s.allowed_networks_no_auth || '')}"></div>
       </div>`);
-    bindAdvToggle(root, () => renderNetwork(root));
+    bindAdvToggle(root);
     $('#srv-set-form', root).onsubmit = async (e) => {
       e.preventDefault();
       await savePatch(s, {
@@ -367,7 +367,7 @@
           <select id="s-sub-mode">${dict.optionsHtml('subtitle_modes', String(s.default_subtitle_mode ?? 1))}</select>
         </div>
       </div>`);
-    bindAdvToggle(root, () => renderLanguages(root));
+    bindAdvToggle(root);
     $('#srv-set-form', root).onsubmit = async (e) => {
       e.preventDefault();
       await savePatch(s, {
@@ -418,7 +418,7 @@
         <div class="setting-info"><strong>窗口内定期刷新未锁定条目元数据</strong></div>
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-b-meta" ${s.butler_refresh_metadata ? 'checked' : ''}> 开启</label></div>
       </div>`);
-    bindAdvToggle(root, () => renderButler(root));
+    bindAdvToggle(root);
     $('#srv-set-form', root).onsubmit = async (e) => {
       e.preventDefault();
       await savePatch(s, {
@@ -467,7 +467,7 @@
         <div class="setting-info"><strong>识别本地花絮目录</strong><div class="muted small">扫描时识别本地 Trailers / Featurettes 辅助素材标记</div></div>
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-ext" ${s.detect_local_extras !== false ? 'checked' : ''}> 开启</label></div>
       </div>`);
-    bindAdvToggle(root, () => renderExtras(root));
+    bindAdvToggle(root);
     $('#srv-set-form', root).onsubmit = async (e) => {
       e.preventDefault();
       await savePatch(s, {
@@ -519,6 +519,7 @@
 
   async function renderUpdates(root) {
     clearUpdateTimers();
+    window.QnapApp?.registerRouteCleanup?.(clearUpdateTimers);
     const [s, status0] = await Promise.all([
       api('/api/admin/settings'),
       api('/api/admin/updater/status'),
@@ -545,7 +546,7 @@
       const fmtInline = (escaped) => escaped
         .replace(/`([^`]+)`/g, '<code>$1</code>')
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/(https:\/\/[^\s<)"']+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+        .replace(/(https:\/\/[^\s<)"'&]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
       const lines = String(raw || '').replace(/\r\n/g, '\n').split('\n');
       const out = [];
       let inList = false;

@@ -39,13 +39,30 @@ pub struct AdminLoginReq {
 }
 
 pub async fn login(State(state): State<AppState>, Json(req): Json<AdminLoginReq>) -> Response {
-    let user = match state.db.get_user_by_username(req.username.trim()) {
+    let uname = req.username.trim();
+    if state.login_limiter.is_blocked(uname) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "登录失败次数过多，请 10 分钟后再试",
+        );
+    }
+    let user = match state.db.get_user_by_username(uname) {
         Ok(Some(u)) => u,
-        _ => return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误"),
+        _ => {
+            state.login_limiter.record_failure(uname);
+            return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误");
+        }
     };
-    if !auth::verify_password(&req.password, &user.password_hash) {
+    let pw_check = req.password.clone();
+    let hash_check = user.password_hash.clone();
+    let ok = tokio::task::spawn_blocking(move || auth::verify_password(&pw_check, &hash_check))
+        .await
+        .unwrap_or(false);
+    if !ok {
+        state.login_limiter.record_failure(uname);
         return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误");
     }
+    state.login_limiter.reset(uname);
     let token = match state.db.create_token_with_protocol(
         &user.id,
         Some("admin-web"),
@@ -275,6 +292,43 @@ fn spawn_auto_library_scan(state: &AppState, lib: &crate::db::LibraryRecord, rea
     });
 }
 
+fn is_forbidden_media_or_browse_path(raw: &str, data_dir: &Path) -> bool {
+    let is_sys = |p: &Path| -> bool {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches('/');
+        trimmed.is_empty()
+            || matches!(
+                trimmed,
+                "/etc"
+                    | "/private/etc"
+                    | "/proc"
+                    | "/sys"
+                    | "/dev"
+                    | "/root"
+                    | "/boot"
+                    | "/sbin"
+                    | "/bin"
+                    | "/usr/sbin"
+            )
+            || trimmed.starts_with("/etc/")
+            || trimmed.starts_with("/private/etc/")
+            || trimmed.starts_with("/proc/")
+            || trimmed.starts_with("/sys/")
+            || trimmed.starts_with("/dev/")
+            || trimmed.starts_with("/root/")
+    };
+    let p = Path::new(raw.trim());
+    if is_sys(p) {
+        return true;
+    }
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if is_sys(&canon) {
+        return true;
+    }
+    let data_canon = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    canon == data_canon || canon.starts_with(&data_canon)
+}
+
 pub async fn create_library(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -296,6 +350,12 @@ pub async fn create_library(
         .collect();
     if req.name.trim().is_empty() || clean_paths.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "媒体库名称和路径不能为空");
+    }
+    if clean_paths
+        .iter()
+        .any(|p| is_forbidden_media_or_browse_path(p, &state.paths.data_dir))
+    {
+        return json_error(StatusCode::BAD_REQUEST, "不允许将系统敏感目录或程序数据目录作为媒体库路径");
     }
     let collection_type = crate::core::dict::normalize_collection_type(&req.collection_type);
     let default_agent = crate::core::dict::default_agent_for_library_type(collection_type);
@@ -363,6 +423,12 @@ pub async fn update_library(
         .collect();
     if req.name.trim().is_empty() || clean_paths.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "媒体库名称和路径不能为空");
+    }
+    if clean_paths
+        .iter()
+        .any(|p| is_forbidden_media_or_browse_path(p, &state.paths.data_dir))
+    {
+        return json_error(StatusCode::BAD_REQUEST, "不允许将系统敏感目录或程序数据目录作为媒体库路径");
     }
     let existing = match state.db.get_library(&id) {
         Ok(Some(l)) => l,
@@ -531,6 +597,14 @@ pub async fn list_media(
             .get("limit")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(200),
+        start_index: query
+            .get("offset")
+            .or_else(|| query.get("start_index"))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0),
+        only_played: query.get("played").map(|s| s == "true" || s == "1").unwrap_or(false),
+        only_unplayed: query.get("unplayed").map(|s| s == "true" || s == "1").unwrap_or(false),
+        only_favorite: query.get("favorite").map(|s| s == "true" || s == "1").unwrap_or(false),
         ..Default::default()
     };
     match state.db.query_items(&user.id, &q) {
@@ -590,7 +664,7 @@ pub async fn rematch_media(
         total: 1,
         detail: Some("正在匹配并拉取元数据".to_string()),
     });
-    match scanner::rematch_item_by_tmdb(&state.db, &state.paths, &id, req.tmdb_id.trim()).await {
+    match scanner::rematch_item_by_tmdb(&state.db, &state.paths, &id, req.tmdb_id.trim(), true).await {
         Ok(item) => {
             state.events.publish(ServerEvent::JobUpdate {
                 job_id,
@@ -834,7 +908,30 @@ pub async fn update_user(
     if let Err(r) = acl::require_admin(&admin) {
         return r;
     }
+    let mut should_revoke_all = false;
     if let Some(is_admin) = req.is_admin {
+        if !is_admin {
+            let admins_count = state
+                .db
+                .list_users()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|u| u.is_admin)
+                .count();
+            let target_is_admin = state
+                .db
+                .get_user_by_id(&id)
+                .ok()
+                .flatten()
+                .map(|u| u.is_admin)
+                .unwrap_or(false);
+            if target_is_admin && admins_count <= 1 {
+                return json_error(StatusCode::BAD_REQUEST, "不能降权系统最后一位管理员");
+            }
+            if target_is_admin {
+                should_revoke_all = true;
+            }
+        }
         if let Err(e) = state.db.update_user_role(&id, is_admin) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
         }
@@ -846,6 +943,10 @@ pub async fn update_user(
         if let Err(e) = state.db.update_user_password(&id, &pw) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
         }
+        should_revoke_all = true;
+    }
+    if should_revoke_all {
+        let _ = state.db.revoke_user_tokens_except(&id, None);
     }
     match state.db.get_user_by_id(&id) {
         Ok(Some(u)) => {
@@ -1488,8 +1589,14 @@ pub async fn change_password(
     if req.new_password.len() < 6 {
         return json_error(StatusCode::BAD_REQUEST, "新密码至少 6 位");
     }
+    let current_raw_token = auth::extract_client_auth(&headers, &query).token;
     match state.db.update_user_password(&user.id, &req.new_password) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            let _ = state
+                .db
+                .revoke_user_tokens_except(&user.id, current_raw_token.as_deref());
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
@@ -1516,28 +1623,42 @@ pub async fn browse_fs(
     if !current_path.is_dir() {
         return json_error(StatusCode::BAD_REQUEST, "目录不存在或无权限访问");
     }
+    if requested.is_some()
+        && is_forbidden_media_or_browse_path(
+            &current_path.to_string_lossy(),
+            &state.paths.data_dir,
+        )
+    {
+        return json_error(StatusCode::FORBIDDEN, "禁止浏览系统敏感目录或程序数据目录");
+    }
 
-    let mut dirs = Vec::new();
-    if let Ok(entries) = fs::read_dir(current_path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with('.') {
-                    dirs.push(json!({
-                        "name": name,
-                        "path": p.to_string_lossy().to_string()
-                    }));
+    let current_path_buf = current_path.to_path_buf();
+    let dirs = tokio::task::spawn_blocking(move || {
+        let mut list = Vec::new();
+        if let Ok(entries) = fs::read_dir(&current_path_buf) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.starts_with('.') {
+                        list.push(json!({
+                            "name": name,
+                            "path": p.to_string_lossy().to_string()
+                        }));
+                    }
                 }
             }
         }
-    }
-    dirs.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["name"].as_str().unwrap_or(""))
-    });
+        list.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        });
+        list
+    })
+    .await
+    .unwrap_or_default();
     let parent = current_path
         .parent()
         .map(|p| p.to_string_lossy().to_string());

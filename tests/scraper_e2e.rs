@@ -1181,7 +1181,7 @@ async fn refresh_single_item_fetches_public_metadata_when_only_imdb_id_and_locke
     use qnap_media_hub::db::MediaItemRecord;
 
     let tmp = TempDir::new().unwrap();
-    let paths = AppPaths::from_data_dir(&tmp.path().join("data"));
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     fs::create_dir_all(&paths.images_dir).unwrap();
     fs::create_dir_all(paths.db_path.parent().unwrap()).unwrap();
     let db = Database::open(&paths.db_path).unwrap();
@@ -1239,7 +1239,7 @@ async fn refresh_single_item_fetches_public_metadata_when_only_imdb_id_and_locke
     // （离线/CI 环境若无法访问外网，仅确保调用路径不会 panic 或因锁直接跳过逻辑破坏数据）
     let refreshed = refresh_single_item(&db, &paths, "item_nezha").await.unwrap();
     assert_eq!(refreshed.id, "item_nezha");
-    assert_eq!(refreshed.metadata_locked, true);
+    assert!(refreshed.metadata_locked);
 }
 
 #[tokio::test]

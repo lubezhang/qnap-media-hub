@@ -4,11 +4,13 @@
   --bg-deep: #15181a;
   --sidebar: #181b1e;
   --topbar: #14171a;
+  --bg-soft: #252a2f;
   --card: #282c31;
   --card-hover: #31363c;
   --input: #1c1f22;
   --border: #343a40;
   --text: #e9ecef;
+  --text-dim: #7b8590;
   --muted: #98a2ab;
   --accent: #e5a00d;
   --accent-hover: #f2b129;
@@ -142,8 +144,8 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 }
 .badge.accent { background: var(--accent-dim); color: var(--accent); }
 .badge.ok { background: var(--ok-dim); color: var(--ok); }
-.badge.warn { background: var(--warn-dim); color: var(--warn); }
-.badge.err { background: var(--danger-dim); color: #ff8b8b; }
+.badge.warn { background: var(--warn-dim); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
+.badge.err, .badge.danger { background: var(--danger-dim); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
 .badge.info { background: rgba(52, 152, 219, 0.2); color: #7cc4fa; }
 
 /* Login */
@@ -1527,16 +1529,6 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
   border-color: var(--accent, #e5a00d);
   background: rgba(229, 160, 13, 0.08);
 }
-.badge.warn {
-  background: rgba(245, 158, 11, 0.16);
-  color: #fbbf24;
-  border: 1px solid rgba(245, 158, 11, 0.3);
-}
-.badge.err {
-  background: rgba(239, 68, 68, 0.16);
-  color: #f87171;
-  border: 1px solid rgba(239, 68, 68, 0.3);
-}
 @media (max-width: 560px) {
   .sub-form-checks { grid-template-columns: 1fr; }
 }
@@ -1558,4 +1550,11 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color:
 .activity-job-actions .btn.small {
   padding: 2px 9px;
   font-size: 11px;
+}
+@media (hover: none) {
+  .poster-card .card-hover-actions,
+  .ep-card .card-more-btn,
+  .season-card .card-more-btn {
+    opacity: 0.92;
+  }
 }

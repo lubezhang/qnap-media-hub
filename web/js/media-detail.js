@@ -477,7 +477,7 @@
       <div class="preplay-page">
         ${renderBreadcrumb(d)}
         <section class="preplay-hero">
-          <div class="preplay-backdrop" style="background-image:url('${backdropUrl}')"></div>
+          <div class="preplay-backdrop"></div>
           <div class="preplay-hero-inner">
             <div class="preplay-poster ${t === 'Episode' ? 'episode-ratio' : ''}">
               <div class="poster-fallback">${icon(t === 'Series' || t === 'Season' || t === 'Episode' ? 'tv' : 'movie', 'xl')}</div>
@@ -643,6 +643,11 @@
         document.removeEventListener('click', onNextUpDocClick);
         document.removeEventListener('keydown', onNextUpDocKey);
       };
+      window.QnapApp?.registerRouteCleanup?.(window.__qiNextUpDocCleanup);
+    }
+    const backdropEl = $('.preplay-backdrop', root);
+    if (backdropEl && backdropUrl) {
+      backdropEl.style.backgroundImage = `url("${String(backdropUrl).replace(/["\\]/g, '')}")`;
     }
     $('#pp-watched-btn', root).onclick = () => M().toggleWatched(item.id, !ud.played, isSeriesOrSeason);
     $('#pp-fav-btn', root).onclick = () => M().toggleFavorite(item.id, !ud.is_favorite);
@@ -759,6 +764,7 @@
         document.removeEventListener('click', onDocClick);
         document.removeEventListener('keydown', onDocKey);
       };
+      window.QnapApp?.registerRouteCleanup?.(window.__qiSubDocCleanup);
     }
 
     // Cast horizontal scroll controls (scrollbar hidden)

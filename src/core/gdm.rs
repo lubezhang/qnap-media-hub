@@ -25,7 +25,8 @@ pub fn spawn_gdm_responder(config: Arc<AppConfig>, db: Database) {
                     tracing::info!("GDM 局域网发现已关闭，释放 UDP {GDM_PORT}");
                     socket = None;
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                // 默认关闭态拉长轮询间隔至 60s，减少对 NAS 机械硬盘休眠的干扰
+                tokio::time::sleep(Duration::from_secs(60)).await;
                 continue;
             }
 

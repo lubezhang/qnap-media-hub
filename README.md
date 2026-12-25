@@ -7,8 +7,8 @@ A lightweight media data server for **QNAP ARM64 NAS** devices, compiled as a si
 - **Lightweight single binary**: Built with Rust (`tokio` + `axum 0.8` + `rusqlite bundled` + `rustls`), producing an ~`11 MB` release binary with zero host shared-library dependencies, ideal for 2–4 GB RAM ARM64 QNAP NAS units.
 - **Pure Direct Play & dual-protocol sync**: Serves original media over asynchronous HTTP `206 Range` streaming. Supports Infuse Direct Mode (Jellyfin / Emby on root, `/emby`, and `/jellyfin` prefixes) and the native Plex API (XML / JSON negotiation + WebSocket events + optional GDM UDP `32414` LAN discovery), keeping playback progress and watched state synchronized across all clients.
 - **Multi-source scraping & media management**: Supports local NFO files, `.plexignore`, `.plexmatch`, the Plex default metadata agent, TMDB API v3, and zero-key public aggregation sources (IMDb Suggest + Wikidata / Wikipedia + Bangumi + TVMaze). Includes Fix Match, cast avatars, collections/playlists, soft-delete trash, optional `ffprobe` HDR / Dolby Vision track probing, and pure Rust SRT / ASS → WebVTT subtitle conversion.
-- **Embedded Web Admin Console**: Bundles a dark-mode console via `rust-embed` (default port `8620`, accessible at `/web`) featuring a poster wall, HTML5 direct player, multi-user library ACL isolation, live logs/alerts, webhooks, scheduled Butler maintenance tasks, and hot SQLite backups.
-- **Large-library stability & QNAP isolation**: Uses SQLite WAL read/write pool separation, FTS5 full-text search, and LRU-bounded thumbnail caching. The scanner filters out `.@__thumb`, `@Recycle`, `#recycle`, `@Recently-Snapshot`, and similar system folders by default, keeping all caches and temp files under `${DATA_DIR}/tmp/` instead of the QTS `/tmp` RAM disk.
+- **Embedded Web Admin Console**: Bundles a dark-mode console via `rust-embed` (default port `8620`, accessible at `/web`) featuring a poster wall (with backend pagination), HTML5 direct player, multi-user library ACL isolation, live logs/alerts, batch Chinese subtitle download & ZIP pack matching, pause/resume/stop background job controls, scheduled Butler maintenance tasks, hot SQLite backups, and in-app / offline `.qpkg` upgrades.
+- **Large-library stability & QNAP isolation**: Uses SQLite WAL read/write pool separation (Schema v8, rowid-indexed FTS5 triggers, passive WAL checkpoints), `spawn_blocking` I/O offloading, SSRF/path-traversal guards, hashed session tokens with login rate limiting, and LRU-bounded thumbnail caching. The scanner filters out `.@__thumb`, `@Recycle`, `#recycle`, `@Recently-Snapshot`, and similar system folders by default, keeping all caches and temp files under `${DATA_DIR}/tmp/` instead of the QTS `/tmp` RAM disk.
 
 ## Project Structure
 
@@ -16,7 +16,7 @@ A lightweight media data server for **QNAP ARM64 NAS** devices, compiled as a si
 qnap-media-hub/
 ├── src/                    # Rust server core (api/, auth/, core/, db/, config.rs, lib.rs, main.rs, web.rs)
 ├── web/                    # Embedded Web Admin Console (compiled into the binary via rust-embed)
-├── tests/                  # End-to-end integration tests (infuse_e2e.rs, plex_e2e.rs, scraper_e2e.rs, plex_scraper_e2e.rs, scale_stability_e2e.rs)
+├── tests/                  # End-to-end integration tests (infuse_e2e, plex_e2e, scraper_e2e, plex_scraper_e2e, scale_stability_e2e, subtitle_batch_e2e, updater_e2e, security_e2e)
 ├── .github/                # GitHub Actions CI & QNAP QPKG packaging templates (workflows/build-qpkg.yml, qpkg/)
 ├── docs/                   # Architecture, dev guide, and requirement docs
 ├── AGENTS.md               # Agent execution rules, engineering guardrails, and doc standards

@@ -376,7 +376,7 @@ async fn send_text(app: &Router, req: Request<Body>) -> (StatusCode, String) {
 }
 
 #[test]
-fn schema_migrates_v5_database_to_v6_idempotently() {
+fn schema_migrates_v5_database_to_v8_idempotently() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("legacy_v5.db");
     {
@@ -406,7 +406,7 @@ fn schema_migrates_v5_database_to_v6_idempotently() {
     let ver: i32 = conn_check
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 
     // 再次打开确认幂等且数据保留
     drop(db1);
@@ -1057,10 +1057,12 @@ async fn plex_scraper_concurrency_rate_limit_and_circuit_breaker() {
     });
 
     PlexAgentClient::reset_provider_state(&base_url);
-    let mut settings = AppSettings::default();
-    settings.plex_metadata_enabled = true;
-    settings.plex_metadata_url = base_url.clone();
-    settings.plex_metadata_token = "secret-plex-token".to_string();
+    let settings = AppSettings {
+        plex_metadata_enabled: true,
+        plex_metadata_url: base_url.clone(),
+        plex_metadata_token: "secret-plex-token".to_string(),
+        ..Default::default()
+    };
     let client = PlexAgentClient::from_settings(&settings, None, None, "test-client-id-123")
         .expect("should build client");
 

@@ -522,12 +522,21 @@ fn write_persisted_state(paths: &AppPaths, state: &PersistedUpdateState) {
     }
 }
 
+const MAX_UPDATER_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
 fn append_updater_log(paths: &AppPaths, line: &str) {
     let _ = fs::create_dir_all(&paths.logs_dir);
+    let log_path = updater_log_path(paths);
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= MAX_UPDATER_LOG_BYTES {
+            let rotated = log_path.with_extension("log.1");
+            let _ = fs::rename(&log_path, rotated);
+        }
+    }
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(updater_log_path(paths))
+        .open(log_path)
     {
         let _ = writeln!(f, "[{}] {}", now_iso(), line);
     }
@@ -570,19 +579,36 @@ STATE_FILE={state_file}
 LOG_FILE={log_file}
 TARGET_VER={target_ver}
 STARTED_AT={started_at}
+export TMPDIR={tmp_dir}
 
 log_msg() {{
   printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$LOG_FILE"
 }}
 
+json_escape() {{
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+}}
+
 write_state() {{
   STATUS="$1"
-  MSG="$2"
+  MSG="$(json_escape "$2")"
   CODE="$3"
+  VER_ESC="$(json_escape "$TARGET_VER")"
   FINISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf '{{"status":"%s","target_version":"%s","started_at":"%s","finished_at":"%s","message":"%s","exit_code":%s}}\n' \
-    "$STATUS" "$TARGET_VER" "$STARTED_AT" "$FINISHED_AT" "$MSG" "$CODE" > "$STATE_FILE"
+    "$STATUS" "$VER_ESC" "$STARTED_AT" "$FINISHED_AT" "$MSG" "$CODE" > "$STATE_FILE"
 }}
+
+# 安装前备份现有二进制，失败时自动回滚
+INSTALL_DIR=""
+if [ -x /sbin/getcfg ] && [ -f /etc/config/qpkg.conf ]; then
+  INSTALL_DIR="$(/sbin/getcfg -f /etc/config/qpkg.conf QnapMediaHub Install_Path 2>/dev/null || true)"
+fi
+BIN_BAK=""
+if [ -n "$INSTALL_DIR" ] && [ -f "$INSTALL_DIR/qnap-media-hub" ]; then
+  BIN_BAK="$TMPDIR/qnap-media-hub.bak"
+  cp -f "$INSTALL_DIR/qnap-media-hub" "$BIN_BAK" 2>/dev/null || BIN_BAK=""
+fi
 
 log_msg "Preparing detached QPKG upgrade to $TARGET_VER ($QPKG_FILE)"
 sleep 2
@@ -592,6 +618,7 @@ RC=$?
 log_msg "QPKG installer exited with code $RC"
 
 if [ "$RC" -eq 0 ] || [ "$RC" -eq 10 ]; then
+  [ -n "$BIN_BAK" ] && rm -f "$BIN_BAK" 2>/dev/null || true
   write_state "succeeded" "已成功升级至 $TARGET_VER" "$RC"
   rm -f "$QPKG_FILE"
   if [ -x /etc/init.d/QnapMediaHub.sh ]; then
@@ -599,7 +626,13 @@ if [ "$RC" -eq 0 ] || [ "$RC" -eq 10 ]; then
   fi
   exit 0
 else
-  write_state "failed" "安装失败（退出码 $RC），已尝试恢复原服务" "$RC"
+  if [ -n "$BIN_BAK" ] && [ -f "$BIN_BAK" ] && [ -n "$INSTALL_DIR" ]; then
+    cp -f "$BIN_BAK" "$INSTALL_DIR/qnap-media-hub" 2>/dev/null || true
+    chmod 755 "$INSTALL_DIR/qnap-media-hub" 2>/dev/null || true
+    rm -f "$BIN_BAK" 2>/dev/null || true
+    log_msg "Restored previous binary backup after failed upgrade"
+  fi
+  write_state "failed" "安装失败（退出码 $RC），已尝试回滚并恢复原服务" "$RC"
   if [ -x /etc/init.d/QnapMediaHub.sh ]; then
     /etc/init.d/QnapMediaHub.sh start >> "$LOG_FILE" 2>&1 || true
   fi
@@ -611,6 +644,7 @@ fi
         log_file = shell_single_quote(&log_path.to_string_lossy()),
         target_ver = shell_single_quote(target_version),
         started_at = shell_single_quote(&started_at),
+        tmp_dir = shell_single_quote(&paths.tmp_dir.to_string_lossy()),
     );
 
     fs::write(&script_path, script).map_err(|e| format!("写入升级脚本失败: {e}"))?;
@@ -1153,11 +1187,19 @@ impl UpdaterManager {
                 format!("下载更新包流中断: {e}")
             })?
         {
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_UPLOAD_QPKG_BYTES {
+                drop(out_file);
+                let _ = fs::remove_file(&part_path);
+                return Err(format!(
+                    "更新包下载体积超过 {}MB 安全上限，已中止",
+                    MAX_UPLOAD_QPKG_BYTES / (1024 * 1024)
+                ));
+            }
             out_file.write_all(&chunk).map_err(|e| {
                 let _ = fs::remove_file(&part_path);
                 format!("写入临时更新文件失败: {e}")
             })?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
             let pct = if total > 0 {
                 ((downloaded.saturating_mul(100)) / total).min(100) as u8
             } else {
@@ -1181,39 +1223,43 @@ impl UpdaterManager {
             rt.progress_percent = 100;
         });
 
-        let expected_sha = if let Some(cs_url) = &release.checksum_url {
-            let url = apply_github_proxy(cs_url, &settings.update_github_proxy);
-            let cs_resp = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| {
-                    let _ = fs::remove_file(&part_path);
-                    format!("下载 SHA256SUMS.txt 失败: {e}")
-                })?;
-            if !cs_resp.status().is_success() {
-                let _ = fs::remove_file(&part_path);
-                return Err(format!(
-                    "下载 SHA256SUMS.txt 失败：HTTP {}",
-                    cs_resp.status()
-                ));
-            }
-            let cs_text = cs_resp.text().await.map_err(|e| {
-                let _ = fs::remove_file(&part_path);
-                format!("读取 SHA256SUMS.txt 失败: {e}")
-            })?;
-            match parse_sha256sums(&cs_text, &release.asset_name) {
-                Some(h) => Some(h),
-                None => {
+        let expected_sha = match &release.checksum_url {
+            Some(cs_url) => {
+                let url = apply_github_proxy(cs_url, &settings.update_github_proxy);
+                let cs_resp = client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        let _ = fs::remove_file(&part_path);
+                        format!("下载 SHA256SUMS.txt 失败: {e}")
+                    })?;
+                if !cs_resp.status().is_success() {
                     let _ = fs::remove_file(&part_path);
                     return Err(format!(
-                        "SHA256SUMS.txt 中未找到 {} 的校验和",
-                        release.asset_name
+                        "下载 SHA256SUMS.txt 失败：HTTP {}",
+                        cs_resp.status()
                     ));
                 }
+                let cs_text = cs_resp.text().await.map_err(|e| {
+                    let _ = fs::remove_file(&part_path);
+                    format!("读取 SHA256SUMS.txt 失败: {e}")
+                })?;
+                match parse_sha256sums(&cs_text, &release.asset_name) {
+                    Some(h) => Some(h),
+                    None => {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(format!(
+                            "SHA256SUMS.txt 中未找到 {} 的校验和",
+                            release.asset_name
+                        ));
+                    }
+                }
             }
-        } else {
-            None
+            None => {
+                let _ = fs::remove_file(&part_path);
+                return Err("该 Release 缺少 SHA256SUMS.txt，出于安全考虑已拒绝自动安装".to_string());
+            }
         };
 
         let expected_size = if release.asset_size > 0 {
@@ -1516,12 +1562,22 @@ impl UpdaterManager {
     }
 
     pub fn read_updater_log(&self, paths: &AppPaths, max_lines: usize) -> String {
-        let Ok(text) = fs::read_to_string(updater_log_path(paths)) else {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_TAIL: u64 = 256 * 1024;
+        let Ok(mut file) = fs::File::open(updater_log_path(paths)) else {
             return String::new();
         };
+        let Ok(meta) = file.metadata() else {
+            return String::new();
+        };
+        let start = meta.len().saturating_sub(MAX_TAIL);
+        let _ = file.seek(SeekFrom::Start(start));
+        let mut buf = Vec::new();
+        let _ = file.take(MAX_TAIL).read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf);
         let lines: Vec<&str> = text.lines().collect();
-        let start = lines.len().saturating_sub(max_lines.max(1));
-        lines[start..].join("\n")
+        let from = lines.len().saturating_sub(max_lines.max(1));
+        lines[from..].join("\n")
     }
 }
 

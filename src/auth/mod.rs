@@ -118,7 +118,8 @@ fn header_or_query(
 }
 
 fn parse_mediabrowser_header(header_value: &str, out: &mut ClientAuthInfo) {
-    let re = Regex::new(r#"([A-Za-z_]+)\s*=\s*"([^"]*)""#).unwrap();
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"([A-Za-z_]+)\s*=\s*"([^"]*)""#).unwrap());
     for cap in re.captures_iter(header_value) {
         let key = cap[1].to_ascii_lowercase();
         let val = cap[2].trim().to_string();

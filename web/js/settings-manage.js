@@ -228,6 +228,9 @@
       if (logs.length > 1000) logs.shift();
       if (!paused && match(entry)) {
         box.insertAdjacentHTML('beforeend', lineHtml(entry));
+        while (box.childElementCount > 1000) {
+          box.firstElementChild?.remove();
+        }
         box.scrollTop = box.scrollHeight;
       }
     };
@@ -235,6 +238,7 @@
     consoleCleanup = () => {
       state.logListeners = state.logListeners.filter((f) => f !== onLog);
     };
+    window.QnapApp?.registerRouteCleanup?.(consoleCleanup);
 
     $('#con-level', root).onchange = (e) => { levelFilter = e.target.value; redraw(); };
     $('#con-search', root).oninput = (e) => { qFilter = e.target.value.trim(); redraw(); };

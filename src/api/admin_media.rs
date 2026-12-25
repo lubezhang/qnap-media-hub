@@ -387,9 +387,14 @@ pub async fn get_media_detail(
 
     let related_items = state.db.list_related_items(&item, 12).unwrap_or_default();
     let related: Vec<Value> = enrich_items_full_batch(&state, &user.id, &related_items);
+    let history_filter = if user.is_admin {
+        None
+    } else {
+        Some(user.id.as_str())
+    };
     let play_history = state
         .db
-        .list_item_playback_history(&item.id, 20)
+        .list_item_playback_history(&item.id, history_filter, 20)
         .unwrap_or_default();
 
     Json(json!({
@@ -560,6 +565,12 @@ pub async fn list_file_subtitles(
     if !acl::can_access_item(&state.db, &user, &id).unwrap_or(false) {
         return json_error(StatusCode::FORBIDDEN, "无权访问该媒体");
     }
+    let Some(file) = state.db.get_media_file_by_id(&file_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体文件不存在");
+    };
+    if file.item_id != id {
+        return json_error(StatusCode::BAD_REQUEST, "文件不属于该条目");
+    }
     let streams = state
         .db
         .list_streams_for_file(&file_id)
@@ -605,7 +616,7 @@ pub async fn upload_subtitle(
         return json_error(StatusCode::BAD_REQUEST, "无法定位视频所在目录");
     };
     let roots = canonical_roots_for_library(&state, &item.library_id);
-    if !roots.is_empty() && !is_within_roots(video_dir, &roots) {
+    if roots.is_empty() || !is_within_roots(video_dir, &roots) {
         return json_error(StatusCode::FORBIDDEN, "视频目录不在媒体库允许范围内");
     }
 
@@ -630,6 +641,17 @@ pub async fn upload_subtitle(
         .get("language")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if let Some(ref l) = lang {
+        let valid_lang = l.len() <= 16
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid_lang {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "language 参数仅允许字母、数字、连字符和下划线（最长 16 字符）",
+            );
+        }
+    }
     let title = query
         .get("title")
         .map(|s| s.trim().to_string())
@@ -653,10 +675,38 @@ pub async fn upload_subtitle(
         .map(|l| format!(".{l}"))
         .unwrap_or_default();
     let forced_part = if is_forced { ".forced" } else { "" };
-    let mut dest = video_dir.join(format!("{video_stem}{lang_part}{forced_part}.{ext}"));
+    let build_dest = |ts: Option<i64>| -> Result<PathBuf, &'static str> {
+        let fname = match ts {
+            Some(t) => format!("{video_stem}{lang_part}{forced_part}.{t}.{ext}"),
+            None => format!("{video_stem}{lang_part}{forced_part}.{ext}"),
+        };
+        let mut comps = Path::new(&fname).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => Ok(video_dir.join(fname)),
+            _ => Err("非法字幕文件名"),
+        }
+    };
+    let mut dest = match build_dest(None) {
+        Ok(p) => p,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     if dest.exists() {
-        let ts = chrono::Utc::now().timestamp();
-        dest = video_dir.join(format!("{video_stem}{lang_part}{forced_part}.{ts}.{ext}"));
+        dest = match build_dest(Some(chrono::Utc::now().timestamp())) {
+            Ok(p) => p,
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+        };
+    }
+    if dest
+        .parent()
+        .map(|p| !is_within_roots(p, &roots))
+        .unwrap_or(true)
+    {
+        return json_error(StatusCode::FORBIDDEN, "目标路径不在媒体库允许范围内");
+    }
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return json_error(StatusCode::FORBIDDEN, "拒绝覆盖符号链接目标路径");
+        }
     }
     if let Err(e) = fs::write(&dest, &body) {
         return json_error(
@@ -770,6 +820,12 @@ pub async fn delete_subtitle(
     let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
     };
+    let Some(file) = state.db.get_media_file_by_id(&file_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体文件不存在");
+    };
+    if file.item_id != id {
+        return json_error(StatusCode::BAD_REQUEST, "文件不属于该条目");
+    }
     let delete_file = query
         .get("delete_file")
         .map(|s| s == "true" || s == "1")
@@ -786,7 +842,7 @@ pub async fn delete_subtitle(
     if delete_file {
         let roots = canonical_roots_for_library(&state, &item.library_id);
         let p = Path::new(&sub.path);
-        if is_within_roots(p, &roots) && fs::remove_file(p).is_ok() {
+        if !roots.is_empty() && is_within_roots(p, &roots) && fs::remove_file(p).is_ok() {
             file_removed = true;
         }
     }
@@ -806,6 +862,12 @@ pub async fn download_subtitle(
     };
     if !acl::can_access_item(&state.db, &user, &id).unwrap_or(false) {
         return json_error(StatusCode::FORBIDDEN, "无权下载该字幕");
+    }
+    let Some(file) = state.db.get_media_file_by_id(&file_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体文件不存在");
+    };
+    if file.item_id != id {
+        return json_error(StatusCode::BAD_REQUEST, "文件不属于该条目");
     }
     let Some(sub) = state.db.get_subtitle(&file_id, sub_index).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "外挂字幕不存在");
@@ -921,7 +983,7 @@ pub async fn download_online_subtitle(
         return json_error(StatusCode::BAD_REQUEST, "无法定位视频所在目录");
     };
     let roots = canonical_roots_for_library(&state, &item.library_id);
-    if !roots.is_empty() && !is_within_roots(video_dir, &roots) {
+    if roots.is_empty() || !is_within_roots(video_dir, &roots) {
         return json_error(StatusCode::FORBIDDEN, "视频目录不在媒体库允许范围内");
     }
     let settings = state.db.get_settings().unwrap_or_default();
@@ -1907,7 +1969,12 @@ pub async fn item_history(
     if !acl::can_access_item(&state.db, &user, &id).unwrap_or(false) {
         return json_error(StatusCode::FORBIDDEN, "无权访问该条目");
     }
-    match state.db.list_item_playback_history(&id, 50) {
+    let history_filter = if user.is_admin {
+        None
+    } else {
+        Some(user.id.as_str())
+    };
+    match state.db.list_item_playback_history(&id, history_filter, 50) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
@@ -1981,6 +2048,12 @@ pub async fn batch_media(
             let Some(ref pid) = req.target_id else {
                 return json_error(StatusCode::BAD_REQUEST, "缺少目标播放列表 ID");
             };
+            let Some(pl) = state.db.get_playlist(pid).ok().flatten() else {
+                return json_error(StatusCode::NOT_FOUND, "目标播放列表不存在");
+            };
+            if !acl::can_modify_playlist(&user, &pl) {
+                return json_error(StatusCode::FORBIDDEN, "无权修改该播放列表");
+            }
             for iid in &req.item_ids {
                 if acl::can_access_item(&state.db, &user, iid).unwrap_or(false)
                     && state.db.add_playlist_items(pid, std::slice::from_ref(iid)).is_ok()

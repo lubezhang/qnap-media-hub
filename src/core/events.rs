@@ -112,6 +112,8 @@ impl JobControl {
                 JobControlState::Stopped => return false,
                 JobControlState::Paused => {
                     let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if self.state() != JobControlState::Paused {
                         continue;
                     }
@@ -352,7 +354,7 @@ impl ServerEvent {
                         "type": "activity",
                         "size": 1,
                         "ActivityNotification": [{
-                            "event": if status == "completed" { "ended" } else { "updated" },
+                            "event": if matches!(status.as_str(), "completed" | "failed" | "stopped") { "ended" } else { "updated" },
                             "uuid": job_id,
                             "Activity": {
                                 "type": job_type,
@@ -405,6 +407,22 @@ impl EventBus {
             ctrl,
             controls: self.job_controls.clone(),
         }
+    }
+
+    /// 原子尝试注册任务控制句柄；若同 `job_id` 已在运行中则返回 `None`，防止覆盖旧任务句柄。
+    pub fn try_register_job_control(&self, job_id: &str) -> Option<JobControlGuard> {
+        let ctrl = Arc::new(JobControl::new());
+        let mut map = self.job_controls.lock().ok()?;
+        if map.contains_key(job_id) {
+            return None;
+        }
+        map.insert(job_id.to_string(), ctrl.clone());
+        drop(map);
+        Some(JobControlGuard {
+            job_id: job_id.to_string(),
+            ctrl,
+            controls: self.job_controls.clone(),
+        })
     }
 
     fn parse_scan_job_id(job_id: &str) -> Option<i64> {

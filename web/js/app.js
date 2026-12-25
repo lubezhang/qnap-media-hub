@@ -111,7 +111,22 @@
     });
   }
 
+  let routeCleanups = [];
+
+  function registerRouteCleanup(fn) {
+    if (typeof fn === 'function') routeCleanups.push(fn);
+  }
+
+  function runRouteCleanups() {
+    const list = routeCleanups;
+    routeCleanups = [];
+    for (const fn of list) {
+      try { fn(); } catch { /* ignore */ }
+    }
+  }
+
   async function renderRoute(hash) {
+    runRouteCleanups();
     $('#toast')?.classList.add('hidden');
     const root = $('#main-content');
     currentHash = hash || '#!/home';
@@ -222,6 +237,17 @@
   }
 
   function logout() {
+    window.QnapPlayer?.close?.();
+    runRouteCleanups();
+    if (activityPollTimer) { clearInterval(activityPollTimer); activityPollTimer = null; }
+    clearTimeout(liveRefreshRetryTimer);
+    liveRefreshRetryTimer = null;
+    liveRefreshHandler = null;
+    liveJobsMap.clear();
+    state.logListeners = [];
+    state.alertListeners = [];
+    state.jobListeners = [];
+    state.sessionListeners = [];
     state.token = '';
     state.user = null;
     localStorage.removeItem(TOKEN_KEY);
@@ -1191,6 +1217,7 @@
   window.QnapApp = {
     navigate,
     logout,
+    registerRouteCleanup,
     refreshSidebar: renderSidebar,
     reloadCurrent: () => renderRoute(currentHash),
     setLiveRefreshHandler,

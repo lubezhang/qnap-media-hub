@@ -562,6 +562,22 @@ async fn send_with_safe_redirects(
         if !matches!(next_parsed.scheme(), "http" | "https") {
             return Ok(resp);
         }
+        // 若初始 URL 为公网地址，绝不允许跨域重定向至私网/回环（防止 302 SSRF 绕过）；
+        // 若用户显式配置了本地/私网镜像（如测试 mock），仍保留剥离鉴权头后的重定向兼容
+        let initial_is_public =
+            crate::core::net_guard::validate_outbound_url(initial_url, false).is_ok();
+        if initial_is_public
+            && !is_same_origin(&base_parsed, &next_parsed)
+            && crate::core::net_guard::validate_outbound_url_async(next_parsed.as_str(), false)
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                target = %next_parsed,
+                "已拦截跨源重定向至受限/内网地址"
+            );
+            return Ok(resp);
+        }
         if !is_same_origin(&base_parsed, &next_parsed) {
             let to_remove: Vec<reqwest::header::HeaderName> = headers
                 .keys()
@@ -1102,9 +1118,7 @@ impl PlexAgentClient {
         if let Some(f) = plex_runtime().get_cached_features(&self.base_url) {
             return Ok(f);
         }
-        if let Err(msg) = plex_runtime().check_cooldown(&self.base_url) {
-            return Err(msg);
-        }
+        plex_runtime().check_cooldown(&self.base_url)?;
         match self.discover().await {
             Ok(f) => Ok(f),
             Err(e) => {
@@ -1850,10 +1864,10 @@ impl PlexAgentClient {
                         }
                         return (idx, None);
                     }
-                    let Ok(bytes) = resp.bytes().await else {
+                    let Ok(bytes) = crate::core::net_guard::read_response_bytes_limited(resp, 8 * 1024 * 1024).await else {
                         return (idx, None);
                     };
-                    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+                    if bytes.is_empty() {
                         return (idx, None);
                     }
                     let ext = detect_image_ext(&bytes);
@@ -1928,8 +1942,10 @@ impl PlexAgentClient {
             }
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+        let bytes = crate::core::net_guard::read_response_bytes_limited(resp, 16 * 1024 * 1024)
+            .await
+            .ok()?;
+        if bytes.is_empty() {
             return None;
         }
         let ext = detect_image_ext(&bytes);
@@ -1960,11 +1976,7 @@ fn val_as_string(v: &Value) -> Option<String> {
         (!t.is_empty()).then(|| t.to_string())
     } else if let Some(n) = v.as_i64() {
         Some(n.to_string())
-    } else if let Some(n) = v.as_u64() {
-        Some(n.to_string())
-    } else {
-        None
-    }
+    } else { v.as_u64().map(|n| n.to_string()) }
 }
 
 pub fn parse_media_provider_features(root: &Value) -> DiscoveredFeatures {
@@ -2313,7 +2325,9 @@ fn collect_people(meta: &Value, field: &str, person_type: &str, max_items: usize
     out
 }
 
-fn extract_artwork(meta: &Value, localized_artwork: bool, lang: &str) -> (Option<String>, Option<String>, Option<String>, Vec<String>, Vec<String>) {
+type ExtractedArtwork = (Option<String>, Option<String>, Option<String>, Vec<String>, Vec<String>);
+
+fn extract_artwork(meta: &Value, localized_artwork: bool, lang: &str) -> ExtractedArtwork {
     let lang_short = lang.split('-').next().unwrap_or(lang).to_ascii_lowercase();
     let mut posters: Vec<(i32, String)> = Vec::new();
     let mut backdrops: Vec<String> = Vec::new();
@@ -2337,9 +2351,11 @@ fn extract_artwork(meta: &Value, localized_artwork: bool, lang: &str) -> (Option
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    let priority = if localized_artwork && !ilang.is_empty() && ilang.starts_with(&lang_short) {
-                        0
-                    } else if !localized_artwork && ilang.is_empty() {
+                    let priority = if (localized_artwork
+                        && !ilang.is_empty()
+                        && ilang.starts_with(&lang_short))
+                        || (!localized_artwork && ilang.is_empty())
+                    {
                         0
                     } else if ilang.is_empty() {
                         1
@@ -2695,10 +2711,12 @@ mod tests {
 
     #[test]
     fn requires_token_for_official_host_only() {
-        let mut s = AppSettings::default();
-        s.plex_metadata_enabled = true;
-        s.plex_metadata_url = DEFAULT_PLEX_METADATA_URL.to_string();
-        s.plex_metadata_token = String::new();
+        let mut s = AppSettings {
+            plex_metadata_enabled: true,
+            plex_metadata_url: DEFAULT_PLEX_METADATA_URL.to_string(),
+            plex_metadata_token: String::new(),
+            ..Default::default()
+        };
         assert!(PlexAgentClient::from_settings(&s, None, None, "cid").is_none());
 
         s.plex_metadata_token = "user-own-token".to_string();

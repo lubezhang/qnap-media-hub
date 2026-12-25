@@ -6,7 +6,8 @@ pub mod plex;
 pub mod stream;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -27,6 +28,54 @@ use crate::core::updater::UpdaterManager;
 use crate::core::watcher::LibraryWatcher;
 use crate::db::{Database, UserRecord};
 
+/// 轻量内存登录失败滑动窗口限流器（10 分钟窗口连续失败 >= 15 次暂拒）。
+#[derive(Clone, Default)]
+pub struct LoginRateLimiter {
+    inner: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+}
+
+impl LoginRateLimiter {
+    const WINDOW: Duration = Duration::from_secs(600);
+    const MAX_FAILURES: u32 = 15;
+
+    pub fn is_blocked(&self, key: &str) -> bool {
+        let Ok(mut map) = self.inner.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if let Some((cnt, first_at)) = map.get(key).copied() {
+            if now.duration_since(first_at) >= Self::WINDOW {
+                map.remove(key);
+                return false;
+            }
+            return cnt >= Self::MAX_FAILURES;
+        }
+        false
+    }
+
+    pub fn record_failure(&self, key: &str) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if map.len() > 2048 {
+            map.retain(|_, (_, first_at)| now.duration_since(*first_at) < Self::WINDOW);
+        }
+        let entry = map.entry(key.to_ascii_lowercase()).or_insert((0, now));
+        if now.duration_since(entry.1) >= Self::WINDOW {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+
+    pub fn reset(&self, key: &str) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.remove(&key.to_ascii_lowercase());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
@@ -42,6 +91,7 @@ pub struct AppState {
     pub subtitle_batch: SubtitleBatchManager,
     pub subtitle_pack_cache: SubtitlePackCache,
     pub updater: UpdaterManager,
+    pub login_limiter: LoginRateLimiter,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -81,6 +131,7 @@ impl AppState {
             subtitle_batch: SubtitleBatchManager::new(),
             subtitle_pack_cache: SubtitlePackCache::new(),
             updater: UpdaterManager::new(),
+            login_limiter: LoginRateLimiter::default(),
             started_at: chrono::Utc::now(),
         }
     }

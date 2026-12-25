@@ -272,7 +272,8 @@ fn plex_router() -> Router<AppState> {
         .route("/library/parts/{part_id}", put(plex::routes::part_set_streams))
         .route(
             "/library/parts/{part_id}/subtitles",
-            post(plex::routes::part_upload_subtitle),
+            post(plex::routes::part_upload_subtitle)
+                .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .route("/system/agents", get(plex::routes::system_agents))
         .route(
@@ -564,7 +565,8 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route(
             "/api/admin/media/{id}/artwork/upload",
-            post(admin_media::upload_artwork),
+            post(admin_media::upload_artwork)
+                .layer(axum::extract::DefaultBodyLimit::max(15 * 1024 * 1024)),
         )
         .route(
             "/api/admin/media/{id}/artwork/candidates",
@@ -588,7 +590,8 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route(
             "/api/admin/media/{id}/files/{file_id}/subtitles/upload",
-            post(admin_media::upload_subtitle),
+            post(admin_media::upload_subtitle)
+                .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .route(
             "/api/admin/media/{id}/files/{file_id}/subtitles/rescan",
@@ -687,7 +690,38 @@ pub fn build_app(state: AppState) -> Router {
             head(web::favicon_ico).get(web::favicon_ico),
         )
         .layer(middleware::from_fn(access_log_middleware))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            CorsLayer::new()
+                .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _req| {
+                    let Ok(s) = origin.to_str() else {
+                        return false;
+                    };
+                    let stripped = s
+                        .strip_prefix("http://")
+                        .or_else(|| s.strip_prefix("https://"))
+                        .unwrap_or("");
+                    let host = stripped.split('/').next().unwrap_or("");
+                    let host = host.split(':').next().unwrap_or("");
+                    let host_lower = host.to_ascii_lowercase();
+                    if host_lower == "localhost" || host_lower.ends_with(".local") {
+                        return true;
+                    }
+                    if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+                        return crate::core::net_guard::is_forbidden_outbound_ip(ip);
+                    }
+                    false
+                }))
+                .allow_methods(tower_http::cors::Any)
+                .allow_headers(tower_http::cors::Any),
+        )
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &http::Request<_>| {
+                tracing::info_span!(
+                    "http",
+                    method = %req.method(),
+                    path = %req.uri().path()
+                )
+            }),
+        )
         .with_state(state)
 }

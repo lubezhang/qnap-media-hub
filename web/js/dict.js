@@ -141,13 +141,6 @@
       { value: 'pending', label: '待探测' },
       { value: 'failed', label: '探测失败', badge: 'err' },
     ],
-    webhook_events: [
-      { value: 'media.play', label: '开始播放' },
-      { value: 'media.pause', label: '暂停播放' },
-      { value: 'media.stop', label: '停止播放' },
-      { value: 'media.scrobble', label: '自动已看' },
-      { value: 'library.new', label: '媒体库更新' },
-    ],
     log_levels: [
       { value: 'TRACE', label: '全部 (TRACE+)', rank: 0 },
       { value: 'DEBUG', label: 'DEBUG+', rank: 1 },

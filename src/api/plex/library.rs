@@ -39,7 +39,7 @@ pub async fn server_root(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let mc = media_container(2)
-        .str("friendlyName", &state.effective_server_name())
+        .str("friendlyName", state.effective_server_name())
         .str("machineIdentifier", &state.config.server_id)
         .str("version", SERVER_VERSION)
         .str("platform", "Linux")
@@ -524,6 +524,9 @@ pub async fn playlist_add_item(
             })
         });
     if let Some(iid) = item_id {
+        if !acl::can_access_item(&state.db, &user, &iid).unwrap_or(false) {
+            return json_error(StatusCode::FORBIDDEN, "无权添加该媒体条目");
+        }
         let _ = state.db.add_playlist_items(&id, &[iid]);
     }
     respond(media_container(1).child(playlist_node(&state.db.get_playlist(&id).ok().flatten().unwrap_or(pl))), &headers, &query)
@@ -594,32 +597,56 @@ pub async fn library_part_file(
 
 // ---------- Photo Transcode (Local image resize with cache, pure Rust) ----------
 
+fn snap_thumb_dim(raw: u32) -> u32 {
+    const BUCKETS: &[u32] = &[120, 240, 320, 480, 640, 960, 1280, 1920];
+    let clamped = raw.clamp(32, 1920);
+    *BUCKETS
+        .iter()
+        .find(|&&b| b >= clamped)
+        .unwrap_or(&1920)
+}
+
+fn photo_transcode_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
+}
+
 pub async fn photo_transcode(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
     let Some(url) = query.get("url") else {
         return json_error(StatusCode::BAD_REQUEST, "缺少 url 参数");
     };
-    let width = query
-        .get("width")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(400)
-        .clamp(32, 1920);
-    let height = query
-        .get("height")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(600)
-        .clamp(32, 1920);
+    let width = snap_thumb_dim(
+        query
+            .get("width")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(400),
+    );
+    let height = snap_thumb_dim(
+        query
+            .get("height")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(600),
+    );
 
-    // 仅允许映射已知的 `/library/metadata/{id}/thumb|art` 路径，严防路径穿越或 SSRF
+    // 仅允许映射已知的 `/library/metadata/{id}/thumb|art` 路径，严防路径穿越、越权或 SSRF
     let trimmed = url.trim_start_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
     if parts.len() < 4 || parts[0] != "library" || parts[1] != "metadata" {
         return json_error(StatusCode::BAD_REQUEST, "不支持的图片路径");
     }
     let item_id = parts[2];
+    if !acl::can_access_item(&state.db, &user, item_id).unwrap_or(false) {
+        return json_error(StatusCode::FORBIDDEN, "无权访问该图片");
+    }
     let img_kind = parts[3];
     let src_path = resolve_local_image_path(&state, item_id, img_kind);
     let Some(src_path) = src_path else {
@@ -642,6 +669,10 @@ pub async fn photo_transcode(
         .await
         .0;
     }
+
+    let Ok(_permit) = photo_transcode_sem().acquire().await else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "缩略图队列繁忙");
+    };
 
     let raw_bytes = match tokio::fs::read(&src_path).await {
         Ok(b) => b,

@@ -101,6 +101,10 @@ pub fn find_episode_nfo(video_path: &Path) -> Option<PathBuf> {
 }
 
 pub fn parse_nfo_file(path: &Path) -> Option<NfoMetadata> {
+    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+        tracing::warn!(path = %path.display(), "NFO 文件超过 2MB 上限，已跳过");
+        return None;
+    }
     let content = fs::read_to_string(path).ok()?;
     Some(parse_nfo_str(&content))
 }
@@ -201,8 +205,10 @@ pub fn parse_nfo_str(xml: &str) -> NfoMetadata {
                     (_, "premiered") | (_, "releasedate") | (_, "aired")
                         if meta.premiere_date.is_none() =>
                     {
-                        if meta.year.is_none() && text.len() >= 4 {
-                            meta.year = text[..4].parse::<i32>().ok();
+                        if meta.year.is_none() {
+                            if let Some(y) = text.get(..4) {
+                                meta.year = y.parse::<i32>().ok();
+                            }
                         }
                         meta.premiere_date = Some(text);
                     }
@@ -332,7 +338,7 @@ pub fn looks_like_raw_filename_title(title: &str) -> bool {
     if underscores >= 2 && spaces == 0 {
         return true;
     }
-    for tok in lower.split(|c: char| matches!(c, '.' | '_' | '-' | ' ' | '[' | ']' | '(' | ')')) {
+    for tok in lower.split(['.', '_', '-', ' ', '[', ']', '(', ')']) {
         if RELEASE_TAGS.contains(&tok) {
             return true;
         }

@@ -1,8 +1,17 @@
 # 更新日志 (CHANGELOG)
 
-## v1.1.0 (2026-12-22)
+## v1.0.0 (2026-12-25)
 
-### 新增功能
+> **版本口径说明**：与 `Cargo.toml` 及 `.github/qpkg/qpkg.cfg` 统一为 `1.0.0` 系列（后续由 GitHub Actions `next-version.py` 基于 Conventional Commits 自动递增）。架构定案为 **纯 Direct Play 零转码**，已移除服务端 `ffmpeg` 转码。
+
+### 安全、稳定性与架构加固（全面 Review 修复）
+- 【Schema v8 & 并发底座】FTS5 触发器改用 `media_items.rowid` $O(\log N)$ 定位更新，消除大库导入 $O(N^2)$ 退化；补齐 `playback_history(started_at)`、`playlist_items(item_id)`、`access_tokens(user_id, last_used_at)` 索引；鉴权 `get_user_by_token` 改走只读连接池 + 5 分钟节流 `try_lock` 更新 `last_used_at`；`ReadPool` 改为 `VecDeque + Condvar` 无队头阻塞；开启 `journal_size_limit = 64MB` 与 `wal_autocheckpoint = 1000`；多表写（`save_settings`、`replace_streams_and_subs`、`prune_stale_files`、`empty_trash`、`split/merge/dedup`、`mark_item_tree_played`）全部事务化。
+- 【安全加固】新增 `src/core/net_guard.rs` 统一 SSRF 防护与流式响应限长；修复 `upload_subtitle` `language` 路径穿越与 fail-open、跨条目 `file_id` IDOR、批量 `add_playlist` 越权、跨用户播放历史与 WS 事件过滤、`/photo/:/transcode` 鉴权限流；Webhook 管理 API 收紧为管理员专用（前端 UI 已下线）；Token 改为 SHA-256 哈希落库并在改密/降权时吊销旧令牌；新增三协议统一登录失败限流；移除默认明文密码日志并升级全量循环脱敏与独立日志写盘线程；`subtitle_pack.rs` 实现全仓零 `unsafe`；新增 `CSP` / `X-Frame-Options` / `Referrer-Policy` / `nosniff` 并收紧 CORS。
+- 【崩溃/死锁/状态机修复】修复 `split_apart` 条目重扫后被错误重新合并的回归；修复 `JobControl::wait_if_paused()` `Notify` 丢唤醒死锁；修复 4 处 UTF-8 字节切片与 `Instant` 减法 Panic；`ffprobe` 增加 `.kill_on_drop(true)`、`-i` 与 4MB 输出上限；修复定期/全库元数据刷新误永久锁定 `metadata_locked`；自更新器强制要求 `SHA256SUMS.txt`、限制 128MB 下载体积、`apply-update.sh` 显式导出 `TMPDIR` 并支持二进制失败自动回滚。
+- 【前端、打包与 CI】修复 WS 鉴权失效死循环重连、`logout()` 资源清理、播放器事件与字幕轨道绑定、路由卸载监听器清理与大库分页；QPKG 启停脚本替换 `ps -ef` 列错位并二次校验 PID；CI 启用全量 `cargo test --locked` 与 `cargo clippy --all-targets -- -D warnings`，拆分最小权限发布 job 并锁定 `QDK` commit SHA；新增 `tests/security_e2e.rs`。
+
+### 历史里程碑（2026-12-22 ~ 2026-12-24）
+- 【批量中文字幕与作业控制】支持剧集/季批量中文字幕检索与 ZIP 字幕包匹配（Schema v5–v7）、后台任务暂停/恢复/停止、手动上传 `.qpkg` 升级与自动重载、Plex 默认元数据代理刮削、GitHub Actions ARM64 `musl` 自动构建与发布；移除 Webhooks 前端页面。
 - 【Plex Web 全量管理工作台复刻】重构 `web/` 为模块化零构建深色工作台（顶栏全局实时搜索 + 实时活动指示器 + 设置齿轮 + 用户菜单），完整实现 `账户` / `Web 端` / `状态(Status)` / `设置(Settings)` / `管理(Manage)` 五段式侧边栏与 Hash 路由（`/web` 可直达）。
 - 【Schema v4 无损迁移】新增 `webhooks`、`alerts_log`、`user_preferences` 表及 `media_items`（`trashed_at`/`tagline`/`content_rating`）、`libraries`（`language`/`auto_collections`/`hidden_from_home`）、`access_tokens.token_id` 增量列。
 - 【媒体库类型与高级管理】新增 `other`（其他视频/家庭视频）媒体库类型、多目录挂载、扫描自定义忽略规则追加、回收站软删除（`auto_empty_trash`）、刷新元数据、批量轨道分析、清空回收站、全字段元数据编辑/锁定、取消匹配、自定义海报/背景图 URL 与技术信息弹窗（Get Info）。

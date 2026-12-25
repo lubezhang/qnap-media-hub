@@ -47,6 +47,35 @@ impl Database {
     ) -> Result<UserItemDataRecord, String> {
         let now = now_iso();
         let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        // 防乱序心跳污染 & 防片尾 60 秒内重复 stopped 重复累加 play_count
+        let now_dt = chrono::Utc::now();
+        let existing: Option<(i64, i32, String)> = conn
+            .query_row(
+                "SELECT position_ticks, played, updated_at FROM user_item_data WHERE user_id = ?1 AND item_id = ?2",
+                params![user_id, item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((cur_pos, cur_played, ref cur_upd)) = existing {
+            if let Ok(prev_dt) = chrono::DateTime::parse_from_rfc3339(cur_upd) {
+                let elapsed = now_dt.signed_duration_since(prev_dt.with_timezone(&chrono::Utc)).num_seconds();
+                if !mark_played && cur_played == 1 && cur_pos == 0 && (0..=3).contains(&elapsed) {
+                    drop(conn);
+                    return self.get_user_item_data(user_id, item_id);
+                }
+                if mark_played && cur_played == 1 && (0..=60).contains(&elapsed) {
+                    // 60s 内已标记已看，不重复自增 play_count
+                    conn.execute(
+                        "UPDATE user_item_data SET position_ticks = 0, last_played_at = ?1, updated_at = ?1 WHERE user_id = ?2 AND item_id = ?3",
+                        params![now, user_id, item_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    drop(conn);
+                    return self.get_user_item_data(user_id, item_id);
+                }
+            }
+        }
         let pos = if mark_played { 0 } else { position_ticks.max(0) };
         conn.execute(
             "INSERT INTO user_item_data (user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
@@ -350,6 +379,7 @@ impl Database {
     pub fn list_item_playback_history(
         &self,
         item_id: &str,
+        user_id_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<PlaybackHistoryRecord>, String> {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
@@ -361,13 +391,16 @@ impl Database {
                  FROM playback_history h
                  LEFT JOIN users u ON u.id = h.user_id
                  LEFT JOIN media_items m ON m.id = h.item_id
-                 WHERE h.item_id = ?1
-                    OR h.item_id IN (SELECT id FROM media_items WHERE series_id = ?1 OR parent_id = ?1)
-                 ORDER BY h.id DESC LIMIT ?2",
+                 WHERE (h.item_id = ?1
+                    OR h.item_id IN (SELECT id FROM media_items WHERE series_id = ?1 OR parent_id = ?1))
+                   AND (?2 IS NULL OR h.user_id = ?2)
+                 ORDER BY h.id DESC LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![item_id, limit.clamp(1, 100) as i64], |r| {
+            .query_map(
+                params![item_id, user_id_filter, limit.clamp(1, 100) as i64],
+                |r| {
                 Ok(PlaybackHistoryRecord {
                     id: r.get(0)?,
                     user_id: r.get(1)?,

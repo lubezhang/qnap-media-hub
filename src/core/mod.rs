@@ -2,6 +2,7 @@ pub mod dict;
 pub mod events;
 pub mod gdm;
 pub mod log_capture;
+pub mod net_guard;
 pub mod nfo;
 pub mod parser;
 pub mod plex_agent;

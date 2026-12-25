@@ -246,6 +246,10 @@ def compute_metadata(
         if not m:
             raise SystemExit(f"Invalid override version: {ov!r}")
         qpkg_ver = m.group(1)
+        if len(qpkg_ver.encode("ascii", errors="replace")) > 10:
+            raise SystemExit(
+                f"Override version {qpkg_ver!r} exceeds QDK2 10-byte tail metadata slot"
+            )
         release_tag = f"v{qpkg_ver}"
         prev = find_previous_semver_tag(cwd, exclude_tag=release_tag)
         prev_tag = prev[0] if prev else ""

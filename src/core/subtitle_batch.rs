@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -231,6 +231,7 @@ pub fn collect_targets_for_item(
 struct JobEntry {
     snapshot: SubtitleBatchJobSnapshot,
     cancelled: Arc<AtomicBool>,
+    control: Arc<crate::core::events::JobControl>,
 }
 
 #[derive(Clone, Default)]
@@ -253,7 +254,10 @@ impl SubtitleBatchManager {
     pub fn find_running_for_item(&self, item_id: &str) -> Option<SubtitleBatchJobSnapshot> {
         let map = self.inner.lock().ok()?;
         map.iter()
-            .find(|e| e.snapshot.target_item_id == item_id && e.snapshot.status == "running")
+            .find(|e| {
+                e.snapshot.target_item_id == item_id
+                    && matches!(e.snapshot.status.as_str(), "running" | "paused")
+            })
             .map(|e| e.snapshot.clone())
     }
 
@@ -261,7 +265,8 @@ impl SubtitleBatchManager {
         let mut map = self.inner.lock().ok()?;
         let entry = map.iter_mut().find(|e| e.snapshot.job_id == job_id)?;
         entry.cancelled.store(true, Ordering::SeqCst);
-        if entry.snapshot.status == "running" {
+        entry.control.stop();
+        if matches!(entry.snapshot.status.as_str(), "running" | "paused") {
             entry.snapshot.detail = Some("正在取消任务…".to_string());
         }
         Some(entry.snapshot.clone())
@@ -297,6 +302,8 @@ impl SubtitleBatchManager {
 
         let job_id = format!("sub-{}", Uuid::new_v4().simple());
         let cancelled = Arc::new(AtomicBool::new(false));
+        let ctrl_guard = events.register_job_control(&job_id);
+        let control = ctrl_guard.control();
         let snapshot = SubtitleBatchJobSnapshot {
             job_id: job_id.clone(),
             target_item_id: target_item.id.clone(),
@@ -324,9 +331,13 @@ impl SubtitleBatchManager {
             list.push(JobEntry {
                 snapshot: snapshot.clone(),
                 cancelled: cancelled.clone(),
+                control,
             });
             if list.len() > MAX_JOB_HISTORY {
-                if let Some(pos) = list.iter().position(|e| e.snapshot.status != "running") {
+                if let Some(pos) = list
+                    .iter()
+                    .position(|e| !matches!(e.snapshot.status.as_str(), "running" | "paused"))
+                {
                     list.remove(pos);
                 }
             }
@@ -360,6 +371,7 @@ impl SubtitleBatchManager {
                 targets,
                 options,
                 cancelled,
+                ctrl_guard,
                 lib_id,
                 t_title,
                 t_type,
@@ -391,11 +403,11 @@ async fn run_batch_job(
     targets: Vec<SubtitleTargetFile>,
     options: BatchSubtitleOptions,
     cancelled: Arc<AtomicBool>,
+    ctrl_guard: crate::core::events::JobControlGuard,
     library_id: String,
     target_title: String,
     target_type: String,
 ) {
-    let ctrl_guard = events.register_job_control(&job_id);
     let settings = db.get_settings().unwrap_or_default();
     let target_lang = normalize_subtitle_lang(&options.language);
     let total = targets.len();
@@ -848,11 +860,10 @@ async fn run_batch_job(
                             }
                         }
                         Err(e) => {
-                            if best.provider == "opensubtitles" && (e.contains("429") || e.contains("406")) {
-                                if skip_providers.insert("opensubtitles".to_string()) {
+                            if best.provider == "opensubtitles" && (e.contains("429") || e.contains("406"))
+                                && skip_providers.insert("opensubtitles".to_string()) {
                                     notes.push("OpenSubtitles 每日下载配额已耗尽，本轮后续剧集已跳过".to_string());
                                 }
-                            }
                             failed += 1;
                             outcomes.push(EpisodeSubtitleOutcome {
                                 item_id: t.item_id.clone(),
@@ -923,7 +934,6 @@ async fn run_batch_job(
     let summary = format!(
         "{target_title} · 成功 {downloaded}，跳过 {skipped}，未命中 {not_found}，失败 {failed}"
     );
-    let _final_map: HashMap<&str, ()> = HashMap::new();
     mgr.update_job(&job_id, |s| {
         s.status = final_status.to_string();
         s.processed = total;

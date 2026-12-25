@@ -176,8 +176,7 @@ impl PublicMetadataClient {
                     if let Some(t) = stmt.pointer("/mainsnak/datavalue/value/time").and_then(Value::as_str) {
                         // 形如 "+2019-07-26T00:00:00Z"
                         let cleaned = t.trim_start_matches('+');
-                        if cleaned.len() >= 10 {
-                            let d = &cleaned[..10];
+                        if let Some(d) = cleaned.get(..10) {
                             if !d.ends_with("-00-00") && !d.ends_with("-00") {
                                 dates.push(d.to_string());
                             }

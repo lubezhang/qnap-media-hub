@@ -172,7 +172,13 @@ pub async fn refresh_library_metadata(
     let plex_opt = PlexAgentClient::from_settings(&settings, lib_opt.as_ref(), None, &machine_id);
 
     let job_id = format!("refresh-{library_id}");
-    let ctrl_guard = events.map(|ev| ev.register_job_control(&job_id));
+    let ctrl_guard = match events {
+        Some(ev) => match ev.try_register_job_control(&job_id) {
+            Some(g) => Some(g),
+            None => return Err("该媒体库正在刷新元数据，请稍后再试".to_string()),
+        },
+        None => None,
+    };
     let mut stopped = false;
 
     for (idx, item) in targets.iter().enumerate() {
@@ -220,7 +226,7 @@ pub async fn refresh_library_metadata(
             }
         }
         let ok = if let Some(ref_id) = ref_id_opt {
-            rematch_item_by_tmdb(db, paths, &item.id, ref_id)
+            rematch_item_by_tmdb(db, paths, &item.id, ref_id, false)
                 .await
                 .is_ok()
         } else {
@@ -344,7 +350,7 @@ pub async fn refresh_all_libraries_periodic(
                 }
             }
         }
-        if rematch_item_by_tmdb(db, paths, &item.id, ref_id).await.is_ok() {
+        if rematch_item_by_tmdb(db, paths, &item.id, ref_id, false).await.is_ok() {
             refreshed += 1;
         }
         if let Some(ev) = events {
@@ -401,7 +407,13 @@ pub async fn analyze_library(
     let total = targets.len() as i64;
     let mut probed = 0usize;
     let job_id = format!("analyze-{library_id}");
-    let ctrl_guard = events.map(|ev| ev.register_job_control(&job_id));
+    let ctrl_guard = match events {
+        Some(ev) => match ev.try_register_job_control(&job_id) {
+            Some(g) => Some(g),
+            None => return Err("该媒体库正在重新分析媒体轨道，请稍后再试".to_string()),
+        },
+        None => None,
+    };
     let mut stopped = false;
     for (idx, item) in targets.iter().enumerate() {
         if let Some(ref g) = ctrl_guard {
@@ -470,6 +482,7 @@ pub async fn rematch_item_by_tmdb(
     paths: &AppPaths,
     item_id: &str,
     tmdb_id: &str,
+    lock_metadata: bool,
 ) -> Result<MediaItemRecord, String> {
     let mut item = db
         .get_media_item(item_id)?
@@ -588,7 +601,9 @@ pub async fn rematch_item_by_tmdb(
     item.studios = tm.studios;
     item.people = tm.people;
     item.image_paths = imgs;
-    item.metadata_locked = true;
+    if lock_metadata {
+        item.metadata_locked = true;
+    }
     db.force_update_metadata(&item)?;
 
     // 若重新绑定电影且含合集，自动更新合集归属
@@ -1303,7 +1318,7 @@ mod tests {
                 Some("2026-11-20"),
             ),
         ];
-        let picked_recent = select_butler_refresh_targets(recent_slice.drain(..).collect(), now, 100, 100);
+        let picked_recent = select_butler_refresh_targets(std::mem::take(&mut recent_slice), now, 100, 100);
         assert_eq!(picked_recent.len(), 1);
         assert_eq!(picked_recent[0].id, "recent_stale");
 

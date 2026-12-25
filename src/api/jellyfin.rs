@@ -776,13 +776,25 @@ pub async fn authenticate_by_name(
     Query(query): Query<HashMap<String, String>>,
     Json(req): Json<AuthByNameReq>,
 ) -> Response {
-    let user = match state.db.get_user_by_username(req.username.trim()) {
+    let uname = req.username.trim();
+    if state.login_limiter.is_blocked(uname) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "登录失败次数过多，请 10 分钟后再试",
+        );
+    }
+    let user = match state.db.get_user_by_username(uname) {
         Ok(Some(u)) => u,
-        _ => return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误"),
+        _ => {
+            state.login_limiter.record_failure(uname);
+            return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误");
+        }
     };
     if !auth::verify_password(&req.pw, &user.password_hash) {
+        state.login_limiter.record_failure(uname);
         return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误");
     }
+    state.login_limiter.reset(uname);
     let client_info = auth::extract_client_auth(&headers, &query);
     let token = match state.db.create_token(
         &user.id,
@@ -841,6 +853,9 @@ pub async fn get_user_by_id(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if !authed.is_admin && authed.id != user_id {
+        return json_error(StatusCode::FORBIDDEN, "无权访问其他用户信息");
+    }
     let target = state
         .db
         .get_user_by_id(&user_id)
@@ -1711,7 +1726,13 @@ pub async fn create_playlist(
         }
     }
     if !ids.is_empty() {
-        let _ = state.db.add_playlist_items(&pl.id, &ids);
+        let allowed_ids: Vec<String> = ids
+            .into_iter()
+            .filter(|iid| acl::can_access_item(&state.db, &user, iid).unwrap_or(false))
+            .collect();
+        if !allowed_ids.is_empty() {
+            let _ = state.db.add_playlist_items(&pl.id, &allowed_ids);
+        }
     }
     Json(json!({ "Id": pl.id })).into_response()
 }
@@ -1778,8 +1799,14 @@ pub async fn add_playlist_items(
         })
         .unwrap_or_default();
     if !ids.is_empty() {
-        if let Err(e) = state.db.add_playlist_items(&playlist_id, &ids) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        let allowed_ids: Vec<String> = ids
+            .into_iter()
+            .filter(|iid| acl::can_access_item(&state.db, &user, iid).unwrap_or(false))
+            .collect();
+        if !allowed_ids.is_empty() {
+            if let Err(e) = state.db.add_playlist_items(&playlist_id, &allowed_ids) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+            }
         }
     }
     StatusCode::NO_CONTENT.into_response()
@@ -1894,10 +1921,15 @@ pub async fn get_items_filters(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = require_user(&state, &headers, &query) {
-        return r;
-    }
-    let genres = state.db.list_genres().unwrap_or_default();
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let allowed = acl::visible_library_ids(&state.db, &user).unwrap_or(None);
+    let genres = state
+        .db
+        .list_genres_for_libs(allowed.as_deref())
+        .unwrap_or_default();
     Json(json!({
         "Genres": genres,
         "Tags": [],

@@ -32,6 +32,9 @@ fn re_ep_directive() -> &'static Regex {
 
 impl PlexMatchHints {
     pub fn load_file(path: &Path) -> Option<Self> {
+        if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+            return None;
+        }
         let content = fs::read_to_string(path).ok()?;
         Some(Self::parse_str(&content))
     }

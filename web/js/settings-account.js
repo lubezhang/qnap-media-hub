@@ -174,7 +174,8 @@
     root.querySelectorAll('[data-save-p]').forEach((b) => {
       b.onclick = async () => {
         const uid = b.dataset.saveP;
-        const ids = Array.from(root.querySelectorAll(`input[data-perm-u="${uid}"]:checked`)).map((x) => x.value);
+        const safeUid = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(uid) : uid.replace(/"/g, '\\"');
+        const ids = Array.from(root.querySelectorAll(`input[data-perm-u="${safeUid}"]:checked`)).map((x) => x.value);
         await api(`/api/admin/users/${encodeURIComponent(uid)}/permissions`, { method: 'PUT', body: JSON.stringify({ library_ids: ids }) });
         toast('已更新权限');
       };

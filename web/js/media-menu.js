@@ -23,6 +23,7 @@
     if (activeMenuEl) {
       activeMenuEl.remove();
       activeMenuEl = null;
+      document.removeEventListener('scroll', closeContextMenu, true);
     }
   }
 
@@ -32,9 +33,9 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeContextMenu();
   });
-  document.addEventListener('scroll', closeContextMenu, true);
 
   function positionMenu(menu, x, y) {
+    document.addEventListener('scroll', closeContextMenu, true);
     document.body.appendChild(menu);
     const mw = menu.offsetWidth || 220;
     const mh = menu.offsetHeight || 280;
@@ -257,7 +258,9 @@
         fid = d.files?.[0]?.id;
       }
       if (!fid) return toast('无关联媒体文件', false);
-      const url = `/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(fid)}/download?api_key=${encodeURIComponent(state.token)}`;
+      const url = `/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(fid)}/download`;
+      const fname = forcedFile?.path?.split('/').pop() || 'media-file';
+      await window.QI.downloadFile(url, fname);
       window.open(url, '_blank');
     } catch (e) { toast(e.message, false); }
   }
@@ -754,9 +757,12 @@
         const file = fileInp.files?.[0];
         if (!file) return;
         try {
-          const resp = await fetch(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/upload?image_type=${kind}&api_key=${encodeURIComponent(state.token)}`, {
-            method: 'POST', body: file,
+          const resp = await fetch(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/upload?image_type=${kind}`, {
+            method: 'POST',
+            headers: state.token ? { 'X-Emby-Token': state.token } : {},
+            body: file,
           });
+          if (resp.status === 401) { window.QnapApp?.logout?.(); throw new Error('登录已过期'); }
           if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || '上传失败');
           toast('图片已上传并应用');
           prev.style.visibility = 'visible';
@@ -911,7 +917,7 @@
                 <td>
                   <div class="inline-controls">
                     <button type="button" class="btn small" data-sub-use="${s.sub_index}" title="设为当前播放选中">选中</button>
-                    <a class="btn small" href="/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/${s.sub_index}/download?api_key=${encodeURIComponent(state.token)}" target="_blank">${icon('download', 'sm')}</a>
+                    <button type="button" class="btn small" data-sub-dl="${s.sub_index}" data-sub-name="${escapeHtml(s.path.split('/').pop() || 'subtitle.srt')}" title="下载字幕">${icon('download', 'sm')}</button>
                     ${isAdmin ? `
                       <button type="button" class="btn small" data-sub-edit="${s.sub_index}">${icon('edit', 'sm')}</button>
                       <button type="button" class="btn danger small" data-sub-del="${s.sub_index}">${icon('trash', 'sm')}</button>
@@ -943,6 +949,13 @@
           renderBody(body);
         };
       }
+      body.querySelectorAll('[data-sub-dl]').forEach((btn) => {
+        btn.onclick = () => {
+          const idx = btn.dataset.subDl;
+          const fname = btn.dataset.subName || 'subtitle.srt';
+          window.QI.downloadFile(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/${encodeURIComponent(idx)}/download`, fname).catch((e) => toast(e.message, false));
+        };
+      });
 
       const doUpload = async (file) => {
         if (!file) return;
@@ -952,12 +965,14 @@
           title: $('#sm-title', body).value.trim(),
           forced: $('#sm-forced', body).checked ? '1' : '0',
           default: $('#sm-default', body).checked ? '1' : '0',
-          api_key: state.token,
         });
         try {
           const resp = await fetch(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(currentFile.id)}/subtitles/upload?${q}`, {
-            method: 'POST', body: file,
+            method: 'POST',
+            headers: state.token ? { 'X-Emby-Token': state.token } : {},
+            body: file,
           });
+          if (resp.status === 401) { window.QnapApp?.logout?.(); throw new Error('登录已过期'); }
           if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || '上传失败');
           toast('字幕上传成功');
           const nd = await fetchDetail(itemId);
@@ -1092,7 +1107,7 @@
             <div class="small" style="word-break:break-all;margin-top:4px"><code>${escapeHtml(f.path)}</code></div>
           </div>
           <div class="inline-controls">
-            <a class="btn small" href="/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(f.id)}/download?api_key=${encodeURIComponent(state.token)}" target="_blank">${icon('download', 'sm')} 下载</a>
+            <button type="button" class="btn small" data-info-dl="${escapeHtml(f.id)}" data-info-name="${escapeHtml(f.path.split('/').pop() || 'media-file')}">${icon('download', 'sm')} 下载</button>
             ${isAdmin ? `<button type="button" class="btn danger small" data-del-ver="${escapeHtml(f.id)}">${icon('trash', 'sm')} 移除版本</button>` : ''}
           </div>
         </div>
@@ -1145,6 +1160,13 @@
       </div>`, { size: 'large-modal' });
     $('#mi-close', body).onclick = closeModal;
     $('#mi-view-xml', body).onclick = () => openXmlModal(itemId, d.item.title);
+    body.querySelectorAll('[data-info-dl]').forEach((b) => {
+      b.onclick = () => {
+        const fid = b.dataset.infoDl;
+        const fname = b.dataset.infoName || 'media-file';
+        window.QI.downloadFile(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(fid)}/download`, fname).catch((e) => toast(e.message, false));
+      };
+    });
     body.querySelectorAll('[data-del-ver]').forEach((b) => {
       b.onclick = async () => {
         if (!confirm('确认从媒体库移除此版本文件记录？（仅移除数据库记录，不删除磁盘文件）')) return;
@@ -1161,7 +1183,10 @@
 
   async function openXmlModal(itemId, title = '') {
     try {
-      const resp = await fetch(`/api/admin/media/${encodeURIComponent(itemId)}/xml?api_key=${encodeURIComponent(state.token)}`);
+      const resp = await fetch(`/api/admin/media/${encodeURIComponent(itemId)}/xml`, {
+        headers: state.token ? { 'X-Emby-Token': state.token } : {},
+      });
+      if (resp.status === 401) { window.QnapApp?.logout?.(); throw new Error('登录已过期'); }
       if (!resp.ok) throw new Error('获取 XML 失败');
       const xmlText = await resp.text();
       const body = openModal(`查看 XML · ${title}`, `
@@ -1169,7 +1194,7 @@
         <div class="actions" style="justify-content:space-between;margin-top:12px">
           <div class="inline-controls">
             <button type="button" class="btn small" id="xml-copy">${icon('copy', 'sm')} 复制 XML</button>
-            <a class="btn small" href="/library/metadata/${encodeURIComponent(itemId)}?X-Plex-Token=${encodeURIComponent(state.token)}" target="_blank">新标签打开原生端点</a>
+            <a class="btn small" href="/library/metadata/${encodeURIComponent(itemId)}?X-Plex-Token=${encodeURIComponent(state.token)}" target="_blank" rel="noopener noreferrer">新标签打开原生端点</a>
           </div>
           <button type="button" class="btn" id="xml-close">关闭</button>
         </div>`, { size: 'large-modal' });

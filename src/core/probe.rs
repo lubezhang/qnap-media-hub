@@ -124,7 +124,8 @@ impl ProbeManager {
             .await
             .map_err(|_| "获取探测队列信号量失败".to_string())?;
 
-        let fut = Command::new(ffprobe)
+        const MAX_PROBE_STDOUT: u64 = 4 * 1024 * 1024;
+        let mut child = Command::new(ffprobe)
             .arg("-v")
             .arg("quiet")
             .arg("-print_format")
@@ -132,21 +133,52 @@ impl ProbeManager {
             .arg("-show_format")
             .arg("-show_streams")
             .arg("-show_chapters")
+            .arg("-i")
             .arg(path)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output();
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("启动 ffprobe 失败: {e}"))?;
 
-        let output = tokio::time::timeout(Duration::from_secs(30), fut)
-            .await
-            .map_err(|_| "ffprobe 探测超时 (30s)".to_string())?
-            .map_err(|e| format!("执行 ffprobe 失败: {e}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法读取 ffprobe stdout".to_string())?;
 
-        if !output.status.success() {
-            return Err(format!("ffprobe 返回非零状态: {}", output.status));
+        let read_and_wait = async {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            let mut limited = stdout.take(MAX_PROBE_STDOUT + 1);
+            limited
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("读取 ffprobe 输出失败: {e}"))?;
+            if buf.len() as u64 > MAX_PROBE_STDOUT {
+                let _ = child.kill().await;
+                return Err("ffprobe 输出超过 4MB 上限".to_string());
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| format!("等待 ffprobe 退出失败: {e}"))?;
+            Ok((status, buf))
+        };
+
+        let (status, stdout_bytes) = match tokio::time::timeout(Duration::from_secs(30), read_and_wait).await {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("ffprobe 探测超时 (30s)".to_string());
+            }
+        };
+
+        if !status.success() {
+            return Err(format!("ffprobe 返回非零状态: {status}"));
         }
 
-        let raw: FfprobeOutput = serde_json::from_slice(&output.stdout)
+        let raw: FfprobeOutput = serde_json::from_slice(&stdout_bytes)
             .map_err(|e| format!("解析 ffprobe JSON 失败: {e}"))?;
 
         Ok(convert_ffprobe_output(raw))

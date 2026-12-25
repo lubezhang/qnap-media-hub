@@ -36,11 +36,12 @@
     return `/api/stream/subtitles/${encodeURIComponent(itemId)}/${encodeURIComponent(fileId)}/${subIndex}.vtt?${q.toString()}`;
   }
 
-  async function reportState(endpoint, positionTicks) {
+  function reportState(endpoint, positionTicks, { keepalive = false } = {}) {
     if (!activeItem || !activeToken) return;
     try {
-      await fetch(endpoint, {
+      fetch(endpoint, {
         method: 'POST',
+        keepalive,
         headers: {
           'Content-Type': 'application/json',
           'X-Emby-Token': activeToken,
@@ -49,11 +50,15 @@
           ItemId: activeItem.id,
           PositionTicks: Math.max(0, Math.round(positionTicks)),
         }),
-      });
+      }).then((res) => {
+        if (res.status === 401) window.QnapApp?.logout?.();
+      }).catch(() => {});
     } catch {
       // 忽略网络瞬断
     }
   }
+
+  let activeTrackEls = [];
 
   function stopReporting() {
     if (reportTimer) {
@@ -64,13 +69,24 @@
 
   function closePlayer() {
     stopReporting();
-    if (activeVideo && activeItem) {
+    if (activeVideo) {
+      const prevItem = activeItem;
       const posTicks = (activeVideo.currentTime || 0) * TICKS_PER_SEC;
-      reportState('/Sessions/Playing/Stopped', posTicks);
+      // 先解绑事件再移除 src/track，避免关闭瞬间误触发 onerror
+      activeVideo.onerror = null;
+      activeVideo.onloadedmetadata = null;
+      activeVideo.onended = null;
+      activeVideo.onpause = null;
+      activeVideo.onseeked = null;
+      if (prevItem) {
+        reportState('/Sessions/Playing/Stopped', posTicks, { keepalive: true });
+      }
       activeVideo.pause();
+      activeVideo.querySelectorAll('track').forEach((t) => t.remove());
       activeVideo.removeAttribute('src');
       activeVideo.load();
     }
+    activeTrackEls = [];
     const modal = $('#player-modal');
     if (modal) modal.classList.add('hidden');
     activeItem = null;
@@ -81,6 +97,10 @@
   }
 
   function openPlayer({ item, file, startTicks = 0, selectedSubtitleKey = null, token, onClose }) {
+    if (activeItem && activeVideo) {
+      reportState('/Sessions/Playing/Stopped', (activeVideo.currentTime || 0) * TICKS_PER_SEC, { keepalive: true });
+      stopReporting();
+    }
     applySubtitleStyle();
     window.__onPlayerClosed = onClose;
     activeItem = item;
@@ -101,6 +121,7 @@
     errBox.textContent = '';
 
     video.querySelectorAll('track').forEach((t) => t.remove());
+    activeTrackEls = [];
     subSelect.innerHTML = '<option value="-1">关闭字幕</option>';
 
     const subs = (file.subtitles || []).filter((s) => ['srt', 'vtt', 'ass', 'ssa'].includes(String(s.format || '').toLowerCase()));
@@ -116,7 +137,11 @@
       track.src = subtitleVttUrl(item.id, file.id, sub.sub_index, token);
       track.default = false;
       track.dataset.subIdx = String(idx);
+      track.onerror = () => {
+        window.QI?.toast?.(`字幕「${track.label}」加载失败`, false);
+      };
       video.appendChild(track);
+      activeTrackEls.push(track);
 
       const opt = document.createElement('option');
       opt.value = String(idx);
@@ -129,12 +154,16 @@
       }
     });
 
-    subSelect.onchange = () => {
-      const chosen = Number(subSelect.value);
+    const applySubSelection = (chosen) => {
       for (let i = 0; i < video.textTracks.length; i++) {
-        video.textTracks[i].mode = i === chosen ? 'showing' : 'disabled';
+        video.textTracks[i].mode = 'disabled';
+      }
+      if (chosen >= 0 && activeTrackEls[chosen]?.track) {
+        activeTrackEls[chosen].track.mode = 'showing';
       }
     };
+
+    subSelect.onchange = () => applySubSelection(Number(subSelect.value));
 
     if (defaultSubIdx >= 0) {
       subSelect.value = String(defaultSubIdx);
@@ -157,10 +186,20 @@
       if (startSec > 2 && (!video.duration || startSec < video.duration - 5)) {
         try { video.currentTime = startSec; } catch { /* ignore */ }
       }
-      if (defaultSubIdx >= 0 && video.textTracks[defaultSubIdx]) {
-        video.textTracks[defaultSubIdx].mode = 'showing';
-      }
+      if (defaultSubIdx >= 0) applySubSelection(defaultSubIdx);
       video.play().catch(() => {});
+    };
+
+    video.onpause = () => {
+      if (activeItem && !video.ended) {
+        reportState('/Sessions/Playing/Progress', (video.currentTime || 0) * TICKS_PER_SEC);
+      }
+    };
+
+    video.onseeked = () => {
+      if (activeItem) {
+        reportState('/Sessions/Playing/Progress', (video.currentTime || 0) * TICKS_PER_SEC);
+      }
     };
 
     video.onerror = () => {
@@ -191,6 +230,11 @@
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !$('#player-modal').classList.contains('hidden')) {
         closePlayer();
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (activeItem && activeVideo) {
+        reportState('/Sessions/Playing/Stopped', (activeVideo.currentTime || 0) * TICKS_PER_SEC, { keepalive: true });
       }
     });
   });

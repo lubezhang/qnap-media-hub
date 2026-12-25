@@ -17,6 +17,13 @@ use qnap_media_hub::core::probe::{MediaTools, ProbeManager};
 use qnap_media_hub::db::schema::INIT_SQL;
 use qnap_media_hub::db::Database;
 
+fn disable_online_scrapers(db: &Database) {
+    let mut s = db.get_settings().unwrap_or_default();
+    s.plex_metadata_enabled = false;
+    s.enable_public_fallback = false;
+    db.save_settings(&s).unwrap();
+}
+
 async fn collect_bytes(body: Body) -> Vec<u8> {
     let mut out = Vec::new();
     let mut stream = body.into_data_stream();
@@ -47,7 +54,7 @@ async fn send_json(app: &axum::Router, req: Request<Body>) -> (StatusCode, http:
 }
 
 #[test]
-fn schema_v1_migrates_losslessly_to_v4() {
+fn schema_v1_migrates_losslessly_to_v8() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("legacy.db");
 
@@ -69,9 +76,9 @@ fn schema_v1_migrates_losslessly_to_v4() {
         .unwrap();
     }
 
-    // 用新 Database::open() 自动迁移到 v7
+    // 用新 Database::open() 自动迁移到 v8
     let db = Database::open(&db_path).unwrap();
-    assert_eq!(db.schema_version(), 7);
+    assert_eq!(db.schema_version(), 8);
     assert_eq!(db.get_user_by_username("legacy_admin").unwrap().unwrap().id, "u1");
     assert_eq!(db.get_library("lib1").unwrap().unwrap().name, "老电影库");
 
@@ -143,6 +150,7 @@ async fn plex_interop_acl_collections_probe_and_web_flow() {
     let paths = AppPaths::from_data_dir(&data_dir);
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
     let app = build_app(AppState::new(
         Arc::new(AppConfig { port: 8620, ..cfg }),
         Arc::new(paths),
@@ -625,7 +633,9 @@ async fn plex_interop_acl_collections_probe_and_web_flow() {
     assert_eq!(st, StatusCode::OK);
     let devs = devices.as_array().unwrap();
     assert!(devs.iter().all(|d| !d["token_preview"].as_str().unwrap().contains(&extra_token)));
-    let extra_preview = format!("{}...{}", &extra_token[..4], &extra_token[extra_token.len() - 4..]);
+    let hashed_extra = Database::hash_token(&extra_token);
+    let disp_extra = hashed_extra.strip_prefix("sha256:").unwrap_or(&hashed_extra);
+    let extra_preview = format!("{}...{}", &disp_extra[..4], &disp_extra[disp_extra.len() - 4..]);
     let plex_dev_id = devs
         .iter()
         .find(|d| d["protocol"] == "plex" && d["token_preview"].as_str() == Some(extra_preview.as_str()))
@@ -810,6 +820,7 @@ async fn plex_interop_acl_collections_probe_and_web_flow() {
     let paths2 = AppPaths::from_data_dir(tmp2.path().join("data"));
     let cfg2 = paths2.load_or_create_config().unwrap();
     let db2 = Database::open(&paths2.db_path).unwrap();
+    disable_online_scrapers(&db2);
     let app_no_probe = build_app(AppState::with_probe(
         Arc::new(cfg2),
         Arc::new(paths2),

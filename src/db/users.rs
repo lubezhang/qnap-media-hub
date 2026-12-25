@@ -107,9 +107,9 @@ impl Database {
         user_id: &str,
         library_ids: &[String],
     ) -> Result<(), String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
         let tx = conn
-            .unchecked_transaction()
+            .transaction()
             .map_err(|e| format!("开启权限更新事务失败: {e}"))?;
         tx.execute(
             "DELETE FROM user_library_permissions WHERE user_id = ?1",
@@ -137,6 +137,36 @@ impl Database {
         self.create_token_with_protocol(user_id, device_id, device_name, client_name, "jellyfin")
     }
 
+    pub fn hash_token(raw: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(raw.as_bytes());
+        format!("sha256:{}", hex::encode(h.finalize()))
+    }
+
+    pub fn revoke_user_tokens_except(
+        &self,
+        user_id: &str,
+        keep_raw_token: Option<&str>,
+    ) -> Result<usize, String> {
+        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let changed = if let Some(raw) = keep_raw_token.filter(|s| !s.is_empty()) {
+            let hashed = Self::hash_token(raw);
+            conn.execute(
+                "DELETE FROM access_tokens WHERE user_id = ?1 AND token != ?2 AND token != ?3",
+                params![user_id, raw, hashed],
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            conn.execute(
+                "DELETE FROM access_tokens WHERE user_id = ?1",
+                params![user_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        Ok(changed)
+    }
+
     pub fn create_token_with_protocol(
         &self,
         user_id: &str,
@@ -146,13 +176,14 @@ impl Database {
         protocol: &str,
     ) -> Result<String, String> {
         let token = auth::generate_token();
+        let stored_hash = Self::hash_token(&token);
         let token_id = Uuid::new_v4().simple().to_string()[..16].to_string();
         let now = now_iso();
         let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
         conn.execute(
             "INSERT INTO access_tokens (token, token_id, user_id, device_id, device_name, client_name, protocol, last_used_at, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-            params![token, token_id, user_id, device_id, device_name, client_name, protocol, now],
+            params![stored_hash, token_id, user_id, device_id, device_name, client_name, protocol, now],
         )
         .map_err(|e| e.to_string())?;
         Ok(token)
@@ -162,8 +193,9 @@ impl Database {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         let map_row = |r: &Row| -> rusqlite::Result<TokenRecord> {
             let tok: String = r.get(1)?;
-            let preview = if tok.len() > 8 {
-                format!("{}...{}", &tok[..4], &tok[tok.len() - 4..])
+            let disp = tok.strip_prefix("sha256:").unwrap_or(&tok);
+            let preview = if disp.len() > 8 {
+                format!("{}...{}", &disp[..4], &disp[disp.len() - 4..])
             } else {
                 "****".to_string()
             };
@@ -233,23 +265,50 @@ impl Database {
     }
 
     pub fn get_user_by_token(&self, token: &str) -> Result<Option<UserRecord>, String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
-        let user = conn
-            .query_row(
+        let hashed = Self::hash_token(token);
+        // 鉴权热路径走只读连接池，彻底消除全局写锁争用
+        let user = {
+            let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+            conn.query_row(
                 "SELECT u.id, u.username, u.password_hash, u.is_admin, u.created_at
                  FROM access_tokens t
                  JOIN users u ON u.id = t.user_id
-                 WHERE t.token = ?1",
-                params![token],
+                 WHERE t.token = ?1 OR t.token = ?2",
+                params![hashed, token],
                 row_to_user,
             )
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+        };
         if user.is_some() {
-            let _ = conn.execute(
-                "UPDATE access_tokens SET last_used_at = ?1 WHERE token = ?2",
-                params![now_iso(), token],
-            );
+            const TOUCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+            let should_touch = {
+                if let Ok(mut cache) = self.token_touch_cache.lock() {
+                    let now = std::time::Instant::now();
+                    if cache.len() > 2048 {
+                        cache.retain(|_, ts| now.duration_since(*ts) < TOUCH_INTERVAL);
+                    }
+                    let due = cache
+                        .get(&hashed)
+                        .map(|ts| now.duration_since(*ts) >= TOUCH_INTERVAL)
+                        .unwrap_or(true);
+                    if due {
+                        cache.insert(hashed.clone(), now);
+                    }
+                    due
+                } else {
+                    false
+                }
+            };
+            // 使用 try_lock 非阻塞更新 last_used_at，绝不阻塞 HTTP 请求
+            if should_touch {
+                if let Ok(conn) = self.write_conn.try_lock() {
+                    let _ = conn.execute(
+                        "UPDATE access_tokens SET last_used_at = ?1 WHERE token = ?2 OR token = ?3",
+                        params![now_iso(), hashed, token],
+                    );
+                }
+            }
         }
         Ok(user)
     }

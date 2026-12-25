@@ -95,6 +95,10 @@
     const headers = {};
     if (state.token) headers['X-Emby-Token'] = state.token;
     const res = await fetch(path, { headers });
+    if (res.status === 401) {
+      window.QnapApp?.logout?.();
+      throw new Error('登录已过期，请重新登录');
+    }
     if (!res.ok) {
       const errText = await res.text();
       throw new Error(errText || `下载失败 (${res.status})`);
@@ -147,6 +151,7 @@
 
   let wsManualClose = false;
   let wsReconnectTimer = null;
+  let wsFailures = 0;
 
   function connectWs() {
     if (!state.token || !state.user?.is_admin) return;
@@ -157,6 +162,7 @@
     const url = `${proto}//${window.location.host}/api/admin/ws?X-Emby-Token=${encodeURIComponent(state.token)}`;
     try {
       const ws = new WebSocket(url);
+      ws.onopen = () => { wsFailures = 0; };
       ws.onmessage = (msg) => {
         try {
           const pkt = JSON.parse(msg.data);
@@ -181,11 +187,24 @@
           }
         } catch { /* ignore */ }
       };
-      ws.onclose = () => {
+      ws.onclose = async () => {
         if (state.ws === ws) {
           state.ws = null;
           if (!wsManualClose && state.token && state.user?.is_admin) {
-            wsReconnectTimer = setTimeout(connectWs, 3000);
+            wsFailures += 1;
+            if (wsFailures >= 3) {
+              try {
+                const probe = await fetch('/api/admin/account', {
+                  headers: { 'X-Emby-Token': state.token },
+                });
+                if (probe.status === 401 || probe.status === 403) {
+                  window.QnapApp?.logout?.();
+                  return;
+                }
+              } catch { /* ignore transient network failure */ }
+            }
+            const delay = Math.min(30000, 3000 * Math.pow(2, Math.min(wsFailures - 1, 4)));
+            wsReconnectTimer = setTimeout(connectWs, delay);
           }
         }
       };
@@ -197,6 +216,7 @@
 
   function disconnectWs() {
     wsManualClose = true;
+    wsFailures = 0;
     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
     if (state.ws) {
       try { state.ws.close(); } catch {}

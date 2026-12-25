@@ -15,7 +15,7 @@ fn schema_v7_migration_and_fts5_search() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("v7_fts5.db");
     let db = Database::open(&db_path).expect("open db");
-    assert_eq!(db.schema_version(), 7, "schema 应已自动升级至 v7");
+    assert_eq!(db.schema_version(), 8, "schema 应已自动升级至 v8");
 
     let lib = db
         .create_library("Movies", "movies", &["/movies".to_string()], true)
@@ -574,9 +574,9 @@ fn schema_v6_to_v7_upgrade_backfills_fts5() {
         .expect("downgrade to v6");
     }
 
-    // 3. 重新通过 Database::open 打开，验证自动升级至 v7 并回填 FTS5 存量数据
+    // 3. 重新通过 Database::open 打开，验证自动升级至 v8 并回填 FTS5 存量数据
     let upgraded = Database::open(&db_path).expect("reopen and upgrade");
-    assert_eq!(upgraded.schema_version(), 7);
+    assert_eq!(upgraded.schema_version(), 8);
 
     let (hits, total) = upgraded
         .query_items(

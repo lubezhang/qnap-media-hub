@@ -1,26 +1,35 @@
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::core::events::{EventBus, ServerEvent};
+use crate::core::net_guard;
 use crate::db::{now_iso, Database, WebhookRecord};
 
+fn webhook_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
+
 fn build_client(http_proxy: &str) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
-    let proxy = http_proxy.trim();
-    if !proxy.is_empty() {
-        let p = reqwest::Proxy::all(proxy).map_err(|e| format!("Webhook 代理地址无效: {e}"))?;
-        builder = builder.proxy(p);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("创建 Webhook HTTP 客户端失败: {e}"))
+    net_guard::build_http_client(10, http_proxy, reqwest::redirect::Policy::none(), None)
 }
 
 pub fn spawn_webhook_dispatcher(db: Database, events: EventBus, server_name: String) {
     let mut rx = events.subscribe();
+    let mut cached_proxy = String::new();
+    let mut cached_client: Option<reqwest::Client> = None;
     tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "Webhook 事件接收滞后，已跳过部分历史事件");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let Some((event_name, payload)) = map_event_to_webhook(&ev, &server_name) else {
                 continue;
             };
@@ -42,12 +51,21 @@ pub fn spawn_webhook_dispatcher(db: Database, events: EventBus, server_name: Str
             if targets.is_empty() {
                 continue;
             }
-            let client = match build_client(&settings.http_proxy) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(error = %e, "Webhook 客户端初始化失败");
-                    continue;
+            let proxy_trimmed = settings.http_proxy.trim();
+            if cached_client.is_none() || cached_proxy != proxy_trimmed {
+                match build_client(proxy_trimmed) {
+                    Ok(c) => {
+                        cached_proxy = proxy_trimmed.to_string();
+                        cached_client = Some(c);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Webhook 客户端初始化失败");
+                        continue;
+                    }
                 }
+            }
+            let Some(client) = cached_client.clone() else {
+                continue;
             };
             for hook in targets {
                 let db_c = db.clone();
@@ -56,6 +74,9 @@ pub fn spawn_webhook_dispatcher(db: Database, events: EventBus, server_name: Str
                 let body = payload.clone();
                 let ev_name = event_name.to_string();
                 tokio::spawn(async move {
+                    let Ok(_permit) = webhook_semaphore().acquire().await else {
+                        return;
+                    };
                     match deliver(&client_c, &hook.url, &body).await {
                         Ok(code) => {
                             let _ = db_c.record_webhook_delivery(&hook.id, Some(code as i32), None);
@@ -105,6 +126,7 @@ pub async fn send_test_webhook(
 }
 
 async fn deliver(client: &reqwest::Client, url: &str, payload: &Value) -> Result<u16, String> {
+    net_guard::validate_outbound_url_async(url, false).await?;
     let resp = client
         .post(url)
         .json(payload)
@@ -132,9 +154,7 @@ fn map_event_to_webhook(ev: &ServerEvent, server_name: &str) -> Option<(&'static
             protocol,
             client_name,
         } => {
-            let Some(name) = crate::core::dict::webhook_event_for_playback_state(&state) else {
-                return None;
-            };
+            let name = crate::core::dict::webhook_event_for_playback_state(state)?;
             Some((
                 name,
                 json!({

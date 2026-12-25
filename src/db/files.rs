@@ -15,6 +15,7 @@ pub struct LibraryFileScanState {
     pub series_title: Option<String>,
     pub metadata_locked: bool,
     pub has_online_id: bool,
+    pub split_apart: bool,
 }
 
 impl Database {
@@ -129,13 +130,14 @@ impl Database {
         streams: &[MediaStreamRecord],
         subs: &[ExternalSubtitleRecord],
     ) -> Result<(), String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute("DELETE FROM media_streams WHERE file_id = ?1", params![file_id])
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM media_streams WHERE file_id = ?1", params![file_id])
             .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM external_subtitles WHERE file_id = ?1", params![file_id])
+        tx.execute("DELETE FROM external_subtitles WHERE file_id = ?1", params![file_id])
             .map_err(|e| e.to_string())?;
         for s in streams {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO media_streams (
                     file_id, stream_index, stream_type, codec, language, title,
                     width, height, bit_depth, video_range, channels,
@@ -167,7 +169,7 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         for sub in subs {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO external_subtitles (
                     file_id, sub_index, path, format, language, title, is_forced, is_default, size, mtime_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -186,6 +188,7 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -284,8 +287,9 @@ impl Database {
     }
 
     pub fn prune_stale_files(&self, library_id: &str, scan_started_at: &str) -> Result<usize, String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
-        let deleted = conn
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let deleted = tx
             .execute(
                 "DELETE FROM media_files
                  WHERE last_seen_at < ?1
@@ -294,7 +298,7 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         // 清理已没有任何文件的 Movie / Episode
-        conn.execute(
+        tx.execute(
             "DELETE FROM media_items
              WHERE library_id = ?1 AND item_type IN ('Movie', 'Episode')
                AND id NOT IN (SELECT DISTINCT item_id FROM media_files)",
@@ -302,14 +306,14 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         // 清理空 Season / Series
-        conn.execute(
+        tx.execute(
             "DELETE FROM media_items
              WHERE library_id = ?1 AND item_type = 'Season'
                AND id NOT IN (SELECT DISTINCT parent_id FROM media_items WHERE item_type = 'Episode' AND parent_id IS NOT NULL)",
             params![library_id],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM media_items
              WHERE library_id = ?1 AND item_type = 'Series'
                AND id NOT IN (SELECT DISTINCT series_id FROM media_items WHERE item_type = 'Episode' AND series_id IS NOT NULL)",
@@ -317,12 +321,13 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         // 清理空自动合集
-        conn.execute(
+        tx.execute(
             "DELETE FROM collections WHERE is_manual = 0
                AND id NOT IN (SELECT DISTINCT collection_id FROM collection_items)",
             [],
         )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(deleted)
     }
 
@@ -588,14 +593,15 @@ impl Database {
         file_id: &str,
         subs: &[ExternalSubtitleRecord],
     ) -> Result<(), String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute(
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "DELETE FROM external_subtitles WHERE file_id = ?1",
             params![file_id],
         )
         .map_err(|e| e.to_string())?;
         for sub in subs {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO external_subtitles (
                     file_id, sub_index, path, format, language, title, is_forced, is_default, size, mtime_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -614,7 +620,8 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         }
-        Self::touch_media_item_for_file(&conn, file_id);
+        Self::touch_media_item_for_file(&tx, file_id);
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -686,7 +693,7 @@ impl Database {
         }
         let conn = self.read_lock()?;
         for chunk in item_ids.chunks(FILE_BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT {MEDIA_FILE_COLS} FROM media_files
                  WHERE item_id IN ({ph}) ORDER BY item_id ASC, size DESC"
@@ -715,7 +722,7 @@ impl Database {
         }
         let conn = self.read_lock()?;
         for chunk in file_ids.chunks(FILE_BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT file_id, stream_index, stream_type, codec, language, title, width, height,
                         bit_depth, video_range, channels, is_default, is_forced, is_external,
@@ -770,7 +777,7 @@ impl Database {
         }
         let conn = self.read_lock()?;
         for chunk in file_ids.chunks(FILE_BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT file_id, sub_index, path, format, language, title, is_forced, is_default, size, mtime_ms
                  FROM external_subtitles WHERE file_id IN ({ph}) ORDER BY file_id ASC, sub_index ASC"
@@ -815,7 +822,7 @@ impl Database {
         }
         let conn = self.read_lock()?;
         for chunk in file_ids.chunks(FILE_BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT user_id, file_id, audio_stream_index, subtitle_stream_key, updated_at
                  FROM user_media_stream_prefs WHERE user_id = ? AND file_id IN ({ph})"
@@ -859,7 +866,8 @@ impl Database {
                                 OR COALESCE(mi.imdb_id, '') != ''
                                 OR COALESCE(ms.plex_guid, '') != ''
                                 OR COALESCE(ms.tmdb_id, '') != ''
-                                OR COALESCE(ms.imdb_id, '') != '' THEN 1 ELSE 0 END)
+                                OR COALESCE(ms.imdb_id, '') != '' THEN 1 ELSE 0 END),
+                        COALESCE(mi.item_prefs_json, '{}')
                  FROM media_files mf
                  JOIN media_items mi ON mi.id = mf.item_id
                  LEFT JOIN media_items ms ON ms.id = mi.series_id
@@ -868,6 +876,11 @@ impl Database {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![library_id], |r| {
+                let prefs_json: String = r.get(6)?;
+                let split_apart = serde_json::from_str::<serde_json::Value>(&prefs_json)
+                    .ok()
+                    .and_then(|v| v.get("split_apart").and_then(|b| b.as_bool()))
+                    .unwrap_or(false);
                 Ok((
                     r.get::<_, String>(0)?,
                     LibraryFileScanState {
@@ -876,6 +889,7 @@ impl Database {
                         series_title: r.get(3)?,
                         metadata_locked: r.get::<_, i32>(4)? != 0,
                         has_online_id: r.get::<_, i32>(5)? != 0,
+                        split_apart,
                     },
                 ))
             })
@@ -928,7 +942,7 @@ impl Database {
             .map_err(|e| format!("开启批量刷新事务失败: {e}"))?;
         let mut updated = 0usize;
         for chunk in paths.chunks(FILE_BATCH_CHUNK) {
-            let ph = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
             let sql = format!("UPDATE media_files SET last_seen_at = ? WHERE path IN ({ph})");
             let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
             args.push(seen_at.to_string().into());

@@ -30,6 +30,9 @@ impl PlexIgnoreRules {
     }
 
     fn load_file(&mut self, base_dir: &Path, ignore_file: &Path) {
+        if fs::metadata(ignore_file).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+            return;
+        }
         let Ok(content) = fs::read_to_string(ignore_file) else {
             return;
         };

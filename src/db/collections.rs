@@ -149,7 +149,7 @@ impl Database {
             args.push(lib_id.to_string().into());
         }
         if let Some(libs) = allowed_libs {
-            let ph = std::iter::repeat("?").take(libs.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
             clauses.push(format!("(c.library_id IS NULL OR c.library_id IN ({ph}))"));
             for id in libs {
                 args.push(id.clone().into());
@@ -217,7 +217,7 @@ impl Database {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut args: Vec<rusqlite::types::Value> = vec![collection_id.to_string().into()];
         let lib_clause = if let Some(libs) = allowed_libs {
-            let ph = std::iter::repeat("?").take(libs.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
             for id in libs {
                 args.push(id.clone().into());
             }
@@ -424,7 +424,7 @@ impl Database {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut args: Vec<rusqlite::types::Value> = vec![playlist_id.to_string().into()];
         let lib_clause = if let Some(libs) = allowed_libs {
-            let ph = std::iter::repeat("?").take(libs.len()).collect::<Vec<_>>().join(",");
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
             for id in libs {
                 args.push(id.clone().into());
             }

@@ -9,7 +9,7 @@
 ## 1. 研发环境基线
 
 - **核心工具链**：Rust `1.92+`（本机 macOS `aarch64-apple-darwin`）。
-- **可选增强工具**：本机已安装 `ffmpeg` / `ffprobe 8.0`（用于 Phase 2 真实媒体探测与 HLS 转码联调验证）。
+- **可选增强工具**：本机已安装 `ffmpeg` / `ffprobe 8.0`（用于可选的 `ffprobe` 真实媒体轨道探测联调验证；本项目采用纯 Direct Play 零转码架构，不执行服务端视频转码）。
 - **本地开发调试**：
   ```bash
   # 带完整 HTTP 请求路径/状态码日志启动（定位 Infuse 兼容问题必备）
@@ -42,7 +42,7 @@
 4. 在 [tests/infuse_e2e.rs](../../tests/infuse_e2e.rs) 补充对应端到端回归断言；
 5. 运行 `cargo test` → `cargo build --release` → 重启本地服务实测。
 
-### Playbook B：数据库 Schema 演进（v1 → v3 迁移规范）
+### Playbook B：数据库 Schema 演进（v1 → v8 迁移规范）
 
 1. 所有变更必须通过 `schema_migrations` 版本表做**幂等增量迁移**，确保老版本 `./data/db/qnap-media-hub.db` 无损升级；
 2. 禁止在已有字段上做破坏性删除或重建丢表；
@@ -70,10 +70,14 @@
 # 1. 单元测试与端到端集成测试全部通过
 cargo test
 
-# 2. Release 单二进制编译通过（无错误）
+# 2. Clippy 严格检查零警告
+cargo clippy --all-targets -- -D warnings
+
+# 3. Release 单二进制编译通过（无错误）
 cargo build --release
 
-# 3. 前端 JS 与 QPKG 模板脚本语法校验通过
+# 4. 前端 JS、QPKG 模板脚本与版本脚本自测通过
 node --check web/player.js web/js/*.js
 sh -n .github/qpkg/shared/QnapMediaHub.sh && sh -n .github/qpkg/package_routines
+python3 .github/qpkg/next-version.py --self-test
 ```

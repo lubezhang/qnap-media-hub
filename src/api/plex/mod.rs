@@ -42,13 +42,25 @@ pub struct PlexLoginReq {
 
 /// 本地零云端 Plex Token 登录接口。
 pub async fn plex_login(State(state): State<AppState>, Json(req): Json<PlexLoginReq>) -> Response {
-    let user = match state.db.get_user_by_username(req.username.trim()) {
+    let uname = req.username.trim();
+    if state.login_limiter.is_blocked(uname) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "登录失败次数过多，请 10 分钟后再试",
+        );
+    }
+    let user = match state.db.get_user_by_username(uname) {
         Ok(Some(u)) => u,
-        _ => return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误"),
+        _ => {
+            state.login_limiter.record_failure(uname);
+            return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误");
+        }
     };
     if !auth::verify_password(&req.password, &user.password_hash) {
+        state.login_limiter.record_failure(uname);
         return json_error(StatusCode::UNAUTHORIZED, "用户名或密码错误");
     }
+    state.login_limiter.reset(uname);
     let token = match state.db.create_token_with_protocol(
         &user.id,
         Some("plex-client"),

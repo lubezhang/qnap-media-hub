@@ -73,7 +73,8 @@ fn strip_wiki_noise(raw: &str) -> String {
 fn strip_simple_templates(input: &str) -> String {
     // 迭代去掉最内层不含关键文字的 cite/efn 模板，保留 plainlist/普通列表内容
     let mut s = input.to_string();
-    let re_inner = Regex::new(r"\{\{([^{}]*)\}\}").unwrap();
+    static RE_INNER: OnceLock<Regex> = OnceLock::new();
+    let re_inner = RE_INNER.get_or_init(|| Regex::new(r"\{\{([^{}]*)\}\}").unwrap());
     for _ in 0..5 {
         let next = re_inner.replace_all(&s, |caps: &regex::Captures| {
             let body = caps[1].trim();
@@ -102,7 +103,7 @@ fn strip_simple_templates(input: &str) -> String {
                 if first == "lang" || first == "small" || first == "link" {
                     return body[pos + 1..]
                         .split('|')
-                        .last()
+                        .next_back()
                         .unwrap_or("")
                         .trim()
                         .to_string();
@@ -378,15 +379,13 @@ fn parse_cast_wikitable(lines: &[&str]) -> Vec<WikiPersonEntry> {
                     if actor_col.is_none() {
                         actor_col = Some(idx);
                     }
-                } else if ht.contains("角色")
+                } else if (ht.contains("角色")
                     || ht.contains("人物")
                     || ht.contains("character")
-                    || ht.contains("role")
-                {
-                    if role_col.is_none() {
+                    || ht.contains("role"))
+                    && role_col.is_none() {
                         role_col = Some(idx);
                     }
-                }
             }
             continue;
         }

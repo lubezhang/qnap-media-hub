@@ -224,18 +224,50 @@
         </div>
       </div>
       <div id="b-grid" class="${densityClass()}"><div class="muted">加载中…</div></div>
+      <div id="b-more-wrap" style="text-align:center;margin:18px 0"></div>
     `;
 
     let activeGenre = initGenre;
     let activePerson = initPerson;
     let lastGridFp = '';
-    const reload = async ({ silent = false } = {}) => {
+    const PAGE_SIZE = 200;
+    let currentItems = [];
+    let currentTotal = 0;
+    const renderItemsView = (items) => {
+      const grid = $('#b-grid', root);
+      if (!grid || !grid.isConnected) return;
+      let shown = items;
+      if (activeGenre) {
+        shown = shown.filter((i) => (i.genres || []).some((g) => g.toLowerCase() === activeGenre.toLowerCase()));
+      }
+      const flt = $('#b-filter', root).value;
+      if (flt === 'unplayed') shown = shown.filter((i) => !i.user_data?.played);
+      if (flt === 'played') shown = shown.filter((i) => i.user_data?.played);
+      if (flt === 'favorite') shown = shown.filter((i) => i.user_data?.is_favorite);
+      grid.className = densityClass();
+      grid.innerHTML = shown.length ? shown.map((i) => renderPosterCard(i)).join('') : '<div class="muted">未找到匹配媒体</div>';
+      window.QnapMediaMenu?.setChangeHandler(() => reload({ silent: true }));
+      window.QnapMediaMenu?.setContainerOrder(shown);
+      bindPosterClicks(grid, shown);
+      const moreWrap = $('#b-more-wrap', root);
+      if (moreWrap) {
+        if (currentItems.length < currentTotal) {
+          moreWrap.innerHTML = `<button type="button" class="btn" id="b-load-more">加载更多（已显示 ${currentItems.length} / ${currentTotal}）</button>`;
+          $('#b-load-more', moreWrap).onclick = () => reload({ append: true });
+        } else {
+          moreWrap.innerHTML = '';
+        }
+      }
+    };
+    const reload = async ({ silent = false, append = false } = {}) => {
       const gridEl = $('#b-grid', root);
       if (silent && (!gridEl || !gridEl.isConnected)) return;
       const [sort_by, order] = $('#b-sort', root).value.split(':');
+      const offset = append ? currentItems.length : 0;
       const params = new URLSearchParams({
         types: $('#b-type', root).value,
-        limit: '300',
+        limit: String(PAGE_SIZE),
+        offset: String(offset),
         sort_by,
         sort_order: order,
       });
@@ -246,23 +278,14 @@
       const data = await api(`/api/admin/media?${params}`);
       const grid = $('#b-grid', root);
       if (!grid || !grid.isConnected) return;
-      let items = data.items || [];
-      if (activeGenre) {
-        items = items.filter((i) => (i.genres || []).some((g) => g.toLowerCase() === activeGenre.toLowerCase()));
-      }
-      const flt = $('#b-filter', root).value;
-      if (flt === 'unplayed') items = items.filter((i) => !i.user_data?.played);
-      if (flt === 'played') items = items.filter((i) => i.user_data?.played);
-      if (flt === 'favorite') items = items.filter((i) => i.user_data?.is_favorite);
-      const fp = itemsFingerprint(items);
-      if (silent && fp === lastGridFp) return;
+      const pageItems = data.items || [];
+      currentTotal = typeof data.total === 'number' ? data.total : (offset + pageItems.length);
+      currentItems = append ? currentItems.concat(pageItems) : pageItems;
+      const fp = `${currentTotal}:${itemsFingerprint(currentItems)}`;
+      if (silent && !append && fp === lastGridFp) return;
       lastGridFp = fp;
       const prevScroll = root.scrollTop;
-      grid.className = densityClass();
-      grid.innerHTML = items.length ? items.map((i) => renderPosterCard(i)).join('') : '<div class="muted">未找到匹配媒体</div>';
-      window.QnapMediaMenu?.setChangeHandler(() => reload({ silent: true }));
-      window.QnapMediaMenu?.setContainerOrder(items);
-      bindPosterClicks(grid, items);
+      renderItemsView(currentItems);
       if (silent) root.scrollTop = prevScroll;
     };
 

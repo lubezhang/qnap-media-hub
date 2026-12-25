@@ -153,17 +153,13 @@ pub fn is_video_file(path: &Path) -> bool {
     if re_extra_file_suffix().is_match(file_name) {
         return false;
     }
-    // 过滤 < 300MB 的 Sample 样片（对齐 Plex VideoFiles.py）
-    if re_sample_file().is_match(file_name) {
-        if let Ok(meta) = fs::metadata(path) {
-            if meta.len() < 300 * 1024 * 1024 {
-                return false;
-            }
-        }
-    }
-    // 过滤 0 字节坏文件（保留测试用的非空小文件）
+    // 合并为单次 stat 系统调用：过滤 0 字节坏文件及 < 300MB 的 Sample 样片（对齐 Plex VideoFiles.py）
     if let Ok(meta) = fs::metadata(path) {
-        if meta.len() == 0 {
+        let len = meta.len();
+        if len == 0 {
+            return false;
+        }
+        if re_sample_file().is_match(file_name) && len < 300 * 1024 * 1024 {
             return false;
         }
     }
@@ -529,11 +525,11 @@ fn is_noise_bracket_tag(inner: &str) -> bool {
     if re_crc32_tag().is_match(t) || re_resolution_tag().is_match(t) {
         return true;
     }
-    if re_pure_ep().is_match(t)
-        || Regex::new(r"(?i)^(?:ep?|ova|oad|sp)\s*\d{1,4}(?:v\d+)?$")
-            .map(|r| r.is_match(t))
-            .unwrap_or(false)
-    {
+    static RE_EP_TAG: OnceLock<Regex> = OnceLock::new();
+    let re_ep_tag = RE_EP_TAG.get_or_init(|| {
+        Regex::new(r"(?i)^(?:ep?|ova|oad|sp)\s*\d{1,4}(?:v\d+)?$").unwrap()
+    });
+    if re_pure_ep().is_match(t) || re_ep_tag.is_match(t) {
         return true;
     }
     let lower = t.to_ascii_lowercase();
@@ -714,8 +710,7 @@ fn strip_series_season_markers(raw: &str) -> (String, Option<i32>) {
         })
         .into_owned();
     let cleaned = s3
-        .replace('.', " ")
-        .replace('_', " ")
+        .replace(['.', '_'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -737,7 +732,7 @@ fn re_ep_title_tech_cutoff() -> &'static Regex {
 fn extract_episode_title_text(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
-        .trim_start_matches(|c: char| matches!(c, '.' | '-' | '_' | ' '))
+        .trim_start_matches(['.', '-', '_', ' '])
         .trim();
     if trimmed.is_empty() {
         return None;
@@ -757,7 +752,7 @@ fn extract_episode_title_text(raw: &str) -> Option<String> {
     } else {
         // 仅按半角 `[` / `(` 截断技术标签，保留中文全角括号内的副标题；
         // 对常规点号分隔分集标题还原为空格，并在遇到技术标记词时截断其后内容
-        let before_bracket = trimmed.split(|c| c == '[' || c == '(').next().unwrap_or("");
+        let before_bracket = trimmed.split(['[', '(']).next().unwrap_or("");
         let spaced = clean_title(before_bracket);
         if let Some(m) = re_ep_title_tech_cutoff().find(&spaced) {
             spaced[..m.start()]
@@ -784,8 +779,7 @@ fn re_preclean_tech() -> &'static Regex {
 
 fn clean_title(raw: &str) -> String {
     let s = raw
-        .replace('.', " ")
-        .replace('_', " ")
+        .replace(['.', '_'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -799,7 +793,7 @@ pub fn clean_video_name(raw: &str) -> (String, Option<i32>) {
     // 1. 反转混淆检测（如 `p0801.yarulb.x264` 命中 > 2 个反转词则整串镜像）
     let rev_set = reversed_token_set();
     let rev_hits = stripped_inline
-        .split(|c: char| matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '+'))
+        .split([' ', '-', '_', '.', '(', ')', '+'])
         .filter(|t| !t.is_empty() && rev_set.contains(&t.to_ascii_lowercase()))
         .count();
     let mut name = if rev_hits > 2 {
@@ -832,7 +826,7 @@ pub fn clean_video_name(raw: &str) -> (String, Option<i32>) {
 
     // 4. 分词（保护 `*yearBreak*`）
     let tokens: Vec<String> = name
-        .split(|c: char| matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '+'))
+        .split([' ', '-', '_', '.', '(', ')', '+'])
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .collect();
@@ -1385,6 +1379,7 @@ fn parse_season_dir(name: &str) -> Option<i32> {
         .and_then(|c| c[1].parse::<i32>().ok())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_light_streams(
     container: &str,
     width: Option<i32>,
@@ -1885,7 +1880,7 @@ pub fn extract_subtitle_episode_key(rel_path: &str) -> SubtitleEpisodeKey {
             .split(['.', '_', ' ', '-', '[', ']', '(', ')'])
             .rev()
         {
-            let t = tok.trim_end_matches(|c: char| matches!(c, 'v' | 'V'));
+            let t = tok.trim_end_matches(['v', 'V']);
             let digits_only = t.strip_suffix("v2").or_else(|| t.strip_suffix("v3")).unwrap_or(t);
             if digits_only.is_empty()
                 || digits_only.len() > 3

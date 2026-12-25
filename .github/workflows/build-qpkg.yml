@@ -48,12 +48,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run deterministic tests and compile checks
+      - name: Run full test suite and clippy gate
         run: |
-          cargo test --lib
-          cargo test --test scraper_e2e --test plex_scraper_e2e --test scale_stability_e2e
-          cargo test --test plex_e2e schema_v1_migrates_losslessly_to_v4
-          cargo test --no-run
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
 
   build-qpkg:
     name: Build ARM64 QPKG
@@ -61,7 +59,7 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     permissions:
-      contents: write
+      contents: read
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -148,7 +146,8 @@ jobs:
 
           rm -rf .ci-qpkg release-dist
           mkdir -p .ci-qpkg/arm_64 .ci-qpkg/icons release-dist
-          cp -r .github/qpkg/* .ci-qpkg/
+          cp .github/qpkg/qpkg.cfg .github/qpkg/package_routines .ci-qpkg/
+          cp -r .github/qpkg/shared .ci-qpkg/
           cp .ci-out/qnap-media-hub .ci-qpkg/arm_64/qnap-media-hub
           chmod 755 .ci-qpkg/arm_64/qnap-media-hub .ci-qpkg/shared/QnapMediaHub.sh .ci-qpkg/package_routines
 
@@ -208,7 +207,8 @@ jobs:
             alpine:3.20 \
             sh -euxc '
               apk add --no-cache bash git tar gzip coreutils findutils rsync sed gawk openssl python3 util-linux-misc build-base
-              git clone --depth 1 https://github.com/qnap-dev/QDK.git /opt/QDK
+              git clone https://github.com/qnap-dev/QDK.git /opt/QDK
+              git -C /opt/QDK checkout --detach b4defae2a49fb61a1d2eb8705114e65694281ef5
               make -C /opt/QDK/src CC=gcc
               install -m 755 /opt/QDK/src/bin/qpkg_encrypt /usr/local/bin/qpkg_encrypt
               cp -rf /opt/QDK/shared /usr/share/QDK
@@ -269,6 +269,55 @@ jobs:
           path: release-dist/*
           retention-days: 30
           if-no-files-found: error
+
+      - name: Upload release notes artifact
+        if: steps.meta.outputs.publish_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes-${{ steps.meta.outputs.qpkg_ver }}
+          path: .ci-release-notes.md
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-qpkg
+    if: github.event_name != 'pull_request' && (github.event_name == 'push' || inputs.publish_release)
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.qpkg_version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 .github/qpkg/next-version.py \
+            --event-name "${EVENT_NAME}" \
+            --ref-type "${REF_TYPE}" \
+            --ref-name "${REF_NAME}" \
+            --override-version "${INPUT_VERSION}" \
+            --publish "${INPUT_PUBLISH}" \
+            --repo "${REPO}" \
+            --notes-output ".ci-release-notes.md" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Download built QPKG artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: QnapMediaHub-${{ steps.meta.outputs.qpkg_ver }}-arm_64
+          path: release-dist
 
       - name: Clean up legacy main-latest pre-release
         if: steps.meta.outputs.publish_release == 'true'

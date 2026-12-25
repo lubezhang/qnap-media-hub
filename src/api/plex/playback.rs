@@ -183,23 +183,57 @@ pub async fn ws_notifications(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = require_plex_user(&state, &headers, &query) {
-        return r;
-    }
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let allowed_libs = crate::auth::acl::visible_library_ids(&state.db, &user).unwrap_or(None);
     let rx = state.events.subscribe();
-    ws.on_upgrade(move |socket| handle_ws(socket, rx))
+    let uid = user.id.clone();
+    let is_admin = user.is_admin;
+    ws.on_upgrade(move |socket| handle_ws(socket, rx, uid, is_admin, allowed_libs))
 }
 
+fn event_visible_to_user(
+    ev: &crate::core::events::ServerEvent,
+    user_id: &str,
+    is_admin: bool,
+    allowed_libs: Option<&[String]>,
+) -> bool {
+    if is_admin {
+        return true;
+    }
+    use crate::core::events::ServerEvent;
+    match ev {
+        ServerEvent::Alert { .. } => false,
+        ServerEvent::PlaybackState { user_id: ev_uid, .. } => ev_uid == user_id,
+        ServerEvent::ScanProgress { library_id, .. }
+        | ServerEvent::LibraryUpdated { library_id, .. }
+        | ServerEvent::MediaChanged { library_id, .. }
+        | ServerEvent::JobUpdate { library_id, .. } => match (allowed_libs, library_id) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(libs), Some(lid)) => libs.iter().any(|l| l == lid),
+        },
+        _ => true,
+    }
+}
 
 async fn handle_ws(
     mut socket: WebSocket,
     mut rx: tokio::sync::broadcast::Receiver<crate::core::events::ServerEvent>,
+    user_id: String,
+    is_admin: bool,
+    allowed_libs: Option<Vec<String>>,
 ) {
     loop {
         tokio::select! {
             ev = rx.recv() => {
                 match ev {
                     Ok(event) => {
+                        if !event_visible_to_user(&event, &user_id, is_admin, allowed_libs.as_deref()) {
+                            continue;
+                        }
                         let payload = event.to_plex_notification().to_string();
                         if socket.send(Message::Text(payload.into())).await.is_err() {
                             break;

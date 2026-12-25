@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -35,8 +35,8 @@ struct LogBufferInner {
     next_id: AtomicU64,
     entries: Mutex<VecDeque<LogEntry>>,
     tx: broadcast::Sender<LogEntry>,
-    log_file: Mutex<Option<PathBuf>>,
-    max_files: AtomicU64,
+    disk_tx: Option<mpsc::SyncSender<String>>,
+    max_files: Arc<AtomicU64>,
 }
 
 impl Default for LogBuffer {
@@ -47,19 +47,38 @@ impl Default for LogBuffer {
 
 impl LogBuffer {
     pub fn new(log_file: Option<PathBuf>, max_files: u32) -> Self {
-        if let Some(ref p) = log_file {
-            if let Some(parent) = p.parent() {
+        let max_files_arc = Arc::new(AtomicU64::new(max_files.clamp(1, 20) as u64));
+        let disk_tx = log_file.map(|path| {
+            if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-        }
+            let (tx, rx) = mpsc::sync_channel::<String>(2048);
+            let keep_arc = max_files_arc.clone();
+            let _ = std::thread::Builder::new()
+                .name("log-writer".to_string())
+                .spawn(move || {
+                    while let Ok(line) = rx.recv() {
+                        if let Ok(meta) = fs::metadata(&path) {
+                            if meta.len() >= MAX_LOG_FILE_BYTES {
+                                let keep = keep_arc.load(Ordering::Relaxed) as usize;
+                                rotate_file(&path, keep);
+                            }
+                        }
+                        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+                            let _ = f.write_all(line.as_bytes());
+                        }
+                    }
+                });
+            tx
+        });
         let (tx, _) = broadcast::channel(256);
         Self {
             inner: Arc::new(LogBufferInner {
                 next_id: AtomicU64::new(1),
                 entries: Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
                 tx,
-                log_file: Mutex::new(log_file),
-                max_files: AtomicU64::new(max_files.clamp(1, 20) as u64),
+                disk_tx,
+                max_files: max_files_arc,
             }),
         }
     }
@@ -91,23 +110,15 @@ impl LogBuffer {
     }
 
     fn write_to_disk(&self, entry: &LogEntry) {
-        let path_opt = self.inner.log_file.lock().ok().and_then(|g| g.clone());
-        let Some(path) = path_opt else {
+        let Some(ref tx) = self.inner.disk_tx else {
             return;
         };
         let line = format!(
             "{} [{}] {} - {}\n",
             entry.timestamp, entry.level, entry.target, entry.message
         );
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.len() >= MAX_LOG_FILE_BYTES {
-                let keep = self.inner.max_files.load(Ordering::Relaxed) as usize;
-                rotate_file(&path, keep);
-            }
-        }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = f.write_all(line.as_bytes());
-        }
+        // 有界非阻塞投递，高负载下宁可丢日志也绝不阻塞 Tokio 工作线程
+        let _ = tx.try_send(line);
     }
 
     pub fn recent(&self, level: Option<&str>, q: Option<&str>, limit: usize) -> Vec<LogEntry> {
@@ -178,25 +189,46 @@ fn rotate_file(path: &PathBuf, keep: usize) {
     let _ = fs::rename(path, first);
 }
 
-fn redact_secrets(msg: &str) -> String {
+pub fn redact_secrets(msg: &str) -> String {
     let mut out = msg.to_string();
-    for key in [
+    let keys = [
         "password=",
         "pw=",
         "token=",
-        "X-Plex-Token=",
-        "X-Emby-Token=",
+        "x-plex-token=",
+        "x-emby-token=",
+        "x-mediabrowser-token=",
         "api_key=",
+        "apikey=",
         "plex_metadata_token=",
-    ] {
-        if let Some(pos) = out.to_ascii_lowercase().find(&key.to_ascii_lowercase()) {
-            let start = pos + key.len();
+        "tmdb_api_key=",
+        "opensubtitles_api_key=",
+        "assrt_token=",
+        "api-key=",
+        "token=\"",
+        "authorization: ",
+        "bearer ",
+    ];
+    for key in keys {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower_slice = out[search_from..].to_ascii_lowercase();
+            let Some(rel_pos) = lower_slice.find(key) else {
+                break;
+            };
+            let start = search_from + rel_pos + key.len();
+            if start >= out.len() {
+                break;
+            }
             let rest = &out[start..];
             let end_offset = rest
-                .find(|c: char| c == '&' || c == ' ' || c == '"' || c == '\'' || c == ',' || c == '}')
+                .find(['&', ' ', '"', '\'', ',', '}', '\n', '\r'])
                 .unwrap_or(rest.len());
             if end_offset > 0 && &rest[..end_offset] != "***" {
                 out.replace_range(start..start + end_offset, "***");
+                search_from = start + 3;
+            } else {
+                search_from = start + end_offset.max(1);
             }
         }
     }

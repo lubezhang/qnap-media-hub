@@ -477,11 +477,22 @@ pub async fn serve_file_download(
     headers: &HeaderMap,
 ) -> Response {
     let ct = mime_guess::from_path(path).first_or_octet_stream();
-    let etag = format!("\"{}-dl\"", filename.len());
+    let etag = match tokio::fs::metadata(path).await {
+        Ok(m) => {
+            let mtime_ms = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("\"{}-{}-dl\"", m.len(), mtime_ms)
+        }
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
     let (mut resp, _) =
         serve_file_with_range(path, method, headers, ct.as_ref(), etag, None).await;
     if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
-        let safe_name = filename.replace('"', "_").replace('\r', "").replace('\n', "");
+        let safe_name = filename.replace('"', "_").replace(['\r', '\n'], "");
         let encoded = urlencoding::encode(&safe_name);
         let disp = format!("attachment; filename=\"{safe_name}\"; filename*=UTF-8''{encoded}");
         if let Ok(hv) = HeaderValue::from_str(&disp) {
@@ -509,9 +520,21 @@ pub async fn stream_subtitle_vtt(
     let Ok(sub_index) = idx_clean.parse::<i32>() else {
         return json_error(StatusCode::BAD_REQUEST, "无效字幕索引");
     };
+    let Some(file) = state.db.get_media_file_by_id(&file_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体文件不存在");
+    };
+    if file.item_id != item_id {
+        return json_error(StatusCode::BAD_REQUEST, "文件不属于该条目");
+    }
     let Some(sub) = state.db.get_subtitle(&file_id, sub_index).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "未找到外挂字幕");
     };
+    const MAX_SUB_CONVERT_BYTES: u64 = 10 * 1024 * 1024;
+    if let Ok(meta) = tokio::fs::metadata(&sub.path).await {
+        if meta.len() > MAX_SUB_CONVERT_BYTES {
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "字幕文件超过 10MB 转换上限");
+        }
+    }
     let bytes = match tokio::fs::read(&sub.path).await {
         Ok(b) => b,
         Err(_) => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
