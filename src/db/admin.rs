@@ -161,6 +161,8 @@ impl Database {
             auto_collections_enabled: get_bool(&mut map, "auto_collections_enabled", d.auto_collections_enabled),
             min_collection_size: get_u32(&mut map, "min_collection_size", d.min_collection_size).clamp(1, 20),
             detect_local_extras: get_bool(&mut map, "detect_local_extras", d.detect_local_extras),
+            write_nfo_on_save: get_bool(&mut map, "write_nfo_on_save", d.write_nfo_on_save),
+            write_artwork_on_export: get_bool(&mut map, "write_artwork_on_export", d.write_artwork_on_export),
             auto_update_enabled: get_bool(&mut map, "auto_update_enabled", d.auto_update_enabled),
             auto_update_install: get_bool(&mut map, "auto_update_install", d.auto_update_install),
             update_channel: match get_non_empty(&mut map, "update_channel", d.update_channel).as_str() {
@@ -245,6 +247,8 @@ impl Database {
             ("auto_collections_enabled", b(s.auto_collections_enabled).to_string()),
             ("min_collection_size", s.min_collection_size.clamp(1, 20).to_string()),
             ("detect_local_extras", b(s.detect_local_extras).to_string()),
+            ("write_nfo_on_save", b(s.write_nfo_on_save).to_string()),
+            ("write_artwork_on_export", b(s.write_artwork_on_export).to_string()),
             ("auto_update_enabled", b(s.auto_update_enabled).to_string()),
             ("auto_update_install", b(s.auto_update_install).to_string()),
             (

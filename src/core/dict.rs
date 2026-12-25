@@ -439,6 +439,8 @@ fn build_catalog() -> DictionaryCatalog {
         ],
         show_orderings: vec![
             DictOption::basic("tmdbAiring", "TMDB 播出顺序"),
+            DictOption::basic("tmdbAbsolute", "TMDB 绝对集号"),
+            DictOption::basic("tmdbDvd", "TMDB DVD / 分组顺序"),
             DictOption::basic("tvdbAiring", "TVDB 播出顺序"),
             DictOption::basic("tvdbDvd", "TVDB DVD 顺序"),
             DictOption::basic("tvdbAbsolute", "TVDB 绝对集号"),
@@ -904,6 +906,8 @@ pub fn normalize_show_ordering(raw: &str) -> String {
     match trimmed.to_ascii_lowercase().as_str() {
         "" => String::new(),
         "tmdbairing" => "tmdbAiring".to_string(),
+        "tmdbabsolute" => "tmdbAbsolute".to_string(),
+        "tmdbdvd" => "tmdbDvd".to_string(),
         "tvdbairing" => "tvdbAiring".to_string(),
         "tvdbdvd" => "tvdbDvd".to_string(),
         "tvdbabsolute" => "tvdbAbsolute".to_string(),

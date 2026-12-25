@@ -1182,6 +1182,112 @@ async fn scan_single_library_inner(
 }
 
 /// 局部目录增量扫描（供 `watcher` 在 `partial_scan_on_change` 开启时避免全库 WalkDir）。
+/// 按路径规范化并严格校验目标路径是否位于媒体库根目录内（拒绝 `..` 越权）。
+/// 若目标路径在磁盘上存在且为普通文件，会自动收敛到其父目录。
+pub fn resolve_library_scan_paths(
+    lib: &LibraryRecord,
+    raw_paths: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    if raw_paths.is_empty() {
+        return Err("请至少提供一个待扫描路径".to_string());
+    }
+    let lib_roots: Vec<PathBuf> = lib
+        .paths
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)))
+        .collect();
+    if lib_roots.is_empty() {
+        return Err("媒体库未配置根目录".to_string());
+    }
+
+    let mut out = Vec::new();
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(trimmed);
+        if candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("路径不允许包含 '..'".to_string());
+        }
+        let resolved = if candidate.exists() {
+            let canon = std::fs::canonicalize(candidate)
+                .map_err(|e| format!("无法解析路径 {trimmed}: {e}"))?;
+            if canon.is_file() {
+                canon.parent().map(Path::to_path_buf).unwrap_or(canon)
+            } else {
+                canon
+            }
+        } else {
+            // 文件或目录已被删除：词法规范化，若末段带视频扩展名则取其父目录
+            let mut clean = PathBuf::new();
+            for comp in candidate.components() {
+                if !matches!(comp, std::path::Component::CurDir) {
+                    clean.push(comp.as_os_str());
+                }
+            }
+            if parser::has_video_extension(&clean) {
+                clean.parent().map(Path::to_path_buf).unwrap_or(clean)
+            } else {
+                clean
+            }
+        };
+
+        let in_lib = lib_roots.iter().any(|r| resolved.starts_with(r));
+        if !in_lib {
+            return Err(format!("目标路径不在媒体库「{}」目录范围内: {trimmed}", lib.name));
+        }
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    if out.is_empty() {
+        return Err("请至少提供一个有效的待扫描路径".to_string());
+    }
+    Ok(out)
+}
+
+pub(super) fn sync_item_local_extras(
+    db: &Database,
+    lib_id: &str,
+    item_id: &str,
+    media_dir: &Path,
+    video_stem: Option<&str>,
+    exclusive_dir: bool,
+) {
+    let detect = db
+        .get_settings()
+        .map(|s| s.detect_local_extras)
+        .unwrap_or(true);
+    if !detect {
+        return;
+    }
+    let found = parser::discover_local_extras(media_dir, video_stem, exclusive_dir);
+    let now = now_iso();
+    let records: Vec<crate::db::MediaExtraRecord> = found
+        .into_iter()
+        .map(|ex| {
+            let p_str = ex.path.to_string_lossy().to_string();
+            crate::db::MediaExtraRecord {
+                id: format!("extra_{}", crate::db::stable_id(&format!("extra:{p_str}"))),
+                item_id: item_id.to_string(),
+                library_id: lib_id.to_string(),
+                extra_type: ex.extra_type,
+                title: ex.title,
+                path: p_str,
+                size: ex.size,
+                mtime_ms: ex.mtime_ms,
+                container: ex.container,
+                updated_at: now.clone(),
+            }
+        })
+        .collect();
+    let _ = db.replace_media_extras_for_item(item_id, lib_id, &records);
+}
+
 pub async fn scan_library_dirs_with_probe(
     db: &Database,
     paths: &AppPaths,
@@ -1229,17 +1335,36 @@ pub async fn scan_library_dirs_with_probe(
 
     if valid_dirs.is_empty() {
         drop(guard);
-        return scan_library_with_probe(db, paths, library_id, probe, events).await;
+        db.finish_scan_job(
+            job_id,
+            "failed",
+            0,
+            0,
+            0,
+            0,
+            Some("目标路径不在媒体库目录范围内"),
+        )?;
+        return Err("目标路径不在媒体库目录范围内".to_string());
     }
 
+    let custom_ignores: Vec<String> = settings
+        .custom_ignore_patterns
+        .lines()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .collect();
     let existing_states = db.list_library_file_scan_states(&lib.id).unwrap_or_default();
     let mut dir_exists_any = false;
     for (root, dir) in &valid_dirs {
         if !dir.is_dir() {
-            // 目录已被删除：仅将该目录前缀下已登记文件列为 stale
+            // 若目标路径恰好等于媒体库根目录且不可读，疑似挂盘离线，跳过 stale 清理防误删
+            if dir == root {
+                tracing::warn!(path = %dir.display(), "局部扫描检测到媒体库根目录不可读（疑似挂盘离线），跳过 stale 清理");
+                continue;
+            }
             let prefix = dir.to_string_lossy().to_string();
             for p in existing_states.keys() {
-                if p.starts_with(&prefix) {
+                if p == &prefix || p.starts_with(&format!("{prefix}/")) {
                     existing_in_dirs.push(p.clone());
                 }
             }
@@ -1252,13 +1377,57 @@ pub async fn scan_library_dirs_with_probe(
                 existing_in_dirs.push(p.clone());
             }
         }
-        if let Ok(entries) = fs::read_dir(dir) {
-            for ent in entries.flatten() {
-                let fp = ent.path();
-                if fp.is_file() && parser::is_video_file(&fp) {
-                    candidate_files.push((root.clone(), fp));
+        let walk_dir = dir.clone();
+        let walk_root = root.clone();
+        let custom_pats = custom_ignores.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let root_ignore = PlexIgnoreRules::load_for_dir(&walk_root, &walk_root);
+            let match_custom = |p: &Path| -> bool {
+                if custom_pats.is_empty() {
+                    return false;
                 }
-            }
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let s = p.to_string_lossy().to_ascii_lowercase();
+                custom_pats.iter().any(|pat| {
+                    let pat_clean = pat.trim_matches('*');
+                    !pat_clean.is_empty() && (name.contains(pat_clean) || s.contains(pat_clean))
+                })
+            };
+            let mut files: Vec<PathBuf> = WalkDir::new(&walk_dir)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.file_type().is_dir() && e.depth() > 0 {
+                        let name = e.file_name().to_string_lossy();
+                        if parser::is_ignored_dir_name(&name)
+                            || root_ignore.is_dir_ignored(e.path())
+                            || match_custom(e.path())
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_type().is_file()
+                        && !root_ignore.is_file_ignored(e.path())
+                        && !match_custom(e.path())
+                        && parser::is_video_file(e.path())
+                })
+                .map(|e| e.into_path())
+                .collect();
+            files.sort();
+            files
+        })
+        .await
+        .unwrap_or_default();
+        for fp in found {
+            candidate_files.push((root.clone(), fp));
         }
     }
 
@@ -1324,6 +1493,12 @@ pub async fn scan_library_dirs_with_probe(
         None
     };
 
+    let mut dir_counts: HashMap<PathBuf, usize> = HashMap::new();
+    for (_, fp) in &candidate_files {
+        if let Some(p) = fp.parent() {
+            *dir_counts.entry(p.to_path_buf()).or_insert(0) += 1;
+        }
+    }
     let mut seen_series: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
     let total: i64 = candidate_files.len() as i64;
@@ -1359,12 +1534,17 @@ pub async fn scan_library_dirs_with_probe(
         } else if lib.collection_type == "other" {
             other::process_other_video(db, &lib, &file_path, active_probe).await
         } else {
+            let dir_file_count = file_path
+                .parent()
+                .and_then(|d| dir_counts.get(d))
+                .copied()
+                .unwrap_or(1);
             movie::process_movie(
                 db,
                 paths,
                 &lib,
                 &file_path,
-                1,
+                dir_file_count,
                 allow_local_assets,
                 allow_auto_collections,
                 plex_agent.as_ref(),

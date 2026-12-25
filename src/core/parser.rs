@@ -180,6 +180,163 @@ pub fn has_video_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone)]
+pub struct DiscoveredExtra {
+    pub extra_type: String,
+    pub title: String,
+    pub path: std::path::PathBuf,
+    pub size: i64,
+    pub mtime_ms: i64,
+    pub container: String,
+}
+
+fn classify_extra_dir(dir_name: &str) -> Option<&'static str> {
+    let lower = dir_name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "trailers" | "trailer" => Some("Trailer"),
+        "behind the scenes" | "behindthescenes" => Some("BehindTheScenes"),
+        "deleted scenes" | "deletedscenes" => Some("DeletedScene"),
+        "featurettes" | "featurette" => Some("Featurette"),
+        "interviews" | "interview" => Some("Interview"),
+        "scenes" | "scene" => Some("Scene"),
+        "shorts" | "short" => Some("Short"),
+        "extras" | "extra" | "bonus" | "other" => Some("Extra"),
+        _ => None,
+    }
+}
+
+fn classify_extra_suffix(stem: &str) -> Option<(&'static str, String)> {
+    let lower = stem.to_ascii_lowercase();
+    if lower == "trailer" || lower == "movie-trailer" {
+        return Some(("Trailer", "预告片".to_string()));
+    }
+    let rules: &[(&str, &str)] = &[
+        ("-trailer", "Trailer"),
+        ("-behindthescenes", "BehindTheScenes"),
+        ("-deleted", "DeletedScene"),
+        ("-featurette", "Featurette"),
+        ("-interview", "Interview"),
+        ("-scene", "Scene"),
+        ("-short", "Short"),
+        ("-other", "Extra"),
+    ];
+    for (suffix, etype) in rules {
+        if lower.ends_with(suffix) {
+            let cut = stem.len().saturating_sub(suffix.len());
+            let base = stem.get(..cut).unwrap_or(stem).trim().trim_end_matches(['-', '_', '.', ' ']);
+            let title = if base.is_empty() {
+                (*etype).to_string()
+            } else {
+                base.replace(['.', '_'], " ")
+            };
+            return Some((etype, title));
+        }
+    }
+    None
+}
+
+fn build_discovered_extra(path: &Path, extra_type: &str, title: String) -> Option<DiscoveredExtra> {
+    let ext = path.extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
+    if !VIDEO_EXTS.contains(&ext.as_str()) {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Some(DiscoveredExtra {
+        extra_type: extra_type.to_string(),
+        title,
+        path: path.to_path_buf(),
+        size: meta.len() as i64,
+        mtime_ms,
+        container: ext,
+    })
+}
+
+/// 发现本地预告片与花絮文件（兼容 Plex 同目录尾缀与 Extras/Trailers/Featurettes 等子目录）。
+/// 当 `video_stem` 提供且该目录存在多部正片时，仅匹配前缀匹配的尾缀花絮以防串片。
+pub fn discover_local_extras(
+    media_dir: &Path,
+    video_stem: Option<&str>,
+    exclusive_dir: bool,
+) -> Vec<DiscoveredExtra> {
+    let mut out = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let Ok(entries) = fs::read_dir(media_dir) else {
+        return out;
+    };
+    let stem_lower = video_stem.map(|s| s.to_ascii_lowercase());
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        if p.is_file() {
+            let Some(fstem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some((etype, title)) = classify_extra_suffix(fstem) else {
+                continue;
+            };
+            if !exclusive_dir {
+                if let Some(ref base) = stem_lower {
+                    let fl = fstem.to_ascii_lowercase();
+                    if !fl.starts_with(base.as_str()) {
+                        continue;
+                    }
+                }
+            }
+            let key = p.to_string_lossy().to_string();
+            if seen_paths.insert(key) {
+                if let Some(ex) = build_discovered_extra(&p, etype, title) {
+                    out.push(ex);
+                }
+            }
+        } else if p.is_dir() && exclusive_dir {
+            let Some(etype) = classify_extra_dir(fname) else {
+                continue;
+            };
+            if let Ok(sub_entries) = fs::read_dir(&p) {
+                for se in sub_entries.flatten() {
+                    let sp = se.path();
+                    if !sp.is_file() {
+                        continue;
+                    }
+                    let Some(sfname) = sp.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if sfname.starts_with('.') {
+                        continue;
+                    }
+                    let key = sp.to_string_lossy().to_string();
+                    if !seen_paths.insert(key) {
+                        continue;
+                    }
+                    let stitle = sp
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.replace(['.', '_'], " "))
+                        .unwrap_or_else(|| etype.to_string());
+                    if let Some(ex) = build_discovered_extra(&sp, etype, stitle) {
+                        out.push(ex);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn container_from_path(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())

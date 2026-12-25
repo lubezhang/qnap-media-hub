@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::db::now_iso;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 9;
+pub const LATEST_SCHEMA_VERSION: i32 = 10;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -59,6 +59,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 9 {
         migrate_v9(conn)?;
+    }
+    if current_version < 10 {
+        migrate_v10(conn)?;
     }
     Ok(())
 }
@@ -522,6 +525,103 @@ CREATE INDEX IF NOT EXISTS idx_media_items_parent_type_idx
 
     tx.commit()
         .map_err(|e| format!("提交 v9 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+/// v10：新增 `media_people`（演员/导演反查与相似推荐索引表）与 `media_extras`（本地花絮/预告片索引表）。
+fn migrate_v10(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("开启 v10 迁移事务失败: {e}"))?;
+
+    tx.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS media_people (
+    item_id     TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    person_id   TEXT NOT NULL,
+    person_name TEXT NOT NULL,
+    person_type TEXT NOT NULL DEFAULT 'Actor',
+    role        TEXT,
+    thumb       TEXT,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_id, person_id, person_type)
+);
+CREATE INDEX IF NOT EXISTS idx_media_people_person_id ON media_people(person_id);
+CREATE INDEX IF NOT EXISTS idx_media_people_name ON media_people(person_name COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS media_extras (
+    id         TEXT PRIMARY KEY,
+    item_id    TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    extra_type TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    path       TEXT NOT NULL UNIQUE,
+    size       INTEGER NOT NULL DEFAULT 0,
+    mtime_ms   INTEGER NOT NULL DEFAULT 0,
+    container  TEXT NOT NULL DEFAULT 'mp4',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_extras_item_type ON media_extras(item_id, extra_type);
+CREATE INDEX IF NOT EXISTS idx_media_extras_library ON media_extras(library_id);
+"#,
+    )
+    .map_err(|e| format!("执行 v10 建表迁移失败: {e}"))?;
+
+    // 回填存量 media_items.people_json 至 media_people
+    let existing_people_rows: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, people_json FROM media_items
+                 WHERE people_json IS NOT NULL AND people_json != '' AND people_json != '[]'",
+            )
+            .map_err(|e| format!("读取存量演职员失败: {e}"))?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("遍历存量演职员失败: {e}"))?;
+        mapped.flatten().collect()
+    };
+    {
+        let mut ins = tx
+            .prepare(
+                "INSERT OR REPLACE INTO media_people (item_id, person_id, person_name, person_type, role, thumb, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|e| format!("准备回填 media_people 语句失败: {e}"))?;
+        for (item_id, people_json) in existing_people_rows {
+            if let Ok(people) = serde_json::from_str::<Vec<crate::db::PersonEntry>>(&people_json) {
+                for (idx, p) in people.into_iter().enumerate() {
+                    let name = p.name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let pid = crate::db::canonical_person_id(name);
+                    let ptype = if p.person_type.trim().is_empty() {
+                        "Actor"
+                    } else {
+                        p.person_type.trim()
+                    };
+                    let _ = ins.execute(params![
+                        item_id,
+                        pid,
+                        name,
+                        ptype,
+                        p.role,
+                        p.thumb,
+                        idx as i32
+                    ]);
+                }
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v10 失败: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("提交 v10 迁移事务失败: {e}"))?;
     Ok(())
 }
 

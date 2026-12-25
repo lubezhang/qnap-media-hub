@@ -113,6 +113,40 @@ pub struct TmdbSeasonMetadata {
     pub episodes: Vec<TmdbEpisodeMetadata>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbEpisodeGroupSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub group_type: i32,
+    pub group_type_label: String,
+    pub episode_count: i64,
+    pub group_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TmdbEpisodeGroupDetail {
+    pub id: String,
+    pub name: String,
+    pub group_type: i32,
+    pub seasons: Vec<TmdbSeasonMetadata>,
+    pub flat_episodes: Vec<TmdbEpisodeMetadata>,
+}
+
+fn episode_group_type_label(t: i32) -> &'static str {
+    match t {
+        1 => "原始播出顺序",
+        2 => "绝对集号",
+        3 => "DVD 顺序",
+        4 => "数字版",
+        5 => "故事线",
+        6 => "制作顺序",
+        7 => "电视版",
+        _ => "自定义分组",
+    }
+}
+
 pub struct TmdbClient {
     http: Client,
     api_base: String,
@@ -923,6 +957,128 @@ impl TmdbClient {
         })
     }
 
+    /// 获取剧集可用的 TMDB Episode Groups（支持 DVD / Absolute / 故事线 / 分季重写）。
+    pub async fn fetch_tv_episode_groups(
+        &self,
+        tmdb_id: &str,
+    ) -> Result<Vec<TmdbEpisodeGroupSummary>, String> {
+        let path = format!("/tv/{tmdb_id}/episode_groups");
+        let resp: EpisodeGroupsListResponse = self
+            .get_json(&path, &[], "TMDB 获取剧集分组列表失败")
+            .await?;
+        Ok(resp
+            .results
+            .into_iter()
+            .map(|g| TmdbEpisodeGroupSummary {
+                id: g.id,
+                name: g.name,
+                description: g.description.unwrap_or_default(),
+                group_type: g.group_type,
+                group_type_label: episode_group_type_label(g.group_type).to_string(),
+                episode_count: g.episode_count,
+                group_count: g.group_count,
+            })
+            .collect())
+    }
+
+    /// 拉取单个 TMDB Episode Group 详情，展开为分季列表与绝对集数扁平表。
+    pub async fn fetch_tv_episode_group_detail(
+        &self,
+        group_id: &str,
+    ) -> Result<TmdbEpisodeGroupDetail, String> {
+        let path = format!("/tv/episode_group/{group_id}");
+        let resp: EpisodeGroupDetailResponse = self
+            .get_json(
+                &path,
+                &[("language", self.language.as_str())],
+                "TMDB 获取剧集分组详情失败",
+            )
+            .await?;
+        let mut groups = resp.groups;
+        groups.sort_by_key(|g| g.order);
+
+        let mut seasons = Vec::new();
+        let mut flat_episodes = Vec::new();
+        for g in groups {
+            let season_number = if g.order >= 0 { g.order } else { 1 };
+            let mut eps = g.episodes;
+            eps.sort_by_key(|e| e.order.unwrap_or(e.episode_number));
+            let mut season_eps = Vec::with_capacity(eps.len());
+            for (idx, ep) in eps.into_iter().enumerate() {
+                let mapped_num = (idx as i32) + 1;
+                let meta = TmdbEpisodeMetadata {
+                    episode_number: mapped_num,
+                    name: ep.name.filter(|x| !x.trim().is_empty()),
+                    overview: ep.overview.filter(|x| !x.trim().is_empty()),
+                    air_date: ep.air_date.filter(|x| !x.trim().is_empty()),
+                    rating: match ep.vote_count {
+                        Some(vc) if vc <= 3 => None,
+                        _ => ep.vote_average,
+                    },
+                    runtime_minutes: ep.runtime,
+                    still_path: ep.still_path,
+                };
+                flat_episodes.push(meta.clone());
+                season_eps.push(meta);
+            }
+            seasons.push(TmdbSeasonMetadata {
+                season_number,
+                name: g.name.filter(|x| !x.trim().is_empty()),
+                overview: None,
+                poster_path: None,
+                episodes: season_eps,
+            });
+        }
+
+        // 若当前语言缺失简介，补拉一次 en-US 回填
+        let missing_any = flat_episodes.iter().any(|e| e.overview.is_none());
+        if missing_any && self.language != "en-US" {
+            if let Ok(en_resp) = self
+                .get_json::<EpisodeGroupDetailResponse>(
+                    &path,
+                    &[("language", "en-US")],
+                    "TMDB 获取英文剧集分组详情失败",
+                )
+                .await
+            {
+                let mut en_groups = en_resp.groups;
+                en_groups.sort_by_key(|g| g.order);
+                let mut en_flat: Vec<TvGroupEpisodeItem> = Vec::new();
+                for eg in en_groups {
+                    let mut e_eps = eg.episodes;
+                    e_eps.sort_by_key(|e| e.order.unwrap_or(e.episode_number));
+                    en_flat.extend(e_eps);
+                }
+                for (dst, en) in flat_episodes.iter_mut().zip(en_flat.iter()) {
+                    if dst.name.is_none() {
+                        dst.name = en.name.clone().filter(|x| !x.trim().is_empty());
+                    }
+                    if dst.overview.is_none() {
+                        dst.overview = en.overview.clone().filter(|x| !x.trim().is_empty());
+                    }
+                }
+                let mut cursor = 0usize;
+                for s in &mut seasons {
+                    for ep in &mut s.episodes {
+                        if let Some(f) = flat_episodes.get(cursor) {
+                            ep.name = f.name.clone();
+                            ep.overview = f.overview.clone();
+                        }
+                        cursor += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(TmdbEpisodeGroupDetail {
+            id: resp.id,
+            name: resp.name,
+            group_type: resp.group_type,
+            seasons,
+            flat_episodes,
+        })
+    }
+
     // ---------- 图片质量优选算法（复刻 Plex TheMovieDB.bundle） ----------
 
     async fn fetch_best_images(
@@ -1384,6 +1540,57 @@ struct TvSeasonDetail {
 #[derive(Deserialize)]
 struct TvEpisodeItem {
     episode_number: i32,
+    name: Option<String>,
+    overview: Option<String>,
+    air_date: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
+    runtime: Option<i64>,
+    still_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EpisodeGroupsListResponse {
+    #[serde(default)]
+    results: Vec<EpisodeGroupListItem>,
+}
+
+#[derive(Deserialize)]
+struct EpisodeGroupListItem {
+    id: String,
+    name: String,
+    description: Option<String>,
+    #[serde(rename = "type")]
+    group_type: i32,
+    #[serde(default)]
+    episode_count: i64,
+    #[serde(default)]
+    group_count: i64,
+}
+
+#[derive(Deserialize)]
+struct EpisodeGroupDetailResponse {
+    id: String,
+    name: String,
+    #[serde(rename = "type")]
+    group_type: i32,
+    #[serde(default)]
+    groups: Vec<EpisodeGroupSeasonItem>,
+}
+
+#[derive(Deserialize)]
+struct EpisodeGroupSeasonItem {
+    name: Option<String>,
+    #[serde(default)]
+    order: i32,
+    #[serde(default)]
+    episodes: Vec<TvGroupEpisodeItem>,
+}
+
+#[derive(Deserialize)]
+struct TvGroupEpisodeItem {
+    episode_number: i32,
+    order: Option<i32>,
     name: Option<String>,
     overview: Option<String>,
     air_date: Option<String>,

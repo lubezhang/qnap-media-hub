@@ -217,7 +217,7 @@ ${DATA_DIR}/
 └── qnap-media-hub.pid        # 进程 PID 文件
 ```
 
-### 5.2 SQLite PRAGMA 与核心表（Schema v9）
+### 5.2 SQLite PRAGMA 与核心表（Schema v10）
 
 ```sql
 PRAGMA page_size = 4096;
@@ -232,7 +232,7 @@ PRAGMA journal_size_limit = 67108864;  -- 限制 WAL 体积 64MB
 PRAGMA wal_autocheckpoint = 1000;
 ```
 
-核心表（Schema v9，源码见 [schema.rs](../../src/db/schema.rs) 与 [migrations.rs](../../src/db/migrations.rs)）：`users`、`user_library_permissions`、`user_preferences`、`access_tokens`、`libraries`、`media_items`、`media_items_fts`（FTS5 trigram，按 `rowid` 定位更新）、`media_files`、`media_streams`、`external_subtitles`、`user_media_stream_prefs`、`user_item_data`、`collections`、`collection_items`、`playlists`、`playlist_items`、`playback_history`、`webhooks`、`alerts_log`、`settings`、`scan_jobs`、`schema_migrations`。v9 新增 `idx_user_item_data_resume_pos` 与 `idx_media_items_parent_type_idx` 覆盖索引，并引入 `settings` / `machine_id` / `genres` / `library_id` 进程内缓存；HTTP 层挂载 `CompressionLayer` gzip 压缩（跳过音视频/图片/二进制流），Jellyfin 与 Plex 共用原子写盘 + mtime/size 指纹缩略图缓存。
+核心表（Schema v10，源码见 [schema.rs](../../src/db/schema.rs) 与 [migrations.rs](../../src/db/migrations.rs)）：`users`、`user_library_permissions`、`user_preferences`、`access_tokens`、`libraries`、`media_items`、`media_items_fts`（FTS5 trigram，按 `rowid` 定位更新）、`media_people`（演员/导演反查与相似推荐索引）、`media_extras`（本地预告片与花絮索引）、`media_files`、`media_streams`、`external_subtitles`、`user_media_stream_prefs`、`user_item_data`、`collections`、`collection_items`、`playlists`、`playlist_items`、`playback_history`、`webhooks`、`alerts_log`、`settings`、`scan_jobs`、`schema_migrations`。v9 新增 `idx_user_item_data_resume_pos` 与 `idx_media_items_parent_type_idx` 覆盖索引，v10 新增 `media_people` / `media_extras` 并配套按路径局部扫描、媒体库体检中心、可选 Kodi `.nfo`/海报回写、TMDB Episode Groups / 绝对集号、热备份安全还原与跨平台观影进度迁移；HTTP 层挂载 `CompressionLayer` gzip 压缩（跳过音视频/图片/二进制流），Jellyfin 与 Plex 共用原子写盘 + mtime/size 指纹缩略图缓存。
 
 ---
 

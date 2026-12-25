@@ -129,6 +129,17 @@
           addItem('unlock', '取消匹配', () => unmatchItem(item.id));
         }
       }
+      if (t === 'Movie' || t === 'Series' || t === 'Episode') {
+        addItem('download', '导出 NFO（含海报）', async () => {
+          try {
+            const r = await api(`/api/admin/media/${encodeURIComponent(item.id)}/export-nfo`, {
+              method: 'POST',
+              body: JSON.stringify({ include_artwork: true, include_episodes: true, overwrite: true }),
+            });
+            toast(`已导出 NFO ${r.nfo_written} 份、海报/剧照 ${r.artwork_written} 份`);
+          } catch (e) { toast(e.message, false); }
+        });
+      }
       if (isPlayable && fileCount > 1) {
         addItem('split', '拆分多个版本', () => splitVersions(item.id));
       }
@@ -664,7 +675,14 @@
               <label>刮削分集排序 (showOrdering)
                 <select id="em-pref-show-ordering">${dict.optionsHtml('show_orderings', prefs.showOrdering || prefs.show_ordering || '', { emptyLabel: '跟随媒体库' })}</select>
               </label>
-              <div></div>
+              <label>TMDB 季分组 (Episode Group)
+                <div class="inline-controls">
+                  <input id="em-pref-tmdb-group" value="${escapeHtml(prefs.tmdbEpisodeGroupId || prefs.tmdb_episode_group_id || '')}" placeholder="可选，如 5ab53c6a..." list="em-tmdb-group-list">
+                  <button type="button" class="btn small" id="em-fetch-tmdb-groups">获取分组</button>
+                </div>
+                <datalist id="em-tmdb-group-list"></datalist>
+                <div id="em-tmdb-group-hint" class="muted small" style="margin-top:4px"></div>
+              </label>
             </div>` : ''}
           <div class="card" style="background:var(--bg);margin-top:12px">
             <div class="small muted">外部标识</div>
@@ -678,6 +696,41 @@
           <button type="submit" class="btn primary">保存更改</button>
         </div>
       </form>`, { size: 'large-modal' });
+
+    const fetchGrpBtn = $('#em-fetch-tmdb-groups', body);
+    if (fetchGrpBtn) {
+      fetchGrpBtn.onclick = async () => {
+        const hint = $('#em-tmdb-group-hint', body);
+        const dl = $('#em-tmdb-group-list', body);
+        const tid = String(item.tmdb_id || '').trim();
+        if (!/^\d+$/.test(tid)) {
+          hint.textContent = '当前剧集尚未绑定数字 TMDB ID，请先使用「修复匹配」。';
+          return;
+        }
+        hint.textContent = '正在从 TMDB 获取可用分组…';
+        try {
+          const list = await api(`/api/admin/tmdb/tv/${encodeURIComponent(tid)}/episode-groups`);
+          if (!Array.isArray(list) || !list.length) {
+            hint.textContent = 'TMDB 暂无该剧集的自定义分组。';
+            return;
+          }
+          dl.innerHTML = list.map((g) => `<option value="${escapeHtml(g.id)}">${escapeHtml(`${g.name} · ${g.group_type_label} (${g.group_count}组/${g.episode_count}集)`)}</option>`).join('');
+          const first = list[0];
+          hint.innerHTML = `找到 ${list.length} 个分组：` + list.slice(0, 6).map((g) => `<button type="button" class="btn ghost small" data-pick-eg="${escapeHtml(g.id)}">${escapeHtml(g.name)} (${escapeHtml(g.group_type_label)})</button>`).join(' ');
+          hint.querySelectorAll('[data-pick-eg]').forEach((b) => {
+            b.onclick = () => {
+              $('#em-pref-tmdb-group', body).value = b.dataset.pickEg;
+              toast(`已选中分组 ${b.textContent}`);
+            };
+          });
+          if (!$('#em-pref-tmdb-group', body).value && first) {
+            $('#em-pref-tmdb-group', body).focus();
+          }
+        } catch (e) {
+          hint.textContent = e.message;
+        }
+      };
+    }
 
     // Tab switching + lazy artwork candidates
     let artLoaded = false;
@@ -838,6 +891,11 @@
         const soOv = $('#em-pref-show-ordering', body).value;
         if (soOv) nextPrefs.showOrdering = soOv;
         else { delete nextPrefs.showOrdering; delete nextPrefs.show_ordering; }
+      }
+      if ($('#em-pref-tmdb-group', body)) {
+        const gid = $('#em-pref-tmdb-group', body).value.trim();
+        if (gid) nextPrefs.tmdbEpisodeGroupId = gid;
+        else { delete nextPrefs.tmdbEpisodeGroupId; delete nextPrefs.tmdb_episode_group_id; }
       }
 
       try {

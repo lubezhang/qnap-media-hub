@@ -606,6 +606,17 @@ pub(super) async fn process_movie(
     let sub_start = streams.iter().map(|s| s.stream_index).max().unwrap_or(-1) + 1;
     let subs = parser::discover_external_subtitles(video_path, sub_start);
     db.replace_streams_and_subs(&file_id, &streams, &subs)?;
+    if let Some(parent_dir) = video_path.parent() {
+        let vstem = video_path.file_stem().and_then(|s| s.to_str());
+        super::sync_item_local_extras(
+            db,
+            &lib.id,
+            &item_id,
+            parent_dir,
+            vstem,
+            dir_file_count <= 1,
+        );
+    }
 
     if allow_auto_collections {
         if let Some(cname) = col_name

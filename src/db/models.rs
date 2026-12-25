@@ -325,6 +325,36 @@ pub struct ScanJobRecord {
     pub error_message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaExtraRecord {
+    pub id: String,
+    pub item_id: String,
+    pub library_id: String,
+    pub extra_type: String,
+    pub title: String,
+    pub path: String,
+    pub size: i64,
+    pub mtime_ms: i64,
+    pub container: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonSummary {
+    pub id: String,
+    pub name: String,
+    pub person_type: String,
+    pub thumb: Option<String>,
+    pub item_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioSummary {
+    pub id: String,
+    pub name: String,
+    pub item_count: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ItemQuery {
     pub library_id: Option<String>,
@@ -336,7 +366,9 @@ pub struct ItemQuery {
     pub ids: Vec<String>,
     pub search_term: Option<String>,
     pub person: Option<String>,
+    pub person_ids: Vec<String>,
     pub genre: Option<String>,
+    pub studio: Option<String>,
     pub recursive: bool,
     pub sort_by: Option<String>,
     pub sort_desc: bool,
@@ -656,6 +688,12 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub detect_local_extras: bool,
 
+    // NFO 与本地海报可选回写（默认关闭，不污染用户磁盘）
+    #[serde(default)]
+    pub write_nfo_on_save: bool,
+    #[serde(default)]
+    pub write_artwork_on_export: bool,
+
     // GitHub 自动更新
     #[serde(default = "default_true")]
     pub auto_update_enabled: bool,
@@ -757,6 +795,8 @@ impl Default for AppSettings {
             auto_collections_enabled: true,
             min_collection_size: default_min_collection_size(),
             detect_local_extras: true,
+            write_nfo_on_save: false,
+            write_artwork_on_export: false,
             auto_update_enabled: true,
             auto_update_install: false,
             update_channel: default_update_channel(),

@@ -42,7 +42,9 @@
             </div>
             <div class="actions lib-actions">
               <button class="btn primary small" data-scan-id="${escapeHtml(l.id)}">扫描</button>
+              <button class="btn small" data-scanpath-id="${escapeHtml(l.id)}">局部扫描</button>
               <button class="btn small" data-refmeta-id="${escapeHtml(l.id)}">刷新元数据</button>
+              <button class="btn small" data-exportnfo-id="${escapeHtml(l.id)}">导出 NFO</button>
               <button class="btn small" data-trash-id="${escapeHtml(l.id)}">清空回收站</button>
               <button class="btn small" data-edit-id="${escapeHtml(l.id)}">编辑</button>
               <button class="btn danger small" data-del-id="${escapeHtml(l.id)}">删除</button>
@@ -64,6 +66,50 @@
           toast(r.status === 'stopped'
             ? `扫描已停止（已处理 ${r.processed_files} 个文件）`
             : `扫描完成：处理 ${r.processed_files} 个文件`);
+        } catch (e) { toast(e.message, false); }
+      };
+    });
+    root.querySelectorAll('[data-scanpath-id]').forEach((b) => {
+      b.onclick = () => {
+        const lib = libs.find((x) => x.id === b.dataset.scanpathId);
+        if (!lib) return;
+        const firstRoot = (lib.paths || [])[0] || '';
+        const example = `curl -X POST "${location.origin}/api/admin/libraries/${encodeURIComponent(lib.id)}/scan-path" \\\n  -H "X-Emby-Token: <管理员Token>" -H "Content-Type: application/json" \\\n  -d '{"path":"${firstRoot}/某部影片或剧集目录"}'`;
+        const body = window.QI.openModal(`局部扫描 · ${lib.name}`, `
+          <div class="muted small" style="margin-bottom:10px">仅递归扫描指定子目录（适合联动 MoviePilot / Radarr / Sonarr 入库回调，减少机械盘唤醒）。</div>
+          <label>目标子目录或文件路径（须位于媒体库根目录内）
+            <input id="sp-path-input" value="${escapeHtml(firstRoot)}" placeholder="/share/Media/Movies/NewMovie">
+          </label>
+          <div class="small muted" style="margin-top:10px">自动化联动示例：</div>
+          <pre class="console-box" style="max-height:110px;font-size:11px;margin-top:4px">${escapeHtml(example)}</pre>
+          <div class="actions end" style="margin-top:12px">
+            <button type="button" class="btn" id="sp-cancel">取消</button>
+            <button type="button" class="btn primary" id="sp-run">开始局部扫描</button>
+          </div>`);
+        $('#sp-cancel', body).onclick = () => window.QI.closeModal();
+        $('#sp-run', body).onclick = async () => {
+          const p = $('#sp-path-input', body).value.trim();
+          if (!p) return toast('请输入目标路径', false);
+          try {
+            const r = await api(`/api/admin/libraries/${encodeURIComponent(lib.id)}/scan-path`, {
+              method: 'POST',
+              body: JSON.stringify({ path: p }),
+            });
+            window.QI.closeModal();
+            toast(`局部扫描完成：处理 ${r.processed_files} 个文件`);
+          } catch (e) { toast(e.message, false); }
+        };
+      };
+    });
+    root.querySelectorAll('[data-exportnfo-id]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm('确认导出该媒体库所有电影/剧集的 Kodi 兼容 .nfo 到对应视频目录？（已有 NFO 默认跳过）')) return;
+        try {
+          const r = await api(`/api/admin/libraries/${encodeURIComponent(b.dataset.exportnfoId)}/export-nfo`, {
+            method: 'POST',
+            body: JSON.stringify({ overwrite: false }),
+          });
+          toast(`导出完成：写入 NFO ${r.nfo_written} 份、图片 ${r.artwork_written} 份、跳过 ${r.skipped} 份`);
         } catch (e) { toast(e.message, false); }
       };
     });
@@ -144,11 +190,51 @@
         <h3>历史数据库备份（${backups.length} 份）</h3>
         ${backups.length ? `
           <table class="data-table">
-            <thead><tr><th>文件名</th><th>大小</th><th>创建时间</th></tr></thead>
+            <thead><tr><th>文件名</th><th>大小</th><th>创建时间</th><th style="width:90px">操作</th></tr></thead>
             <tbody>
-              ${backups.map((b) => `<tr><td><code>${escapeHtml(b.name)}</code></td><td>${formatBytes(b.size)}</td><td class="muted small">${formatTime(b.modified_at)}</td></tr>`).join('')}
+              ${backups.map((b) => `<tr><td><code>${escapeHtml(b.name)}</code></td><td>${formatBytes(b.size)}</td><td class="muted small">${formatTime(b.modified_at)}</td><td><button type="button" class="btn small danger" data-restore-name="${escapeHtml(b.name)}">还原</button></td></tr>`).join('')}
             </tbody>
           </table>` : '<div class="muted">暂无本地备份文件</div>'}
+        <div class="job-row" style="margin-top:12px">
+          <div><strong>上传 .db 备份文件还原</strong><div class="muted small">自动校验 SQLite 完整性与管理员账号，并先行生成 <code>pre-restore-*.db</code> 安全快照</div></div>
+          <div class="inline-controls">
+            <input type="file" id="ts-restore-file" accept=".db,.sqlite,.sqlite3" style="max-width:220px">
+            <button type="button" class="btn danger small" id="ts-restore-upload">上传并还原</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>观影进度迁移（导入 / 导出）</h3>
+        <div class="job-row">
+          <div><strong>导出我的观影进度</strong><div class="muted small">导出标准化 JSON（含 TMDB/IMDb/剧集季集号），便于备份或跨实例迁移</div></div>
+          <button type="button" class="btn small" id="ts-exp-prog">导出进度 JSON</button>
+        </div>
+        <div style="margin-top:10px;display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
+          <label>来源格式
+            <select id="ts-imp-fmt">
+              <option value="auto">自动识别</option>
+              <option value="qnap_hub">QnapMediaHub 原生</option>
+              <option value="trakt">Trakt JSON</option>
+              <option value="jellyfin">Jellyfin / Emby Items</option>
+              <option value="plex">Plex MediaContainer</option>
+            </select>
+          </label>
+          <label>合并策略
+            <select id="ts-imp-mode">
+              <option value="merge">智能合并（保留已看与最大进度）</option>
+              <option value="overwrite">覆盖目标条目进度</option>
+            </select>
+          </label>
+          <label>选择进度 JSON 文件
+            <input type="file" id="ts-imp-file" accept=".json,application/json">
+          </label>
+        </div>
+        <div class="inline-controls" style="margin-top:10px">
+          <button type="button" class="btn small" id="ts-imp-preview">预览匹配</button>
+          <button type="button" class="btn primary small" id="ts-imp-run">确认导入</button>
+        </div>
+        <div id="ts-imp-result" class="muted small" style="margin-top:8px"></div>
       </div>`;
 
     $('#ts-dl-logs', root).onclick = async () => {
@@ -176,6 +262,64 @@
       try { const r = await api('/api/admin/maintenance/empty-trash', { method: 'POST' }); toast(r.message); }
       catch (e) { toast(e.message, false); }
     };
+    root.querySelectorAll('[data-restore-name]').forEach((b) => {
+      b.onclick = async () => {
+        const name = b.dataset.restoreName;
+        if (!confirm(`确定将数据库还原为「${name}」？\n系统会自动在 backups/ 保留当前数据库的前置快照。`)) return;
+        try {
+          const r = await api('/api/admin/maintenance/restore-db', {
+            method: 'POST',
+            body: JSON.stringify({ name }),
+          });
+          toast(r.message || '数据库已还原');
+          renderTroubleshooting(root);
+        } catch (e) { toast(e.message, false); }
+      };
+    });
+    $('#ts-restore-upload', root).onclick = async () => {
+      const f = $('#ts-restore-file', root).files?.[0];
+      if (!f) return toast('请先选择 .db 备份文件', false);
+      if (!confirm(`确定上传「${f.name}」并覆盖当前数据库？\n系统会先校验完整性并保留前置快照。`)) return;
+      try {
+        const res = await fetch('/api/admin/maintenance/restore-db/upload', {
+          method: 'POST',
+          headers: state.token ? { 'X-Emby-Token': state.token } : {},
+          body: f,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        toast(data.message || '数据库已还原');
+        renderTroubleshooting(root);
+      } catch (e) { toast(e.message, false); }
+    };
+    $('#ts-exp-prog', root).onclick = async () => {
+      try { await downloadFile('/api/admin/migration/progress/export', 'qnap-media-hub-progress.json'); toast('已开始导出观影进度'); }
+      catch (e) { toast(e.message, false); }
+    };
+    const runProgImport = async (dryRun) => {
+      const f = $('#ts-imp-file', root).files?.[0];
+      if (!f) return toast('请先选择进度 JSON 文件', false);
+      let parsed;
+      try { parsed = JSON.parse(await f.text()); }
+      catch { return toast('JSON 文件格式无效', false); }
+      const box = $('#ts-imp-result', root);
+      try {
+        const r = await api('/api/admin/migration/progress/import', {
+          method: 'POST',
+          body: JSON.stringify({
+            format: $('#ts-imp-fmt', root).value,
+            merge_mode: $('#ts-imp-mode', root).value,
+            dry_run: dryRun,
+            data: parsed,
+          }),
+        });
+        const sample = (r.unmatched_samples || []).slice(0, 6).join('、');
+        box.innerHTML = `${dryRun ? '预览完成' : '导入完成'}（格式 <code>${escapeHtml(r.format_detected)}</code>）：总计 ${r.total_records} 条，匹配 ${r.matched} 条，${dryRun ? '预计更新' : '已更新'} ${r.updated} 条，跳过 ${r.skipped} 条，未匹配 ${r.unmatched} 条${sample ? `（示例：${escapeHtml(sample)}）` : ''}`;
+        toast(dryRun ? '预览匹配完成' : `已导入 ${r.updated} 条观影进度`);
+      } catch (e) { toast(e.message, false); }
+    };
+    $('#ts-imp-preview', root).onclick = () => runProgImport(true);
+    $('#ts-imp-run', root).onclick = () => runProgImport(false);
   }
 
   let consoleCleanup = null;

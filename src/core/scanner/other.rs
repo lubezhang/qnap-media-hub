@@ -19,7 +19,6 @@ pub(super) async fn process_other_video(
 
     if let Some(existing) = db.get_media_file_by_path(&path_str)? {
         if existing.fingerprint == fingerprint {
-            db.touch_media_file_seen(&path_str, &seen_at)?;
             return Ok(true);
         }
     }

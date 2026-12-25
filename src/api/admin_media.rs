@@ -2190,3 +2190,30 @@ pub async fn batch_media(
     }
     Json(json!({ "ok": true, "processed": processed })).into_response()
 }
+
+pub async fn get_tmdb_episode_groups(
+    State(state): State<AppState>,
+    AxumPath(tmdb_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let clean_id = tmdb_id.trim();
+    if clean_id.is_empty() || !clean_id.bytes().all(|b| b.is_ascii_digit()) {
+        return json_error(StatusCode::BAD_REQUEST, "无效的 TMDB 剧集 ID");
+    }
+    let settings = state.db.get_settings().unwrap_or_default();
+    let Some(client) = crate::core::tmdb::TmdbClient::from_settings(&settings) else {
+        return json_error(StatusCode::BAD_REQUEST, "请先在系统设置中配置 TMDB API Key");
+    };
+    match client.fetch_tv_episode_groups(clean_id).await {
+        Ok(groups) => Json(groups).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}

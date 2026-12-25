@@ -99,6 +99,7 @@
 
           <div class="nav-group-label">管理</div>
           ${item('#!/settings/manage/libraries', 'library', '媒体库管理')}
+          ${item('#!/settings/manage/health', 'sparkles', '体检与治理')}
           ${item('#!/settings/manage/troubleshooting', 'wrench', '故障排除')}
           ${item('#!/settings/manage/console', 'terminal', '控制台')}
         ` : ''}
@@ -180,6 +181,7 @@
 
       // Manage
       if (currentHash === '#!/settings/manage/libraries') return await window.QnapManage.renderManageLibraries(root);
+      if (currentHash === '#!/settings/manage/health') return await window.QnapHealth.renderLibraryHealth(root);
       if (currentHash === '#!/settings/manage/troubleshooting') return await window.QnapManage.renderTroubleshooting(root);
       if (currentHash === '#!/settings/manage/console') return await window.QnapManage.renderConsole(root);
 

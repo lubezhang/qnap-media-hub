@@ -989,6 +989,21 @@ pub async fn edit_media(
                     item_id: Some(item.id.clone()),
                     reason: "updated".to_string(),
                 });
+            if let Ok(settings) = state.db.get_settings() {
+                if settings.write_nfo_on_save {
+                    let db_c = state.db.clone();
+                    let paths_c = state.paths.clone();
+                    let item_id_c = item.id.clone();
+                    let inc_art = settings.write_artwork_on_export;
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = crate::core::nfo_writer::export_item_nfo(
+                            &db_c, &paths_c, &item_id_c, inc_art, true, true,
+                        ) {
+                            tracing::warn!(item_id = %item_id_c, error = %e, "保存元数据后自动回写 NFO 失败");
+                        }
+                    });
+                }
+            }
             Json(item).into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "媒体条目不存在"),
@@ -1933,4 +1948,420 @@ pub async fn updater_log(
         .clamp(10, 1000);
     let log = state.updater.read_updater_log(&state.paths, max_lines);
     Json(json!({ "log": log })).into_response()
+}
+
+// ---------- NFO 回写导出 ----------
+
+#[derive(Deserialize, Default)]
+pub struct ExportNfoRequest {
+    #[serde(default)]
+    pub include_artwork: Option<bool>,
+    #[serde(default)]
+    pub include_episodes: Option<bool>,
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+}
+
+pub async fn export_media_nfo(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let req: ExportNfoRequest = if body.is_empty() {
+        ExportNfoRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let include_artwork = req.include_artwork.unwrap_or(settings.write_artwork_on_export);
+    let include_episodes = req.include_episodes.unwrap_or(true);
+    let overwrite = req.overwrite.unwrap_or(true);
+    let db_c = state.db.clone();
+    let paths_c = state.paths.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::core::nfo_writer::export_item_nfo(
+            &db_c,
+            &paths_c,
+            &id,
+            include_artwork,
+            include_episodes,
+            overwrite,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("导出任务异常: {e}")));
+    match res {
+        Ok(out) => Json(out).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn export_library_nfo(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let req: ExportNfoRequest = if body.is_empty() {
+        ExportNfoRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let include_artwork = req.include_artwork.unwrap_or(settings.write_artwork_on_export);
+    let overwrite = req.overwrite.unwrap_or(false);
+    let db_c = state.db.clone();
+    let paths_c = state.paths.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::core::nfo_writer::export_library_nfo(
+            &db_c,
+            &paths_c,
+            &id,
+            include_artwork,
+            overwrite,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("批量导出任务异常: {e}")));
+    match res {
+        Ok(out) => Json(out).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+// ---------- 媒体库体检 / 治理中心 ----------
+
+pub async fn audit_library(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let library_id = query
+        .get("library_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let tab = query
+        .get("tab")
+        .cloned()
+        .unwrap_or_else(|| "unmatched".to_string());
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50);
+    let offset = query
+        .get("offset")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let db_c = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        db_c.audit_query(library_id.as_deref(), &tab, limit, offset)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("体检查询异常: {e}")));
+    match res {
+        Ok(r) => Json(r).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+// ---------- 数据库安全还原 ----------
+
+#[derive(Deserialize)]
+pub struct RestoreBackupRequest {
+    pub name: String,
+}
+
+pub async fn maintenance_restore_db(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<RestoreBackupRequest>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let name = req.name.trim();
+    if name.is_empty()
+        || !name.ends_with(".db")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        return json_error(StatusCode::BAD_REQUEST, "无效的备份文件名");
+    }
+    let backup_dir = state
+        .paths
+        .db_path
+        .parent()
+        .unwrap_or(&state.paths.data_dir)
+        .join("backups");
+    let candidate = backup_dir.join(name);
+    let db_c = state.db.clone();
+    let backup_dir_c = backup_dir.clone();
+    let name_owned = name.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        db_c.restore_from_file(&candidate, &backup_dir_c)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("数据库还原任务异常: {e}")));
+    match res {
+        Ok(pre_name) => {
+            state.events.emit_alert(
+                &state.db,
+                "warning",
+                "maintenance",
+                "数据库已从历史备份还原",
+                Some(&format!("来源: {name_owned}，前置快照: {pre_name}")),
+            );
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::LibraryUpdated { library_id: None });
+            Json(json!({
+                "ok": true,
+                "restored_from": name_owned,
+                "pre_restore_backup": pre_name,
+                "message": format!("数据库已还原，已自动保留前置快照 {pre_name}")
+            }))
+            .into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+pub async fn maintenance_restore_db_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Body,
+) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+    if let Err(e) = fs::create_dir_all(&state.paths.tmp_dir) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("创建临时目录失败: {e}"));
+    }
+    let tmp_path = state
+        .paths
+        .tmp_dir
+        .join(format!("restore-upload-{}.db", uuid::Uuid::new_v4().simple()));
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _guard = Guard(tmp_path.clone());
+
+    let mut file = match tokio::fs::File::create(&tmp_path).await {
+        Ok(f) => f,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("写入临时文件失败: {e}")),
+    };
+    let mut stream = body.into_data_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else {
+            return json_error(StatusCode::BAD_REQUEST, "上传流读取中断");
+        };
+        written = written.saturating_add(bytes.len() as u64);
+        if written > MAX_UPLOAD_BYTES {
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "上传备份文件超过 256MB 限制");
+        }
+        if file.write_all(&bytes).await.is_err() {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "写入上传备份失败");
+        }
+    }
+    if file.flush().await.is_err() {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "刷新上传备份失败");
+    }
+    drop(file);
+
+    let backup_dir = state
+        .paths
+        .db_path
+        .parent()
+        .unwrap_or(&state.paths.data_dir)
+        .join("backups");
+    let db_c = state.db.clone();
+    let cand_c = tmp_path.clone();
+    let backup_dir_c = backup_dir.clone();
+    let res = tokio::task::spawn_blocking(move || db_c.restore_from_file(&cand_c, &backup_dir_c))
+        .await
+        .unwrap_or_else(|e| Err(format!("数据库还原任务异常: {e}")));
+    match res {
+        Ok(pre_name) => {
+            state.events.emit_alert(
+                &state.db,
+                "warning",
+                "maintenance",
+                "数据库已从上传文件还原",
+                Some(&format!("前置快照: {pre_name}")),
+            );
+            state
+                .events
+                .publish(crate::core::events::ServerEvent::LibraryUpdated { library_id: None });
+            Json(json!({
+                "ok": true,
+                "pre_restore_backup": pre_name,
+                "message": format!("数据库已从上传文件还原，前置快照：{pre_name}")
+            }))
+            .into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+// ---------- 老用户观影进度迁移（导出 / 导入） ----------
+
+pub async fn export_progress(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let target_uid = query
+        .get("user_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| user.id.clone());
+    if target_uid != user.id && !user.is_admin {
+        return json_error(StatusCode::FORBIDDEN, "仅管理员可导出其他用户的观影进度");
+    }
+    let db_c = state.db.clone();
+    let uid_c = target_uid.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::core::progress_sync::export_user_progress(&db_c, &uid_c)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("导出进度异常: {e}")));
+    match res {
+        Ok(bundle) => {
+            let body = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                )
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static(
+                        "attachment; filename=\"qnap-media-hub-progress.json\"",
+                    ),
+                )
+                .body(axum::body::Body::from(body))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ImportProgressRequest {
+    #[serde(default = "default_auto_fmt")]
+    pub format: String,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default = "default_merge_mode")]
+    pub merge_mode: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    pub data: Value,
+}
+
+fn default_auto_fmt() -> String {
+    "auto".to_string()
+}
+
+fn default_merge_mode() -> String {
+    "merge".to_string()
+}
+
+pub async fn import_progress(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<ImportProgressRequest>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let target_uid = req
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&user.id)
+        .to_string();
+    let Some(target_user) = state.db.get_user_by_id(&target_uid).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "目标用户不存在");
+    };
+    let (fmt_detected, entries) =
+        match crate::core::progress_sync::parse_progress_payload(&req.format, &req.data) {
+            Ok(v) => v,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+        };
+    let allowed = acl::visible_library_ids(&state.db, &target_user).unwrap_or(None);
+    let db_c = state.db.clone();
+    let merge_c = req.merge_mode.clone();
+    let dry_run = req.dry_run;
+    let res = tokio::task::spawn_blocking(move || {
+        crate::core::progress_sync::import_user_progress(
+            &db_c,
+            &target_uid,
+            allowed.as_deref(),
+            &fmt_detected,
+            &entries,
+            &merge_c,
+            dry_run,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("导入进度异常: {e}")));
+    match res {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
 }

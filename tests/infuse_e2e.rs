@@ -525,9 +525,25 @@ async fn infuse_direct_mode_full_flow() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let leo = &detail_with_people["People"][0];
+    let expected_pid = qnap_media_hub::db::canonical_person_id("莱昂纳多");
     assert_eq!(leo["Name"], "莱昂纳多");
-    assert_eq!(leo["Id"], "person_p_0123456789abcdef");
+    assert_eq!(leo["Id"], expected_pid);
     assert_eq!(leo["PrimaryImageTag"], "p_0123456789abcdef");
+
+    let avatar_resp_canonical = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Items/{expected_pid}/Images/Primary"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(avatar_resp_canonical.status(), StatusCode::OK);
+    assert_eq!(
+        collect_bytes(avatar_resp_canonical.into_body()).await,
+        mock_avatar
+    );
 
     let avatar_resp = app
         .clone()
@@ -2374,4 +2390,211 @@ async fn jellyfin_downloaded_external_subtitles_work_for_infuse_direct() {
     assert_eq!(vtt_map_resp.status(), StatusCode::OK);
     let vtt_map_body = String::from_utf8(collect_bytes(vtt_map_resp.into_body()).await).unwrap();
     assert!(vtt_map_body.contains("X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000"));
+}
+
+#[tokio::test]
+async fn jellyfin_persons_studios_similar_ancestors_and_extras() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let movies_dir = tmp.path().join("media").join("Movies");
+    let m1_dir = movies_dir.join("Dune (2021)");
+    let m2_dir = movies_dir.join("Blade Runner 2049 (2017)");
+    let trailers_dir = m1_dir.join("Trailers");
+    let extras_dir = m1_dir.join("Extras");
+    fs::create_dir_all(&trailers_dir).unwrap();
+    fs::create_dir_all(&extras_dir).unwrap();
+    fs::create_dir_all(&m2_dir).unwrap();
+
+    fs::write(m1_dir.join("Dune.2021.mkv"), b"MAIN_MOVIE_1_CONTENT").unwrap();
+    fs::write(
+        m1_dir.join("movie.nfo"),
+        r#"<movie>
+            <title>沙丘</title><year>2021</year>
+            <genre>科幻</genre><genre>冒险</genre>
+            <studio>Legendary Pictures</studio>
+            <actor><name>Denis Villeneuve</name><role>Director</role></actor>
+            <director>Denis Villeneuve</director>
+            <uniqueid type="tmdb">438631</uniqueid>
+        </movie>"#,
+    )
+    .unwrap();
+    let trailer_bytes = b"TRAILER_206_RANGE_DATA_0123456789";
+    fs::write(trailers_dir.join("Official Trailer.mp4"), trailer_bytes).unwrap();
+    fs::write(extras_dir.join("Making Of.mp4"), b"BEHIND_THE_SCENES_MOCK").unwrap();
+
+    fs::write(m2_dir.join("Blade.Runner.2049.2017.mkv"), b"MAIN_MOVIE_2_CONTENT").unwrap();
+    fs::write(
+        m2_dir.join("movie.nfo"),
+        r#"<movie>
+            <title>银翼杀手2049</title><year>2017</year>
+            <genre>科幻</genre>
+            <studio>Legendary Pictures</studio>
+            <director>Denis Villeneuve</director>
+            <uniqueid type="tmdb">335984</uniqueid>
+        </movie>"#,
+    )
+    .unwrap();
+
+    let paths = AppPaths::from_data_dir(data_dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
+    let cfg = paths.load_or_create_config().unwrap();
+    let state = AppState::new(Arc::new(cfg), Arc::new(paths.clone()), db);
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/Users/AuthenticateByName")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "Username": "admin", "Pw": "admin123" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["AccessToken"].as_str().unwrap().to_string();
+    let user_id = login["User"]["Id"].as_str().unwrap().to_string();
+
+    let (st, _, lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("X-Emby-Token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "电影",
+                    "collection_type": "movies",
+                    "paths": [movies_dir.to_string_lossy()],
+                    "prefer_nfo": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let lib_id = lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{lib_id}/scan"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1) /Persons 与 /Items?PersonIds=... 跨片反查
+    let (st, _, persons) = send_json(
+        &app,
+        Request::get("/Persons?SearchTerm=Denis")
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(persons["TotalRecordCount"], 1);
+    let pid = persons["Items"][0]["Id"].as_str().unwrap().to_string();
+    assert!(pid.starts_with("person_"));
+
+    let (st, _, by_person) = send_json(
+        &app,
+        Request::get(format!("/Items?PersonIds={pid}&Recursive=true"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_person["TotalRecordCount"], 2, "应跨片反查出两部电影");
+    let m1_id = by_person["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["Name"] == "沙丘")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2) /Studios
+    let (st, _, studios) = send_json(
+        &app,
+        Request::get("/Studios")
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(studios["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["Name"] == "Legendary Pictures" && s["ChildCount"] == 2));
+
+    // 3) /Similar 与 /Ancestors
+    let (st, _, similar) = send_json(
+        &app,
+        Request::get(format!("/Items/{m1_id}/Similar"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(similar["TotalRecordCount"], 1);
+    assert_eq!(similar["Items"][0]["Name"], "银翼杀手2049");
+
+    let (st, _, ancestors) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Items/{m1_id}/Ancestors"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ancestors.as_array().unwrap().len(), 1);
+    assert_eq!(ancestors[0]["Id"], lib_id);
+
+    // 4) /LocalTrailers 与 /SpecialFeatures + 206 Range 直连播放
+    let (st, _, trailers) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Items/{m1_id}/LocalTrailers"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(trailers.as_array().unwrap().len(), 1);
+    let trailer_id = trailers[0]["Id"].as_str().unwrap().to_string();
+
+    let (st, _, specials) = send_json(
+        &app,
+        Request::get(format!("/Users/{user_id}/Items/{m1_id}/SpecialFeatures"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(specials.as_array().unwrap().len(), 1);
+
+    let stream_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Videos/{trailer_id}/stream?static=true"))
+                .header("X-Emby-Token", &token)
+                .header(header::RANGE, "bytes=0-6")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::PARTIAL_CONTENT);
+    let chunk = collect_bytes(stream_resp.into_body()).await;
+    assert_eq!(&chunk[..], b"TRAILER");
 }

@@ -138,12 +138,42 @@ pub async fn section_refresh(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
+    let Some(lib) = state.db.get_library(&section_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体库不存在");
+    };
+    let target_dirs = if let Some(raw_path) = query.get("path").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match scanner::resolve_library_scan_paths(&lib, &[raw_path.to_string()]) {
+            Ok(dirs) => Some(dirs),
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+        }
+    } else {
+        None
+    };
     let db = state.db.clone();
     let paths = state.paths.clone();
     let probe = state.probe.clone();
     let events = state.events.clone();
     tokio::spawn(async move {
-        let _ = scanner::scan_library_with_probe(&db, &paths, &section_id, Some(&probe), Some(&events)).await;
+        if let Some(dirs) = target_dirs {
+            let _ = scanner::scan_library_dirs_with_probe(
+                &db,
+                &paths,
+                &section_id,
+                &dirs,
+                Some(&probe),
+                Some(&events),
+            )
+            .await;
+        } else {
+            let _ = scanner::scan_library_with_probe(
+                &db,
+                &paths,
+                &section_id,
+                Some(&probe),
+                Some(&events),
+            )
+            .await;
+        }
     });
     StatusCode::OK.into_response()
 }

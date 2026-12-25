@@ -647,8 +647,72 @@ pub async fn rematch_item_by_tmdb(
         }
     }
 
-    // 若重新绑定剧集，同步刷新已入库各季和分集元数据
+    // 若重新绑定剧集，同步刷新已入库各季和分集元数据（支持 TMDB Episode Groups / 绝对集号）
     if is_series {
+        let explicit_group_id = item
+            .item_prefs
+            .get("tmdbEpisodeGroupId")
+            .or_else(|| item.item_prefs.get("tmdb_episode_group_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let eff_ordering = {
+            let from_item = item
+                .item_prefs
+                .get("showOrdering")
+                .or_else(|| item.item_prefs.get("show_ordering"))
+                .and_then(|v| v.as_str())
+                .map(crate::core::dict::normalize_show_ordering)
+                .unwrap_or_default();
+            if !from_item.is_empty() {
+                from_item
+            } else if let Some(ref lib) = lib_opt {
+                let fl = crate::core::dict::normalize_show_ordering(&lib.agent_prefs.show_ordering);
+                if !fl.is_empty() {
+                    fl
+                } else {
+                    crate::core::dict::normalize_show_ordering(&settings.plex_show_ordering)
+                }
+            } else {
+                crate::core::dict::normalize_show_ordering(&settings.plex_show_ordering)
+            }
+        };
+        let tmdb_eg_detail = if let Some(ref client) = tmdb_opt {
+            if plex_client_used.is_none() && public_client_used.is_none() {
+                let desired_gt = match eff_ordering.as_str() {
+                    "tmdbAbsolute" | "tvdbAbsolute" => Some(2),
+                    "tmdbDvd" | "tvdbDvd" => Some(3),
+                    _ => None,
+                };
+                let gid_opt = if let Some(gid) = explicit_group_id {
+                    Some(gid)
+                } else if let Some(gt) = desired_gt {
+                    client
+                        .fetch_tv_episode_groups(&tm.tmdb_id)
+                        .await
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|g| g.group_type == gt))
+                        .map(|g| g.id)
+                } else {
+                    None
+                };
+                if let Some(gid) = gid_opt {
+                    client.fetch_tv_episode_group_detail(&gid).await.ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let eg_is_abs = tmdb_eg_detail
+            .as_ref()
+            .is_some_and(|d| d.group_type == 2)
+            || matches!(eff_ordering.as_str(), "tmdbAbsolute" | "tvdbAbsolute");
+
         let sq = ItemQuery {
             series_id: Some(item.id.clone()),
             item_types: vec!["Season".to_string()],
@@ -658,7 +722,19 @@ pub async fn rematch_item_by_tmdb(
         if let Ok((seasons, _)) = db.query_items("", &sq) {
             for mut s in seasons {
                 let Some(sn) = s.season_number else { continue };
-                let sm = if let Some(ref pa) = plex_client_used {
+                let sm = if let Some(ref eg) = tmdb_eg_detail {
+                    eg.seasons
+                        .iter()
+                        .find(|x| x.season_number == sn)
+                        .cloned()
+                        .unwrap_or(crate::core::tmdb::TmdbSeasonMetadata {
+                            season_number: sn,
+                            name: None,
+                            overview: None,
+                            poster_path: None,
+                            episodes: vec![],
+                        })
+                } else if let Some(ref pa) = plex_client_used {
                     let Some((_, skey)) = item.plex_guid.as_deref().and_then(parse_plex_id) else {
                         continue;
                     };
@@ -733,7 +809,23 @@ pub async fn rematch_item_by_tmdb(
                 if let Ok((eps, _)) = db.query_items("", &eq) {
                     for mut ep in eps {
                         let Some(en) = ep.episode_number else { continue };
-                        let Some(tep) = sm.episodes.iter().find(|e| e.episode_number == en) else {
+                        let found_tep = if eg_is_abs && en > 0 {
+                            tmdb_eg_detail
+                                .as_ref()
+                                .and_then(|d| d.flat_episodes.get((en - 1) as usize))
+                                .or_else(|| sm.episodes.iter().find(|e| e.episode_number == en))
+                        } else {
+                            sm.episodes.iter().find(|e| e.episode_number == en).or_else(|| {
+                                if en > 0 {
+                                    tmdb_eg_detail
+                                        .as_ref()
+                                        .and_then(|d| d.flat_episodes.get((en - 1) as usize))
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        let Some(tep) = found_tep else {
                             continue;
                         };
                         if let Some(ref n) = tep.name {

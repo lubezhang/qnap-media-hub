@@ -139,23 +139,27 @@ fn jellyfin_router() -> Router<AppState> {
         .route("/Items/Root", get(jellyfin::get_root_folder))
         .route("/Users/{user_id}/Items/Root", get(jellyfin::get_root_folder))
         .route("/Genres", get(jellyfin::get_genres))
-        .route("/Persons", get(jellyfin::empty_query_result))
-        .route("/Studios", get(jellyfin::empty_query_result))
+        .route("/Persons", get(jellyfin::get_persons))
+        .route("/Persons/{name}", get(jellyfin::get_person_by_name))
+        .route("/Studios", get(jellyfin::get_studios))
         // 条目查询
         .route("/Items", get(jellyfin::get_items))
         .route("/Items/Latest", get(jellyfin::get_latest_items))
         .route("/UserItems/Resume", get(jellyfin::get_resume_items))
         .route("/Items/{item_id}", get(jellyfin::get_item_detail_by_id))
-        .route("/Items/{item_id}/Similar", get(jellyfin::empty_query_result))
+        .route("/Items/{item_id}/Similar", get(jellyfin::get_similar_items_by_id))
+        .route("/Items/{item_id}/Ancestors", get(jellyfin::get_ancestors_by_id))
+        .route("/Items/{item_id}/LocalTrailers", get(jellyfin::get_local_trailers_by_id))
+        .route("/Items/{item_id}/SpecialFeatures", get(jellyfin::get_special_features_by_id))
         .route("/Items/{item_id}/ThemeMedia", get(jellyfin::get_theme_media))
         .route("/Users/{user_id}/Items", get(jellyfin::get_user_items))
         .route("/Users/{user_id}/Items/Latest", get(jellyfin::get_latest_items))
         .route("/Users/{user_id}/Items/Resume", get(jellyfin::get_resume_items))
         .route("/Users/{user_id}/Items/{item_id}", get(jellyfin::get_item_detail))
-        .route("/Users/{user_id}/Items/{item_id}/SpecialFeatures", get(jellyfin::empty_array))
-        .route("/Users/{user_id}/Items/{item_id}/LocalTrailers", get(jellyfin::empty_array))
-        .route("/Users/{user_id}/Items/{item_id}/Ancestors", get(jellyfin::empty_array))
-        .route("/Users/{user_id}/Items/{item_id}/Similar", get(jellyfin::empty_query_result))
+        .route("/Users/{user_id}/Items/{item_id}/SpecialFeatures", get(jellyfin::get_special_features))
+        .route("/Users/{user_id}/Items/{item_id}/LocalTrailers", get(jellyfin::get_local_trailers))
+        .route("/Users/{user_id}/Items/{item_id}/Ancestors", get(jellyfin::get_ancestors))
+        .route("/Users/{user_id}/Items/{item_id}/Similar", get(jellyfin::get_similar_items))
         .route("/Users/{user_id}/Items/{item_id}/Intros", get(jellyfin::empty_query_result))
         // 播放列表
         .route("/Playlists", post(jellyfin::create_playlist))
@@ -431,11 +435,15 @@ pub fn build_app(state: AppState) -> Router {
             put(admin::update_library).delete(admin::delete_library),
         )
         .route("/api/admin/libraries/{id}/scan", post(admin::scan_one))
+        .route("/api/admin/libraries/{id}/scan-path", post(admin::scan_library_path))
+        .route("/api/admin/libraries/{id}/export-nfo", post(admin_ext::export_library_nfo))
         .route("/api/admin/scan", post(admin::scan_all))
         .route("/api/admin/media", get(admin::list_media))
         .route("/api/admin/media/{id}/probe", post(admin::probe_media))
         .route("/api/admin/media/{id}/rematch", post(admin::rematch_media))
+        .route("/api/admin/media/{id}/export-nfo", post(admin_ext::export_media_nfo))
         .route("/api/admin/tmdb/search", get(admin::search_tmdb))
+        .route("/api/admin/tmdb/tv/{tmdb_id}/episode-groups", get(admin_media::get_tmdb_episode_groups))
         .route("/api/admin/metadata/search", get(admin::search_tmdb))
         .route(
             "/api/admin/users",
@@ -682,6 +690,25 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/admin/maintenance/backups",
             get(admin_ext::maintenance_list_backups),
+        )
+        .route(
+            "/api/admin/maintenance/restore-db",
+            post(admin_ext::maintenance_restore_db),
+        )
+        .route(
+            "/api/admin/maintenance/restore-db/upload",
+            post(admin_ext::maintenance_restore_db_upload)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route("/api/admin/audit", get(admin_ext::audit_library))
+        .route(
+            "/api/admin/migration/progress/export",
+            get(admin_ext::export_progress),
+        )
+        .route(
+            "/api/admin/migration/progress/import",
+            post(admin_ext::import_progress)
+                .layer(axum::extract::DefaultBodyLimit::max(20 * 1024 * 1024)),
         )
         .route(
             "/api/admin/diagnostics/logs/download",

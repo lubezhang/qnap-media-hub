@@ -38,6 +38,33 @@ impl Database {
         }))
     }
 
+    pub fn list_user_item_data_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<UserItemDataRecord>, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at
+                 FROM user_item_data WHERE user_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(UserItemDataRecord {
+                    user_id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    position_ticks: r.get(2)?,
+                    played: r.get::<_, i32>(3)? != 0,
+                    play_count: r.get(4)?,
+                    is_favorite: r.get::<_, i32>(5)? != 0,
+                    last_played_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     pub fn set_playback_progress(
         &self,
         user_id: &str,

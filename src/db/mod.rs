@@ -1,4 +1,5 @@
 mod admin;
+mod audit;
 mod collections;
 mod files;
 mod libraries;
@@ -11,7 +12,7 @@ mod users;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,14 +20,23 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, Row, Transaction};
 use uuid::Uuid;
 
+pub use audit::*;
 pub use files::LibraryFileScanState;
 pub use media::normalize_dedup_title;
 pub use models::*;
 
 const READ_POOL_SIZE: usize = 4;
 
+struct ReadPoolState {
+    idle: VecDeque<Connection>,
+    checked_out: usize,
+    draining: bool,
+}
+
 struct ReadPool {
-    idle: Mutex<VecDeque<Connection>>,
+    path: PathBuf,
+    capacity: usize,
+    state: Mutex<ReadPoolState>,
     cvar: Condvar,
 }
 
@@ -46,9 +56,14 @@ impl Deref for ReadConnGuard<'_> {
 impl Drop for ReadConnGuard<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            if let Ok(mut q) = self.pool.idle.lock() {
-                q.push_back(conn);
-                self.pool.cvar.notify_one();
+            if let Ok(mut st) = self.pool.state.lock() {
+                st.checked_out = st.checked_out.saturating_sub(1);
+                if st.draining {
+                    drop(conn);
+                } else {
+                    st.idle.push_back(conn);
+                }
+                self.pool.cvar.notify_all();
             }
         }
     }
@@ -70,55 +85,114 @@ impl Deref for DbReadGuard<'_> {
 }
 
 impl ReadPool {
+    fn open_one(path: &Path) -> Option<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).ok()?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 134217728;
+             PRAGMA temp_store = MEMORY;",
+        )
+        .ok()?;
+        Some(conn)
+    }
+
     fn open(path: &Path, size: usize) -> Option<Self> {
         let mut conns = VecDeque::with_capacity(size);
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         for _ in 0..size {
-            let conn = Connection::open_with_flags(path, flags).ok()?;
-            conn.execute_batch(
-                "PRAGMA query_only = ON;
-                 PRAGMA busy_timeout = 5000;
-                 PRAGMA cache_size = -16000;
-                 PRAGMA mmap_size = 134217728;
-                 PRAGMA temp_store = MEMORY;",
-            )
-            .ok()?;
-            conns.push_back(conn);
+            conns.push_back(Self::open_one(path)?);
         }
         Some(Self {
-            idle: Mutex::new(conns),
+            path: path.to_path_buf(),
+            capacity: size,
+            state: Mutex::new(ReadPoolState {
+                idle: conns,
+                checked_out: 0,
+                draining: false,
+            }),
             cvar: Condvar::new(),
         })
     }
 
     fn acquire(&self) -> Result<ReadConnGuard<'_>, String> {
-        let mut q = self
-            .idle
+        let mut st = self
+            .state
             .lock()
             .map_err(|_| "只读数据库锁异常".to_string())?;
         loop {
-            if let Some(conn) = q.pop_front() {
-                return Ok(ReadConnGuard {
-                    pool: self,
-                    conn: Some(conn),
-                });
+            if !st.draining {
+                if let Some(conn) = st.idle.pop_front() {
+                    st.checked_out += 1;
+                    return Ok(ReadConnGuard {
+                        pool: self,
+                        conn: Some(conn),
+                    });
+                }
             }
-            q = self
+            st = self
                 .cvar
-                .wait(q)
+                .wait(st)
                 .map_err(|_| "只读数据库条件变量异常".to_string())?;
         }
     }
 
+    fn drain_all(&self) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "只读数据库锁异常".to_string())?;
+        st.draining = true;
+        st.idle.clear();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while st.checked_out > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                st.draining = false;
+                for _ in st.idle.len()..self.capacity.saturating_sub(st.checked_out) {
+                    if let Some(c) = Self::open_one(&self.path) {
+                        st.idle.push_back(c);
+                    }
+                }
+                self.cvar.notify_all();
+                return Err("等待只读连接排空超时，请稍后重试".to_string());
+            }
+            let (guard, _) = self
+                .cvar
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .map_err(|_| "只读数据库条件变量异常".to_string())?;
+            st = guard;
+        }
+        st.idle.clear();
+        Ok(())
+    }
+
+    fn refill_and_resume(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.idle.clear();
+            for _ in 0..self.capacity {
+                if let Some(c) = Self::open_one(&self.path) {
+                    st.idle.push_back(c);
+                }
+            }
+            st.draining = false;
+            self.cvar.notify_all();
+        }
+    }
+
     fn close_all(&self) {
-        if let Ok(mut q) = self.idle.lock() {
-            q.clear();
+        if let Ok(mut st) = self.state.lock() {
+            st.draining = true;
+            st.idle.clear();
+            self.cvar.notify_all();
         }
     }
 }
 
 #[derive(Clone)]
 pub struct Database {
+    db_path: Arc<PathBuf>,
     write_conn: Arc<Mutex<Connection>>,
     read_pool: Option<Arc<ReadPool>>,
     pub(crate) token_touch_cache: Arc<Mutex<HashMap<String, Instant>>>,
@@ -138,16 +212,21 @@ pub fn stable_id(seed: &str) -> String {
         .to_string()
 }
 
-impl Database {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("创建数据库目录失败: {e}"))?;
-            }
-        }
-        let conn = Connection::open(path).map_err(|e| format!("打开 SQLite 失败: {e}"))?;
-        conn.execute_batch(
-            "PRAGMA page_size = 4096;
+pub fn canonical_person_id(name: &str) -> String {
+    format!(
+        "person_{}",
+        stable_id(&format!("person:{}", name.trim().to_ascii_lowercase()))
+    )
+}
+
+pub fn canonical_studio_id(name: &str) -> String {
+    format!(
+        "studio_{}",
+        stable_id(&format!("studio:{}", name.trim().to_ascii_lowercase()))
+    )
+}
+
+const WRITE_PRAGMAS: &str = "PRAGMA page_size = 4096;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
@@ -156,8 +235,17 @@ impl Database {
              PRAGMA mmap_size = 134217728;
              PRAGMA temp_store = MEMORY;
              PRAGMA journal_size_limit = 67108864;
-             PRAGMA wal_autocheckpoint = 1000;",
-        )
+             PRAGMA wal_autocheckpoint = 1000;";
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("创建数据库目录失败: {e}"))?;
+            }
+        }
+        let conn = Connection::open(path).map_err(|e| format!("打开 SQLite 失败: {e}"))?;
+        conn.execute_batch(WRITE_PRAGMAS)
         .map_err(|e| format!("设置 SQLite PRAGMA 失败: {e}"))?;
         conn.execute_batch(schema::INIT_SQL)
             .map_err(|e| format!("初始化数据库 schema 失败: {e}"))?;
@@ -179,6 +267,7 @@ impl Database {
         }
 
         let db = Self {
+            db_path: Arc::new(path.to_path_buf()),
             write_conn: Arc::new(Mutex::new(conn)),
             read_pool,
             token_touch_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -189,6 +278,28 @@ impl Database {
         };
         db.ensure_default_admin()?;
         Ok(db)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        self.db_path.as_path()
+    }
+
+    pub fn invalidate_all_caches(&self) {
+        if let Ok(mut g) = self.settings_cache.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.machine_id_cache.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.genres_cache.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.library_id_cache.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.token_touch_cache.lock() {
+            g.clear();
+        }
     }
 
     pub(crate) fn write_lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
@@ -328,6 +439,153 @@ impl Database {
         drop(conn);
         let size = std::fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
         Ok(size)
+    }
+
+    /// 安全热还原 SQLite 数据库：外部预校验 → 自动生成前置备份 → 排空连接池并原子替换 → 重开迁移与清缓存。
+    pub fn restore_from_file(
+        &self,
+        candidate_path: &Path,
+        backup_dir: &Path,
+    ) -> Result<String, String> {
+        const MAX_RESTORE_BYTES: u64 = 256 * 1024 * 1024;
+        if self.db_path.to_str() == Some(":memory:") {
+            return Err("内存数据库不支持热还原".to_string());
+        }
+        let meta = std::fs::metadata(candidate_path)
+            .map_err(|_| "待还原的备份文件不存在".to_string())?;
+        if !meta.is_file() || meta.len() < 4096 {
+            return Err("备份文件无效或体积过小".to_string());
+        }
+        if meta.len() > MAX_RESTORE_BYTES {
+            return Err("备份文件超过 256MB 安全上限".to_string());
+        }
+        {
+            use std::io::Read;
+            let mut magic = [0u8; 16];
+            let mut f = std::fs::File::open(candidate_path)
+                .map_err(|e| format!("无法读取备份文件: {e}"))?;
+            f.read_exact(&mut magic)
+                .map_err(|_| "备份文件头不完整".to_string())?;
+            if &magic != b"SQLite format 3\0" {
+                return Err("文件不是有效的 SQLite 数据库".to_string());
+            }
+        }
+
+        // 在不持有 live 锁的情况下完成完整只读校验
+        {
+            let chk = Connection::open_with_flags(
+                candidate_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| format!("打开候选数据库失败: {e}"))?;
+            let integrity: String = chk
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .map_err(|e| format!("完整性校验失败: {e}"))?;
+            if !integrity.eq_ignore_ascii_case("ok") {
+                return Err(format!("数据库完整性校验未通过: {integrity}"));
+            }
+            for tbl in ["users", "libraries", "media_items", "schema_migrations"] {
+                let exists: i64 = chk
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        params![tbl],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if exists == 0 {
+                    return Err(format!("备份文件缺少必要数据表: {tbl}"));
+                }
+            }
+            let cand_ver = migrations::current_version(&chk);
+            if cand_ver > migrations::LATEST_SCHEMA_VERSION {
+                return Err(format!(
+                    "备份数据库 Schema 版本 (v{cand_ver}) 高于当前程序支持版本 (v{})",
+                    migrations::LATEST_SCHEMA_VERSION
+                ));
+            }
+            let admin_cnt: i64 = chk
+                .query_row(
+                    "SELECT COUNT(*) FROM users WHERE is_admin != 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if admin_cnt < 1 {
+                return Err("备份文件中没有可用的管理员账号，拒绝还原".to_string());
+            }
+        }
+
+        // 1) 自动生成前置安全快照，确保误操作可回退
+        std::fs::create_dir_all(backup_dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+        let pre_name = format!(
+            "pre-restore-{}.db",
+            Utc::now().format("%Y%m%d-%H%M%S")
+        );
+        let pre_path = backup_dir.join(&pre_name);
+        self.vacuum_into_backup(&pre_path)?;
+
+        // 2) 独占写锁并排空全部只读连接
+        let mut write_guard = self.write_lock()?;
+        if let Some(ref pool) = self.read_pool {
+            pool.drain_all()?;
+        }
+
+        // 3) 刷写 WAL 并关闭旧写句柄
+        let _ = write_guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let placeholder = Connection::open_in_memory()
+            .map_err(|e| format!("创建临时内存连接失败: {e}"))?;
+        let old_conn = std::mem::replace(&mut *write_guard, placeholder);
+        drop(old_conn);
+
+        let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
+        let shm_path = PathBuf::from(format!("{}-shm", self.db_path.display()));
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&shm_path);
+
+        // 4) 原子复制覆盖目标数据库文件
+        let staging = self.db_path.with_extension("db.restore.tmp");
+        let copy_res = std::fs::copy(candidate_path, &staging)
+            .and_then(|_| std::fs::rename(&staging, self.db_path.as_path()));
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&staging);
+            // 尽力重开原数据库避免服务处于悬空状态
+            if let Ok(reopened) = Connection::open(self.db_path.as_path()) {
+                let _ = reopened.execute_batch(WRITE_PRAGMAS);
+                *write_guard = reopened;
+            }
+            if let Some(ref pool) = self.read_pool {
+                pool.refill_and_resume();
+            }
+            return Err(format!("替换数据库文件失败: {e}"));
+        }
+
+        // 5) 以生产 PRAGMA 重开并自动升级至最新 Schema
+        let mut new_conn = Connection::open(self.db_path.as_path())
+            .map_err(|e| format!("还原后重开数据库失败: {e}"))?;
+        if let Err(e) = new_conn
+            .execute_batch(WRITE_PRAGMAS)
+            .map_err(|e| format!("设置 PRAGMA 失败: {e}"))
+            .and_then(|_| {
+                new_conn
+                    .execute_batch(schema::INIT_SQL)
+                    .map_err(|e| format!("检查 schema 失败: {e}"))
+            })
+            .and_then(|_| migrations::run_migrations(&mut new_conn))
+        {
+            *write_guard = new_conn;
+            if let Some(ref pool) = self.read_pool {
+                pool.refill_and_resume();
+            }
+            return Err(e);
+        }
+        *write_guard = new_conn;
+        drop(write_guard);
+
+        if let Some(ref pool) = self.read_pool {
+            pool.refill_and_resume();
+        }
+        self.invalidate_all_caches();
+        Ok(pre_name)
     }
 
     fn ensure_default_admin(&self) -> Result<(), String> {

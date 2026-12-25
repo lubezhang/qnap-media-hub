@@ -401,6 +401,24 @@ pub async fn stream_video(
         Ok(u) => u,
         Err(resp) => return resp,
     };
+    if item_id.starts_with("extra_") {
+        let Some(ex) = state.db.get_media_extra(&item_id).ok().flatten() else {
+            return json_error(StatusCode::NOT_FOUND, "未找到花絮文件");
+        };
+        if !acl::can_access_library(&state.db, &user, &ex.library_id).unwrap_or(false) {
+            return json_error(StatusCode::FORBIDDEN, "无权访问该花絮");
+        }
+        let path = Path::new(&ex.path);
+        let ct = video_content_type(path);
+        let etag = format!("\"{}-{}\"", ex.size, ex.mtime_ms);
+        let (resp, bytes_sent) = serve_file_with_range(path, &method, &headers, ct, etag, None).await;
+        if bytes_sent > 0 {
+            state
+                .sessions
+                .add_bytes_sent(&state.db, &user.id, &ex.item_id, bytes_sent as i64);
+        }
+        return resp;
+    }
     if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
         return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
     }
@@ -786,6 +804,28 @@ pub async fn get_item_image(
                 )
                 .await
                 .0;
+            }
+            // 新规范 person_<stable_id> 反查 media_people 表获取缓存头像文件名
+            if let Some(thumb_url) = state.db.get_person_thumb_by_id(&item_id) {
+                if let Some(fname) = thumb_url.strip_prefix("/Images/People/") {
+                    if crate::core::is_safe_person_filename(fname) {
+                        let path = state.paths.images_dir.join("people").join(fname);
+                        if path.is_file() {
+                            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+                            let etag = format!("\"{fname}\"");
+                            return serve_file_with_range(
+                                &path,
+                                &method,
+                                &headers,
+                                mime.as_ref(),
+                                etag,
+                                Some("public, max-age=604800"),
+                            )
+                            .await
+                            .0;
+                        }
+                    }
+                }
             }
         }
         return StatusCode::NOT_FOUND.into_response();

@@ -209,6 +209,14 @@
         <div class="setting-info"><strong>优先读取本地媒体资源</strong><div class="muted small">优先使用影片目录内的 .nfo、poster.jpg、fanart.jpg</div></div>
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-local-assets" ${s.prefer_local_assets !== false ? 'checked' : ''}> 开启</label></div>
       </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>保存/修正元数据时自动回写 NFO</strong><div class="muted small">默认关闭；开启后在编辑元数据或修复匹配成功时自动写出 Kodi 兼容 .nfo 到媒体目录</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-write-nfo" ${s.write_nfo_on_save ? 'checked' : ''}> 开启</label></div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><strong>导出 NFO 时同步写入本地海报/背景图</strong><div class="muted small">默认关闭；开启后导出 NFO 时一并写入 poster.jpg / fanart.jpg / thumb.jpg</div></div>
+        <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-write-art" ${s.write_artwork_on_export ? 'checked' : ''}> 开启</label></div>
+      </div>
       <div class="setting-row adv-only">
         <div class="setting-info"><strong>无 Key 时启用公共元数据兜底</strong><div class="muted small">使用 TVmaze / IMDb 公开建议接口辅助搜索</div></div>
         <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="s-pub-fb" ${s.enable_public_fallback !== false ? 'checked' : ''}> 开启</label></div>
@@ -237,6 +245,8 @@
       tmdb_api_base: $('#s-tmdb-api', root).value.trim() || 'https://api.themoviedb.org/3',
       tmdb_image_base: $('#s-tmdb-img', root).value.trim() || 'https://image.tmdb.org/t/p',
       prefer_local_assets: $('#s-local-assets', root).checked,
+      write_nfo_on_save: $('#s-write-nfo', root).checked,
+      write_artwork_on_export: $('#s-write-art', root).checked,
       enable_public_fallback: $('#s-pub-fb', root).checked,
       opensubtitles_api_key: $('#s-os-key', root).value.trim(),
       assrt_token: $('#s-assrt-tok', root).value.trim(),

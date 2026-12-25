@@ -560,6 +560,73 @@ pub async fn scan_one(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub struct ScanPathRequest {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+}
+
+pub async fn scan_library_path(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(lib) = state.db.get_library(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体库不存在");
+    };
+    let mut raw_paths: Vec<String> = Vec::new();
+    if let Some(p) = query.get("path") {
+        if !p.trim().is_empty() {
+            raw_paths.push(p.trim().to_string());
+        }
+    }
+    if !body.is_empty() {
+        match serde_json::from_slice::<ScanPathRequest>(&body) {
+            Ok(req) => {
+                if let Some(p) = req.path {
+                    if !p.trim().is_empty() {
+                        raw_paths.push(p);
+                    }
+                }
+                if let Some(ps) = req.paths {
+                    raw_paths.extend(ps);
+                }
+            }
+            Err(e) => {
+                return json_error(StatusCode::BAD_REQUEST, &format!("请求 JSON 无效: {e}"));
+            }
+        }
+    }
+    let target_dirs = match scanner::resolve_library_scan_paths(&lib, &raw_paths) {
+        Ok(dirs) => dirs,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    match scanner::scan_library_dirs_with_probe(
+        &state.db,
+        &state.paths,
+        &id,
+        &target_dirs,
+        Some(&state.probe),
+        Some(&state.events),
+    )
+    .await
+    {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
 // ---------- Media ----------
 
 pub async fn list_media(
@@ -677,6 +744,21 @@ pub async fn rematch_media(
             state.events.publish(ServerEvent::LibraryUpdated {
                 library_id: Some(item.library_id.clone()),
             });
+            if let Ok(settings) = state.db.get_settings() {
+                if settings.write_nfo_on_save {
+                    let db_c = state.db.clone();
+                    let paths_c = state.paths.clone();
+                    let item_id_c = item.id.clone();
+                    let inc_art = settings.write_artwork_on_export;
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = crate::core::nfo_writer::export_item_nfo(
+                            &db_c, &paths_c, &item_id_c, inc_art, true, true,
+                        ) {
+                            tracing::warn!(item_id = %item_id_c, error = %e, "重新匹配后自动回写 NFO 失败");
+                        }
+                    });
+                }
+            }
             Json(item).into_response()
         }
         Err(e) => {

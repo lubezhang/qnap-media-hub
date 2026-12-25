@@ -3,9 +3,10 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{params, OptionalExtension};
 
 use crate::db::{
-    now_iso, row_to_media_item, stable_id, BatchLoadOpts, Database, ImagePaths, ItemQuery,
-    LibraryCounts, MediaBatchContext, MediaEditPatch, MediaFileRecord, MediaItemRecord,
-    PersonEntry, UserItemDataRecord, MEDIA_ITEM_COLS, MEDIA_ITEM_COLS_M,
+    canonical_person_id, canonical_studio_id, now_iso, row_to_media_item, stable_id,
+    BatchLoadOpts, Database, ImagePaths, ItemQuery, LibraryCounts, MediaBatchContext,
+    MediaEditPatch, MediaExtraRecord, MediaFileRecord, MediaItemRecord, PersonEntry,
+    PersonSummary, StudioSummary, UserItemDataRecord, MEDIA_ITEM_COLS, MEDIA_ITEM_COLS_M,
 };
 
 const BATCH_CHUNK: usize = 500;
@@ -744,6 +745,15 @@ impl Database {
             ],
         )
         .map_err(|e| format!("写入 media_items 失败: {e}"))?;
+        if let Ok(effective_json) = conn.query_row(
+            "SELECT people_json FROM media_items WHERE id = ?1",
+            params![item.id],
+            |r| r.get::<_, String>(0),
+        ) {
+            let effective_people: Vec<PersonEntry> =
+                serde_json::from_str(&effective_json).unwrap_or_default();
+            sync_media_people_on_conn(&conn, &item.id, &effective_people);
+        }
         if !item.genres.is_empty() {
             self.invalidate_genres_cache();
         }
@@ -790,6 +800,8 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        sync_media_people_on_conn(&conn, &item.id, &item.people);
+        self.invalidate_genres_cache();
         Ok(())
     }
 
@@ -891,17 +903,26 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some(ref person) = person_filter {
-            if can_use_fts5_trigram(person) {
-                where_clauses.push(
-                    "m.id IN (SELECT item_id FROM media_items_fts WHERE people_json MATCH ?)"
-                        .to_string(),
-                );
-                args.push(fts5_escape_phrase(person).into());
+        if !q.person_ids.is_empty() {
+            let capped = if q.person_ids.len() > BATCH_CHUNK {
+                &q.person_ids[..BATCH_CHUNK]
             } else {
-                where_clauses.push("m.people_json LIKE ? ESCAPE '\\'".to_string());
-                args.push(format!("%{}%", escape_like(person)).into());
+                &q.person_ids[..]
+            };
+            let ph = std::iter::repeat_n("?", capped.len()).collect::<Vec<_>>().join(",");
+            where_clauses.push(format!(
+                "EXISTS (SELECT 1 FROM media_people mp WHERE mp.item_id = m.id AND mp.person_id IN ({ph}))"
+            ));
+            for pid in capped {
+                args.push(pid.clone().into());
             }
+        }
+        if let Some(ref person) = person_filter {
+            where_clauses.push(
+                "EXISTS (SELECT 1 FROM media_people mp WHERE mp.item_id = m.id AND lower(mp.person_name) = lower(?))"
+                    .to_string(),
+            );
+            args.push(person.clone().into());
         }
         if let Some(ref genre) = q.genre {
             let g = genre.trim();
@@ -911,6 +932,16 @@ impl Database {
                         .to_string(),
                 );
                 args.push(g.to_string().into());
+            }
+        }
+        if let Some(ref studio) = q.studio {
+            let st = studio.trim();
+            if !st.is_empty() {
+                where_clauses.push(
+                    "EXISTS (SELECT 1 FROM json_each(m.studios_json) WHERE lower(trim(value)) = lower(?))"
+                        .to_string(),
+                );
+                args.push(st.to_string().into());
             }
         }
         if q.only_played {
@@ -963,43 +994,7 @@ impl Database {
         };
         let limit = if q.limit == 0 { 100 } else { q.limit.min(500) };
         let start_index = q.start_index.min(1_000_000);
-
-        if let Some(ref target_person) = person_filter {
-            // 有演职员精确筛选时跳过无意义的 count_sql，仅预筛后在内存精确过滤并校正 total
-            let mut list_args: Vec<rusqlite::types::Value> = Vec::with_capacity(args.len() + 1);
-            if need_user_join {
-                list_args.push(user_id.to_string().into());
-            }
-            list_args.extend(args);
-            let sql = format!(
-                "SELECT {MEDIA_ITEM_COLS_M} FROM media_items m
-                 {user_join_sql}
-                 {where_sql}
-                 ORDER BY {order_expr}"
-            );
-            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(list_args), row_to_media_item)
-                .map_err(|e| e.to_string())?;
-            let target_lower = target_person.to_lowercase();
-            let filtered: Vec<MediaItemRecord> = rows
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|item| {
-                    item.people
-                        .iter()
-                        .any(|pe| pe.name.trim().to_lowercase() == target_lower)
-                })
-                .collect();
-            let exact_total = filtered.len() as i64;
-            let paged = filtered
-                .into_iter()
-                .skip(start_index)
-                .take(limit)
-                .collect();
-            return Ok((paged, exact_total));
-        }
+        let _ = person_filter;
 
         let count_sql = format!(
             "SELECT COUNT(*) FROM media_items m
@@ -1568,6 +1563,12 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        if patch.people.is_some() {
+            sync_media_people_on_conn(&conn, &item.id, &item.people);
+        }
+        if patch.genres.is_some() {
+            self.invalidate_genres_cache();
+        }
         if let Some(ref cids) = patch.collection_ids {
             conn.execute(
                 "DELETE FROM collection_items WHERE item_id = ?1",
@@ -2711,4 +2712,495 @@ impl Database {
 
         Ok(ctx)
     }
+
+    // ---------- media_people / studios / similar / media_extras ----------
+
+    pub fn get_person_thumb_by_id(&self, person_id: &str) -> Option<String> {
+        let conn = self.read_lock().ok()?;
+        conn.query_row(
+            "SELECT thumb FROM media_people WHERE person_id = ?1 AND thumb IS NOT NULL AND thumb != '' LIMIT 1",
+            params![person_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    }
+
+    pub fn get_person_by_id_or_name(
+        &self,
+        id_or_name: &str,
+        allowed_libs: Option<&[String]>,
+    ) -> Result<Option<PersonSummary>, String> {
+        if let Some(libs) = allowed_libs {
+            if libs.is_empty() {
+                return Ok(None);
+            }
+        }
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let key = id_or_name.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut args: Vec<rusqlite::types::Value> = vec![key.to_string().into(), key.to_string().into()];
+        let lib_filter = if let Some(libs) = allowed_libs {
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
+            for id in libs {
+                args.push(id.clone().into());
+            }
+            format!("AND m.library_id IN ({ph})")
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT mp.person_id, mp.person_name, mp.person_type,
+                    MAX(COALESCE(mp.thumb, '')) AS thumb,
+                    COUNT(DISTINCT mp.item_id) AS cnt
+             FROM media_people mp
+             INNER JOIN media_items m ON m.id = mp.item_id AND m.trashed_at IS NULL
+             WHERE (mp.person_id = ? OR lower(mp.person_name) = lower(?))
+               {lib_filter}
+             GROUP BY mp.person_id
+             LIMIT 1"
+        );
+        conn.query_row(&sql, rusqlite::params_from_iter(args), |r| {
+            let th: String = r.get(3)?;
+            Ok(PersonSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                person_type: r.get(2)?,
+                thumb: if th.is_empty() { None } else { Some(th) },
+                item_count: r.get(4)?,
+            })
+        })
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_people_for_libs(
+        &self,
+        allowed_libs: Option<&[String]>,
+        library_id: Option<&str>,
+        search_term: Option<&str>,
+        person_types: &[String],
+        start_index: usize,
+        limit: usize,
+    ) -> Result<(Vec<PersonSummary>, i64), String> {
+        if let Some(libs) = allowed_libs {
+            if libs.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+        }
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut where_parts: Vec<String> = vec!["m.trashed_at IS NULL".to_string()];
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(libs) = allowed_libs {
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
+            where_parts.push(format!("m.library_id IN ({ph})"));
+            for id in libs {
+                args.push(id.clone().into());
+            }
+        }
+        if let Some(lid) = library_id.map(str::trim).filter(|s| !s.is_empty()) {
+            where_parts.push("m.library_id = ?".to_string());
+            args.push(lid.to_string().into());
+        }
+        if let Some(q) = search_term.map(str::trim).filter(|s| !s.is_empty()) {
+            where_parts.push("mp.person_name LIKE ? ESCAPE '\\'".to_string());
+            args.push(format!("%{}%", escape_like(q)).into());
+        }
+        if !person_types.is_empty() {
+            let ph = std::iter::repeat_n("?", person_types.len()).collect::<Vec<_>>().join(",");
+            where_parts.push(format!("lower(mp.person_type) IN ({ph})"));
+            for t in person_types {
+                args.push(t.trim().to_ascii_lowercase().into());
+            }
+        }
+        let where_sql = where_parts.join(" AND ");
+        let count_sql = format!(
+            "SELECT COUNT(DISTINCT mp.person_id)
+             FROM media_people mp
+             INNER JOIN media_items m ON m.id = mp.item_id
+             WHERE {where_sql}"
+        );
+        let total: i64 = conn
+            .query_row(&count_sql, rusqlite::params_from_iter(args.clone()), |r| r.get(0))
+            .unwrap_or(0);
+        let lim = if limit == 0 { 100 } else { limit.min(500) } as i64;
+        let off = start_index.min(1_000_000) as i64;
+        args.push(lim.into());
+        args.push(off.into());
+        let list_sql = format!(
+            "SELECT mp.person_id, mp.person_name, mp.person_type,
+                    MAX(COALESCE(mp.thumb, '')) AS thumb,
+                    COUNT(DISTINCT mp.item_id) AS cnt
+             FROM media_people mp
+             INNER JOIN media_items m ON m.id = mp.item_id
+             WHERE {where_sql}
+             GROUP BY mp.person_id
+             ORDER BY cnt DESC, mp.person_name COLLATE NOCASE ASC
+             LIMIT ? OFFSET ?"
+        );
+        let mut stmt = conn.prepare(&list_sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                let th: String = r.get(3)?;
+                Ok(PersonSummary {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    person_type: r.get(2)?,
+                    thumb: if th.is_empty() { None } else { Some(th) },
+                    item_count: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        Ok((items, total))
+    }
+
+    pub fn list_studios_for_libs(
+        &self,
+        allowed_libs: Option<&[String]>,
+        library_id: Option<&str>,
+        search_term: Option<&str>,
+        start_index: usize,
+        limit: usize,
+    ) -> Result<(Vec<StudioSummary>, i64), String> {
+        if let Some(libs) = allowed_libs {
+            if libs.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+        }
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut where_parts: Vec<String> = vec![
+            "m.trashed_at IS NULL".to_string(),
+            "m.item_type IN ('Movie', 'Series')".to_string(),
+            "m.studios_json != '[]'".to_string(),
+        ];
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(libs) = allowed_libs {
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
+            where_parts.push(format!("m.library_id IN ({ph})"));
+            for id in libs {
+                args.push(id.clone().into());
+            }
+        }
+        if let Some(lid) = library_id.map(str::trim).filter(|s| !s.is_empty()) {
+            where_parts.push("m.library_id = ?".to_string());
+            args.push(lid.to_string().into());
+        }
+        let where_sql = where_parts.join(" AND ");
+        let sql = format!("SELECT m.studios_json FROM media_items m WHERE {where_sql}");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut counts: HashMap<String, (String, i64)> = HashMap::new();
+        let search_l = search_term
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase());
+        for raw in rows.flatten() {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                let mut seen_in_item = HashSet::new();
+                for s in list {
+                    let name = s.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let key = name.to_ascii_lowercase();
+                    if !seen_in_item.insert(key.clone()) {
+                        continue;
+                    }
+                    if let Some(ref ql) = search_l {
+                        if !name.to_lowercase().contains(ql) {
+                            continue;
+                        }
+                    }
+                    let entry = counts.entry(key).or_insert_with(|| (name.to_string(), 0));
+                    entry.1 += 1;
+                }
+            }
+        }
+        let mut all: Vec<StudioSummary> = counts
+            .into_values()
+            .map(|(name, cnt)| StudioSummary {
+                id: canonical_studio_id(&name),
+                name,
+                item_count: cnt,
+            })
+            .collect();
+        all.sort_by(|a, b| b.item_count.cmp(&a.item_count).then_with(|| a.name.cmp(&b.name)));
+        let total = all.len() as i64;
+        let lim = if limit == 0 { 100 } else { limit.min(500) };
+        let paged = all.into_iter().skip(start_index).take(lim).collect();
+        Ok((paged, total))
+    }
+
+    pub fn find_similar_items(
+        &self,
+        item_id: &str,
+        allowed_libs: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<MediaItemRecord>, String> {
+        if let Some(libs) = allowed_libs {
+            if libs.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        let Some(target) = self.get_media_item(item_id)? else {
+            return Ok(Vec::new());
+        };
+        let target_genres: HashSet<String> = target
+            .genres
+            .iter()
+            .map(|g| g.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let target_people: HashSet<String> = target
+            .people
+            .iter()
+            .take(15)
+            .map(|p| canonical_person_id(&p.name))
+            .collect();
+
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut same_collection_ids: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT ci2.item_id
+             FROM collection_items ci1
+             INNER JOIN collection_items ci2 ON ci1.collection_id = ci2.collection_id
+             WHERE ci1.item_id = ?1 AND ci2.item_id != ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![item_id], |r| r.get::<_, String>(0)) {
+                for id in rows.flatten() {
+                    same_collection_ids.insert(id);
+                }
+            }
+        }
+        let mut shared_people_counts: HashMap<String, i64> = HashMap::new();
+        if !target_people.is_empty() {
+            let pids: Vec<String> = target_people.into_iter().collect();
+            let ph = std::iter::repeat_n("?", pids.len()).collect::<Vec<_>>().join(",");
+            let mut args: Vec<rusqlite::types::Value> = pids.into_iter().map(Into::into).collect();
+            args.push(item_id.to_string().into());
+            let sql = format!(
+                "SELECT item_id, COUNT(DISTINCT person_id) AS cnt
+                 FROM media_people
+                 WHERE person_id IN ({ph}) AND item_id != ?
+                 GROUP BY item_id"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for (iid, cnt) in rows.flatten() {
+                        shared_people_counts.insert(iid, cnt);
+                    }
+                }
+            }
+        }
+
+        let target_type = match target.item_type.as_str() {
+            "Series" | "Season" | "Episode" => "Series",
+            _ => "Movie",
+        };
+        let mut args: Vec<rusqlite::types::Value> = vec![target_type.to_string().into(), item_id.to_string().into()];
+        let lib_filter = if let Some(libs) = allowed_libs {
+            let ph = std::iter::repeat_n("?", libs.len()).collect::<Vec<_>>().join(",");
+            for id in libs {
+                args.push(id.clone().into());
+            }
+            format!("AND m.library_id IN ({ph})")
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT {MEDIA_ITEM_COLS_M} FROM media_items m
+             WHERE m.trashed_at IS NULL AND m.item_type = ? AND m.id != ?
+               {lib_filter}
+             LIMIT 1000"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), row_to_media_item)
+            .map_err(|e| e.to_string())?;
+        let mut scored: Vec<(i64, f64, MediaItemRecord)> = Vec::new();
+        for item in rows.flatten() {
+            let mut score = 0i64;
+            if same_collection_ids.contains(&item.id) {
+                score += 8;
+            }
+            let genre_hits = item
+                .genres
+                .iter()
+                .filter(|g| target_genres.contains(&g.trim().to_ascii_lowercase()))
+                .count() as i64;
+            score += genre_hits * 4;
+            if let Some(p_hits) = shared_people_counts.get(&item.id) {
+                score += (*p_hits).min(4) * 3;
+            }
+            if let (Some(ty), Some(iy)) = (target.year, item.year) {
+                if (ty - iy).abs() <= 5 {
+                    score += 2;
+                }
+            }
+            if score > 0 {
+                scored.push((score, item.rating.unwrap_or(0.0), item));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let cap = if limit == 0 { 12 } else { limit.min(50) };
+        Ok(scored.into_iter().take(cap).map(|(_, _, it)| it).collect())
+    }
+
+    pub fn replace_media_extras_for_item(
+        &self,
+        item_id: &str,
+        library_id: &str,
+        extras: &[MediaExtraRecord],
+    ) -> Result<(), String> {
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM media_extras WHERE item_id = ?1",
+            params![item_id],
+        )
+        .map_err(|e| e.to_string())?;
+        for ex in extras {
+            tx.execute(
+                "INSERT OR REPLACE INTO media_extras
+                 (id, item_id, library_id, extra_type, title, path, size, mtime_ms, container, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    ex.id,
+                    item_id,
+                    library_id,
+                    ex.extra_type,
+                    ex.title,
+                    ex.path,
+                    ex.size,
+                    ex.mtime_ms,
+                    ex.container,
+                    ex.updated_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_media_extras_for_item(
+        &self,
+        item_id: &str,
+        only_trailers: Option<bool>,
+    ) -> Result<Vec<MediaExtraRecord>, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let filter_sql = match only_trailers {
+            Some(true) => "AND extra_type = 'Trailer'",
+            Some(false) => "AND extra_type != 'Trailer'",
+            None => "",
+        };
+        let sql = format!(
+            "SELECT id, item_id, library_id, extra_type, title, path, size, mtime_ms, container, updated_at
+             FROM media_extras
+             WHERE item_id = ?1 {filter_sql}
+             ORDER BY extra_type ASC, title COLLATE NOCASE ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![item_id], row_to_media_extra)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_media_extra(&self, extra_id: &str) -> Result<Option<MediaExtraRecord>, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        conn.query_row(
+            "SELECT id, item_id, library_id, extra_type, title, path, size, mtime_ms, container, updated_at
+             FROM media_extras WHERE id = ?1",
+            params![extra_id],
+            row_to_media_extra,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_episodes_for_series(&self, series_id: &str) -> Result<Vec<MediaItemRecord>, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {MEDIA_ITEM_COLS} FROM media_items
+                 WHERE series_id = ?1 AND item_type = 'Episode' AND trashed_at IS NULL
+                 ORDER BY COALESCE(season_number, 0) ASC, COALESCE(episode_number, 0) ASC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![series_id], row_to_media_item)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn list_collection_ids_for_item(&self, item_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT collection_id FROM collection_items WHERE item_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![item_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+}
+
+fn sync_media_people_on_conn(conn: &rusqlite::Connection, item_id: &str, people: &[PersonEntry]) {
+    let _ = conn.execute("DELETE FROM media_people WHERE item_id = ?1", params![item_id]);
+    if people.is_empty() {
+        return;
+    }
+    let Ok(mut ins) = conn.prepare(
+        "INSERT OR REPLACE INTO media_people (item_id, person_id, person_name, person_type, role, thumb, sort_order)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    ) else {
+        return;
+    };
+    for (idx, p) in people.iter().enumerate() {
+        let name = p.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let pid = canonical_person_id(name);
+        let ptype = if p.person_type.trim().is_empty() {
+            "Actor"
+        } else {
+            p.person_type.trim()
+        };
+        let _ = ins.execute(params![
+            item_id,
+            pid,
+            name,
+            ptype,
+            p.role,
+            p.thumb,
+            idx as i32,
+        ]);
+    }
+}
+
+fn row_to_media_extra(r: &rusqlite::Row) -> rusqlite::Result<MediaExtraRecord> {
+    Ok(MediaExtraRecord {
+        id: r.get(0)?,
+        item_id: r.get(1)?,
+        library_id: r.get(2)?,
+        extra_type: r.get(3)?,
+        title: r.get(4)?,
+        path: r.get(5)?,
+        size: r.get(6)?,
+        mtime_ms: r.get(7)?,
+        container: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
 }
