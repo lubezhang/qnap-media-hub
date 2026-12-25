@@ -59,7 +59,7 @@
       <div class="notice ${upd.update_available ? 'ok' : 'info'}" style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px">
         <div>
           当前版本：<code>v${escapeHtml(upd.current_version)}</code>${upd.git_sha ? ` <span class="muted small">(${escapeHtml(upd.git_sha)})</span>` : ''}
-          ${upd.update_available && upd.latest_release ? ` · <span class="badge ok">发现新版本 v${escapeHtml(upd.latest_release.version)}</span>` : ' · <span class="muted small">可前往系统更新页检查 GitHub 新版本</span>'}
+          ${upd.update_available && upd.latest_release ? ` · <span class="badge ok">发现新版本 v${escapeHtml(upd.latest_release.version)}</span>` : ' · <span class="muted small">可前往系统更新页检查新版本</span>'}
         </div>
         <button type="button" class="btn small ${upd.update_available ? 'primary' : ''}" id="btn-goto-updates">前往系统更新</button>
       </div>` : '';
@@ -643,9 +643,8 @@
 
           <div class="kv-grid small" style="margin-bottom:12px">
             <div><span class="muted">更新渠道</span><strong>${data.channel === 'prerelease' ? '包含预发布版本 (All Releases)' : '正式版本 (Latest Releases)'}</strong></div>
-            <div><span class="muted">GitHub 仓库</span><code>${escapeHtml(data.github_repo || 'lubezhang/qnap-media-hub')}</code></div>
             <div><span class="muted">上次检查时间</span><span>${escapeHtml(data.last_checked_at ? fmtTime(data.last_checked_at) : '尚未检查')}</span></div>
-            <div><span class="muted">GitHub 最新版本</span><span>${rel ? `<code>v${escapeHtml(rel.version)}</code> (${escapeHtml(rel.tag_name)})` : '未知'}</span></div>
+            <div><span class="muted">最新版本</span><span>${rel ? `<code>v${escapeHtml(rel.version)}</code> (${escapeHtml(rel.tag_name)})` : '未知'}</span></div>
             ${rel && rel.published_at ? `<div><span class="muted">发布时间</span><span>${escapeHtml(fmtTime(rel.published_at))}</span></div>` : ''}
             ${rel ? `<div><span class="muted">更新包</span><code>${escapeHtml(rel.asset_name)}</code> (${escapeHtml(fmtBytes(rel.asset_size))})</div>` : ''}
             ${data.downloaded_sha256 ? `<div style="grid-column:1 / -1"><span class="muted">已校验 SHA-256</span><code style="word-break:break-all">${escapeHtml(data.downloaded_sha256)}</code></div>` : ''}
@@ -833,7 +832,7 @@
             title: '确认下载并安装更新',
             iconName: 'download',
             tone: 'primary',
-            message: '即将从 GitHub Releases 下载更新包并执行 4 重完整性校验，校验通过后开始安装升级。',
+            message: '即将下载更新包并执行 4 重完整性校验，校验通过后开始安装升级。',
             details,
             hint: '升级前会自动热备份数据库，安装完成后服务将自动重启，页面恢复后会自动刷新。',
             hintTone: 'info',
@@ -923,14 +922,13 @@
       <div class="page-head">
         <div>
           <h2>系统更新</h2>
-          <div class="page-subtitle">从 GitHub Releases 自动检查、4 重校验并更新 QNAP ARM64 插件包</div>
+          <div class="page-subtitle">自动检查、4 重校验并更新 QNAP ARM64 插件包</div>
         </div>
-        <div class="inline-controls">${advToggleHtml()}</div>
       </div>
       <div id="updater-status-slot">${renderStatusCard(st)}</div>
       <div class="card">
         <h3 style="margin-bottom:6px">手动上传更新包（离线升级）</h3>
-        <div class="muted small" style="margin-bottom:12px">适用于无法直连 GitHub 或离线环境；上传后将自动执行 QPKG 完整性、包标识及版本号检查（默认仅允许升级到高于当前运行版本的更新包）。</div>
+        <div class="muted small" style="margin-bottom:12px">适用于无外网访问或离线环境；上传后将自动执行 QPKG 完整性、包标识及版本号检查（默认仅允许升级到高于当前运行版本的更新包）。</div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
           <input type="file" id="upd-upload-file" accept=".qpkg" style="max-width:340px">
           <label class="checkbox-row small"><input type="checkbox" id="upd-allow-downgrade"> 允许覆盖同版本或降级安装</label>
@@ -944,11 +942,11 @@
         </div>
         <div id="upd-upload-result" class="hidden" style="margin-top:12px"></div>
       </div>
-      <div class="card ${state.showAdvanced ? 'show-advanced' : ''}">
+      <div class="card">
         <h3 style="margin-bottom:8px">自动更新策略</h3>
         <form id="srv-upd-form">
           <div class="setting-row">
-            <div class="setting-info"><strong>启用定时自动检查更新</strong><div class="muted small">按设定周期从 GitHub Releases 检测新版本并发送警报通知</div></div>
+            <div class="setting-info"><strong>启用定时自动检查更新</strong><div class="muted small">按设定周期自动检测新版本并发送警报通知</div></div>
             <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="u-auto-en" ${s.auto_update_enabled !== false ? 'checked' : ''}> 开启</label></div>
           </div>
           <div class="setting-row">
@@ -956,7 +954,7 @@
             <div class="setting-control narrow"><label class="checkbox-row"><input type="checkbox" id="u-auto-inst" ${s.auto_update_install ? 'checked' : ''}> 开启</label></div>
           </div>
           <div class="setting-row">
-            <div class="setting-info"><strong>更新频道</strong><div class="muted small"><code>stable</code> 仅接收正式发行版（<code>/releases/latest</code>），<code>prerelease</code> 额外接收预发布构建</div></div>
+            <div class="setting-info"><strong>更新频道</strong><div class="muted small"><code>stable</code> 仅接收正式发行版，<code>prerelease</code> 额外接收预发布构建</div></div>
             <div class="setting-control">
               <select id="u-channel">
                 <option value="stable" ${s.update_channel !== 'prerelease' ? 'selected' : ''}>正式版本（Latest Releases，推荐）</option>
@@ -972,19 +970,10 @@
               </select>
             </div>
           </div>
-          <div class="setting-row adv-only">
-            <div class="setting-info"><strong>GitHub 仓库</strong><div class="muted small">格式为 <code>owner/repo</code>，默认 <code>lubezhang/qnap-media-hub</code></div></div>
-            <div class="setting-control"><input id="u-repo" value="${escapeHtml(s.update_github_repo || 'lubezhang/qnap-media-hub')}" placeholder="lubezhang/qnap-media-hub"></div>
-          </div>
-          <div class="setting-row adv-only">
-            <div class="setting-info"><strong>GitHub 下载加速镜像前缀</strong><div class="muted small">可选，如 <code>https://ghproxy.example.com</code>，留空直连（同时支持系统设置中的 HTTP/SOCKS5 代理）</div></div>
-            <div class="setting-control"><input id="u-proxy" value="${escapeHtml(s.update_github_proxy || '')}" placeholder="https://mirror.example.com"></div>
-          </div>
           <div class="actions end" style="margin-top:16px"><button type="submit" class="btn primary">保存更新策略</button></div>
         </form>
       </div>`;
 
-    bindAdvToggle(root);
     bindStatusActions();
     startPollingIfNeeded(st);
 
@@ -1121,8 +1110,8 @@
         auto_update_install: $('#u-auto-inst', root).checked,
         update_channel: $('#u-channel', root).value,
         update_check_interval_hours: Number($('#u-interval', root).value || 24),
-        update_github_repo: $('#u-repo', root).value.trim() || 'lubezhang/qnap-media-hub',
-        update_github_proxy: $('#u-proxy', root).value.trim(),
+        update_github_repo: '',
+        update_github_proxy: '',
       });
       st = await api('/api/admin/updater/status').catch(() => st);
       refreshStatusCard();

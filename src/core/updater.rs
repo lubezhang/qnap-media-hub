@@ -789,7 +789,7 @@ impl UpdaterManager {
             build_version: BUILD_VERSION.to_string(),
             git_sha: BUILD_GIT_SHA.to_string(),
             channel: normalize_channel(&settings.update_channel).to_string(),
-            github_repo: settings.update_github_repo,
+            github_repo: DEFAULT_GITHUB_REPO.to_string(),
             qts: detect_qts_environment(),
             update_available,
             phase: rt.phase,
@@ -813,10 +813,7 @@ impl UpdaterManager {
         events: Option<&EventBus>,
     ) -> Result<UpdateStatusSnapshot, String> {
         let settings = db.get_settings().unwrap_or_default();
-        let repo = settings.update_github_repo.trim().to_string();
-        if !is_valid_github_repo(&repo) {
-            return Err(format!("GitHub 仓库格式非法：{repo}（应为 owner/repo）"));
-        }
+        let repo = DEFAULT_GITHUB_REPO;
         let channel = normalize_channel(&settings.update_channel);
         let api_base = self.effective_api_base();
         let client = build_http_client(&settings.http_proxy, 15)?;
@@ -829,12 +826,12 @@ impl UpdaterManager {
         if !self.busy.load(AtomicOrdering::SeqCst) {
             self.update_runtime(|rt| {
                 rt.phase = "checking".to_string();
-                rt.message = "正在从 GitHub Releases 检查更新...".to_string();
+                rt.message = "正在检查更新...".to_string();
                 rt.last_error = None;
             });
         }
 
-        let rel_res = self.fetch_latest_release(&client, &api_base, &repo, channel).await;
+        let rel_res = self.fetch_latest_release(&client, &api_base, repo, channel).await;
         match rel_res {
             Ok(Some(info)) => {
                 let cur = current_version();
@@ -1146,7 +1143,7 @@ impl UpdaterManager {
         let _ = fs::remove_file(&part_path);
 
         let client = build_http_client(&settings.http_proxy, 300)?;
-        let dl_url = apply_github_proxy(&release.asset_download_url, &settings.update_github_proxy);
+        let dl_url = release.asset_download_url.clone();
 
         append_updater_log(
             paths,
@@ -1225,9 +1222,8 @@ impl UpdaterManager {
 
         let expected_sha = match &release.checksum_url {
             Some(cs_url) => {
-                let url = apply_github_proxy(cs_url, &settings.update_github_proxy);
                 let cs_resp = client
-                    .get(&url)
+                    .get(cs_url)
                     .send()
                     .await
                     .map_err(|e| {

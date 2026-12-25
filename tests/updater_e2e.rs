@@ -300,6 +300,7 @@ async fn updater_check_download_verify_and_auth() {
     settings["update_channel"] = json!("prerelease");
     settings["auto_update_install"] = json!(true);
     settings["update_check_interval_hours"] = json!(12);
+    settings["update_github_repo"] = json!("evil/custom-repo");
     settings["update_github_proxy"] = json!("https://mirror.example.com");
 
     let resp = app
@@ -318,7 +319,8 @@ async fn updater_check_download_verify_and_auth() {
     assert_eq!(saved["update_channel"], "prerelease");
     assert_eq!(saved["auto_update_install"], true);
     assert_eq!(saved["update_check_interval_hours"], 12);
-    assert_eq!(saved["update_github_proxy"], "https://mirror.example.com");
+    assert_eq!(saved["update_github_repo"], "lubezhang/qnap-media-hub");
+    assert_eq!(saved["update_github_proxy"], "");
 
     // 6. /healthz 暴露 build_version
     let resp = app
