@@ -110,6 +110,8 @@ pub struct TmdbSeasonMetadata {
     pub name: Option<String>,
     pub overview: Option<String>,
     pub poster_path: Option<String>,
+    pub plex_guid: Option<String>,
+    pub poster_candidates: Vec<String>,
     pub episodes: Vec<TmdbEpisodeMetadata>,
 }
 
@@ -948,13 +950,67 @@ impl TmdbClient {
             }
         }
 
+        let poster_candidates: Vec<String> = s.poster_path.clone().into_iter().collect();
         Ok(TmdbSeasonMetadata {
             season_number,
             name: s.name.filter(|x| !x.trim().is_empty()),
             overview,
             poster_path: s.poster_path,
+            plex_guid: None,
+            poster_candidates,
             episodes,
         })
+    }
+
+    /// 获取指定季的候选海报路径列表（按语言优先级排序去重，最多 12 张）
+    pub async fn fetch_tv_season_poster_candidates(
+        &self,
+        tmdb_id: &str,
+        season_number: i32,
+    ) -> Vec<String> {
+        let path = format!("/tv/{tmdb_id}/season/{season_number}/images");
+        let Ok(imgs) = self
+            .get_json::<ImagesResponse>(&path, &[], "TMDB 获取季海报候选失败")
+            .await
+        else {
+            return Vec::new();
+        };
+        let target_lang = lang_short_code(&self.language);
+        let mut ranked: Vec<(i32, f64, String)> = imgs
+            .posters
+            .into_iter()
+            .filter(|it| !it.file_path.trim().is_empty())
+            .map(|it| {
+                let ilang = it
+                    .iso_639_1
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let prio = if !ilang.is_empty() && ilang == target_lang {
+                    0
+                } else if ilang.is_empty() {
+                    1
+                } else if ilang == "en" {
+                    2
+                } else {
+                    3
+                };
+                let score = it.vote_average.unwrap_or(0.0) * (it.vote_count.unwrap_or(0).max(1) as f64).ln_1p();
+                (prio, -score, it.file_path)
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut out: Vec<String> = Vec::new();
+        for (_, _, fp) in ranked {
+            if !out.contains(&fp) {
+                out.push(fp);
+            }
+            if out.len() >= 12 {
+                break;
+            }
+        }
+        out
     }
 
     /// 获取剧集可用的 TMDB Episode Groups（支持 DVD / Absolute / 故事线 / 分季重写）。
@@ -1026,6 +1082,8 @@ impl TmdbClient {
                 name: g.name.filter(|x| !x.trim().is_empty()),
                 overview: None,
                 poster_path: None,
+                plex_guid: None,
+                poster_candidates: vec![],
                 episodes: season_eps,
             });
         }
@@ -1135,9 +1193,24 @@ impl TmdbClient {
         poster_path: &str,
         existing: &mut ImagePaths,
     ) {
-        if existing.primary.is_none() {
+        self.cache_season_poster_with_overwrite(images_dir, season_id, poster_path, existing, false)
+            .await;
+    }
+
+    pub async fn cache_season_poster_with_overwrite(
+        &self,
+        images_dir: &Path,
+        season_id: &str,
+        poster_path: &str,
+        existing: &mut ImagePaths,
+        force_overwrite: bool,
+    ) {
+        if force_overwrite || existing.primary.is_none() {
             let dst = images_dir.join(format!("{season_id}_primary.jpg"));
-            if self.download_image(poster_path, "w500", &dst).await {
+            if self
+                .download_image_inner(poster_path, "w500", &dst, force_overwrite)
+                .await
+            {
                 existing.primary = Some(dst.to_string_lossy().to_string());
             }
         }
@@ -1177,7 +1250,17 @@ impl TmdbClient {
     }
 
     async fn download_image(&self, remote_path: &str, size: &str, dst: &Path) -> bool {
-        if dst.exists() {
+        self.download_image_inner(remote_path, size, dst, false).await
+    }
+
+    async fn download_image_inner(
+        &self,
+        remote_path: &str,
+        size: &str,
+        dst: &Path,
+        overwrite: bool,
+    ) -> bool {
+        if !overwrite && dst.exists() {
             return true;
         }
         let url = self.image_url(size, remote_path);

@@ -3064,3 +3064,405 @@ async fn plex_artwork_migration_full_lifecycle_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(clr["locked_fields"], json!([]));
 }
+
+#[tokio::test]
+async fn season_rules_naming_distinct_posters_and_manual_artwork_e2e() {
+    let make_png = |w: u32, h: u32| -> Vec<u8> {
+        let mut buf = Vec::new();
+        image::DynamicImage::new_rgb8(w, h)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    let png_shared = make_png(2, 2);
+    let png_s1 = make_png(3, 4);
+    let png_s2 = make_png(5, 6);
+    let png_s3 = make_png(7, 8);
+    let png_manual = make_png(9, 10);
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+
+    let mb_for_router = mock_base.clone();
+    let shared_b = png_shared.clone();
+    let s1_b = png_s1.clone();
+    let s2_b = png_s2.clone();
+    let s3_b = png_s3.clone();
+
+    let mock_app = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "MediaContainer": {
+                        "title": "Mock Plex",
+                        "identifier": "tv.plex.provider.metadata",
+                        "Feature": [
+                            { "type": "match", "key": "/library/metadata/matches" },
+                            { "type": "metadata", "key": "/library/metadata" }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/library/metadata/matches",
+            axum::routing::post({
+                let mb = mb_for_router.clone();
+                move || {
+                    let mb = mb.clone();
+                    async move {
+                        axum::Json(json!({
+                            "MediaContainer": {
+                                "Metadata": [{
+                                    "ratingKey": "show1",
+                                    "guid": "plex://show/show1",
+                                    "type": "show",
+                                    "title": "魔道祖师",
+                                    "year": 2018,
+                                    "thumb": format!("{mb}/img/shared.png")
+                                }]
+                            }
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/library/metadata/{key}",
+            axum::routing::get({
+                let mb = mb_for_router.clone();
+                move |axum::extract::Path(key): axum::extract::Path<String>| {
+                    let mb = mb.clone();
+                    async move {
+                        if key == "show1" {
+                            axum::Json(json!({
+                                "MediaContainer": {
+                                    "Metadata": [{
+                                        "ratingKey": "show1",
+                                        "guid": "plex://show/show1",
+                                        "type": "show",
+                                        "title": "魔道祖师",
+                                        "year": 2018,
+                                        "summary": "动漫简介",
+                                        "thumb": format!("{mb}/img/shared.png"),
+                                        "art": format!("{mb}/img/shared.png")
+                                    }]
+                                }
+                            }))
+                        } else {
+                            axum::Json(json!({ "MediaContainer": { "Metadata": [] } }))
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/library/metadata/{key}/children",
+            axum::routing::get({
+                let mb = mb_for_router.clone();
+                move |axum::extract::Path(key): axum::extract::Path<String>| {
+                    let mb = mb.clone();
+                    async move {
+                        if key == "show1" {
+                            // 故意让 3 个季的 thumb 完全相同且有不同中文副标题，模拟截图故障场景
+                            axum::Json(json!({
+                                "MediaContainer": {
+                                    "Metadata": [
+                                        {
+                                            "ratingKey": "season1",
+                                            "index": 1,
+                                            "title": "前尘篇",
+                                            "thumb": format!("{mb}/img/shared.png"),
+                                            "parentThumb": format!("{mb}/img/shared.png")
+                                        },
+                                        {
+                                            "ratingKey": "season2",
+                                            "index": 2,
+                                            "title": "羡云篇",
+                                            "thumb": format!("{mb}/img/shared.png"),
+                                            "parentThumb": format!("{mb}/img/shared.png")
+                                        },
+                                        {
+                                            "ratingKey": "season3",
+                                            "index": 3,
+                                            "title": "完结篇",
+                                            "thumb": format!("{mb}/img/shared.png"),
+                                            "parentThumb": format!("{mb}/img/shared.png")
+                                        }
+                                    ]
+                                }
+                            }))
+                        } else {
+                            axum::Json(json!({
+                                "MediaContainer": {
+                                    "Metadata": [{
+                                        "ratingKey": format!("{key}_ep1"),
+                                        "index": 1,
+                                        "title": format!("{key} 第一集")
+                                    }]
+                                }
+                            }))
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/library/metadata/{key}/images",
+            axum::routing::get({
+                let mb = mb_for_router.clone();
+                move |axum::extract::Path(key): axum::extract::Path<String>| {
+                    let mb = mb.clone();
+                    async move {
+                        let imgs = match key.as_str() {
+                            "season1" => json!([
+                                { "type": "coverPoster", "url": format!("{mb}/img/s1.png"), "language": "zh" },
+                                { "type": "coverPoster", "url": format!("{mb}/img/shared.png") }
+                            ]),
+                            "season2" => json!([
+                                { "type": "coverPoster", "url": format!("{mb}/img/s2.png"), "language": "zh" },
+                                { "type": "coverPoster", "url": format!("{mb}/img/shared.png") }
+                            ]),
+                            "season3" => json!([
+                                { "type": "coverPoster", "url": format!("{mb}/img/s3.png"), "language": "zh" },
+                                { "type": "coverPoster", "url": format!("{mb}/img/shared.png") }
+                            ]),
+                            "show1" => json!([
+                                { "type": "coverPoster", "url": format!("{mb}/img/shared.png"), "language": "zh" }
+                            ]),
+                            _ => json!([]),
+                        };
+                        axum::Json(json!({ "MediaContainer": { "Image": imgs } }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/img/{name}",
+            axum::routing::get(move |axum::extract::Path(name): axum::extract::Path<String>| {
+                let data = match name.as_str() {
+                    "s1.png" => s1_b.clone(),
+                    "s2.png" => s2_b.clone(),
+                    "s3.png" => s3_b.clone(),
+                    _ => shared_b.clone(),
+                };
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "image/png")],
+                        data,
+                    )
+                }
+            }),
+        );
+
+    let server_handle = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let show_dir = tmp.path().join("anime").join("魔道祖师 (2018)");
+    for sn in 1..=3 {
+        let sdir = show_dir.join(format!("Season 0{sn}"));
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(sdir.join(format!("MDZS.S0{sn}E01.mp4")), b"FAKE_MP4").unwrap();
+    }
+    // 故意写一个带副标题的 season01.nfo，验证默认关闭 use_season_titles 时仍命名为“第一季”
+    fs::write(
+        show_dir.join("Season 01").join("season.nfo"),
+        "<season><title>前尘篇 NFO</title></season>",
+    )
+    .unwrap();
+
+    let paths = Arc::new(AppPaths::from_data_dir(tmp.path().join("data")));
+    let cfg = Arc::new(paths.load_or_create_config().unwrap());
+    let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
+    let mut settings = db.get_settings().unwrap();
+    settings.plex_metadata_enabled = true;
+    settings.plex_metadata_url = mock_base.clone();
+    db.save_settings(&settings).unwrap();
+
+    let state = AppState::new(cfg, paths, db.clone());
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (st, _, lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("X-Emby-Token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "动漫",
+                    "collection_type": "tvshows",
+                    "paths": [tmp.path().join("anime").to_string_lossy()],
+                    "agent": "tv.plex.agents.series",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let lib_id = lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, scan_res) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{lib_id}/scan"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scan_res["status"], json!("completed"));
+
+    // 1) 校验 3 个季按顺序命名为 第一季 / 第二季 / 第三季，保留副标题到 original_title
+    let (st, _, series_list) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={lib_id}&types=Series"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let series_id = series_list["items"][0]["id"].as_str().unwrap().to_string();
+
+    let (st, _, detail) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media/{series_id}"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let seasons = detail["seasons"].as_array().unwrap();
+    assert_eq!(seasons.len(), 3);
+    let titles: Vec<&str> = seasons
+        .iter()
+        .map(|s| s["season"]["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["第一季", "第二季", "第三季"]);
+    assert_eq!(
+        seasons[0]["season"]["original_title"].as_str(),
+        Some("前尘篇 NFO")
+    );
+    assert_eq!(
+        seasons[1]["season"]["original_title"].as_str(),
+        Some("羡云篇")
+    );
+    assert_eq!(
+        seasons[2]["season"]["original_title"].as_str(),
+        Some("完结篇")
+    );
+
+    // 2) 校验 3 个季的封面图各不相同且分别对应各自的季专属海报
+    let s1_id = seasons[0]["season"]["id"].as_str().unwrap().to_string();
+    let s2_id = seasons[1]["season"]["id"].as_str().unwrap().to_string();
+    let s3_id = seasons[2]["season"]["id"].as_str().unwrap().to_string();
+
+    let fetch_primary = |id: &str| {
+        let app = app.clone();
+        let token = token.clone();
+        let url = format!("/Items/{id}/Images/Primary?api_key={token}");
+        async move {
+            let r = app.oneshot(Request::get(url).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            collect_bytes(r.into_body()).await
+        }
+    };
+    let img1 = fetch_primary(&s1_id).await;
+    let img2 = fetch_primary(&s2_id).await;
+    let img3 = fetch_primary(&s3_id).await;
+    assert_eq!(img1, png_s1);
+    assert_eq!(img2, png_s2);
+    assert_eq!(img3, png_s3);
+    assert_ne!(img1, img2);
+    assert_ne!(img2, img3);
+    assert_ne!(img1, img3);
+
+    // 3) 季候选海报 API 返回季专属及剧集候选
+    let (st, _, cands) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media/{s1_id}/artwork/candidates"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let posters = cands["posters"].as_array().unwrap();
+    assert!(posters.iter().any(|p| p["url"].as_str().unwrap_or("").contains("/img/s1.png")));
+    assert!(posters.iter().any(|p| p["url"].as_str().unwrap_or("").contains("/img/shared.png")));
+
+    // 4) 手工上传第一季自定义封面，验证仅锁字段级 poster，不误置 metadata_locked = true
+    let (st, _, up) = send_json(
+        &app,
+        Request::post(format!("/api/admin/media/{s1_id}/artwork/upload?image_type=primary"))
+            .header("X-Emby-Token", &token)
+            .body(Body::from(png_manual.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(up["locked_fields"], json!(["poster"]));
+    let s1_after_up = db.get_media_item(&s1_id).unwrap().unwrap();
+    assert!(!s1_after_up.metadata_locked);
+    assert_eq!(fetch_primary(&s1_id).await, png_manual);
+
+    // 5) 执行剧集刷新，验证第一季手工封面未被覆盖、标题仍为“第一季”
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/api/admin/media/{series_id}/refresh"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let s1_after_ref = db.get_media_item(&s1_id).unwrap().unwrap();
+    assert_eq!(s1_after_ref.title, "第一季");
+    assert_eq!(fetch_primary(&s1_id).await, png_manual);
+    assert_eq!(fetch_primary(&s2_id).await, png_s2);
+    assert_eq!(fetch_primary(&s3_id).await, png_s3);
+
+    // 6) 通过候选列表手工切换第一季封面为 s2.png 候选项
+    let (st, _, sel) = send_json(
+        &app,
+        Request::put(format!("/api/admin/media/{s1_id}/artwork/select"))
+            .header("X-Emby-Token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "image_type": "primary",
+                    "key": format!("{mock_base}/img/s1.png")
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sel["locked_fields"], json!(["poster"]));
+    assert_eq!(fetch_primary(&s1_id).await, png_s1);
+
+    server_handle.abort();
+}

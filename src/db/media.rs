@@ -805,6 +805,53 @@ impl Database {
         Ok(())
     }
 
+    /// 更新条目元数据并保留 `item.metadata_locked` 原值（不强制置为 1，避免误锁季/集）。
+    pub fn update_item_metadata_preserve_lock(&self, item: &MediaItemRecord) -> Result<(), String> {
+        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let genres_json = serde_json::to_string(&item.genres).unwrap_or_else(|_| "[]".into());
+        let people_json = serde_json::to_string(&item.people).unwrap_or_else(|_| "[]".into());
+        let studios_json = serde_json::to_string(&item.studios).unwrap_or_else(|_| "[]".into());
+        let image_paths_json =
+            serde_json::to_string(&item.image_paths).unwrap_or_else(|_| "{}".into());
+
+        conn.execute(
+            "UPDATE media_items SET
+                title = ?1, original_title = ?2, sort_title = ?3, year = ?4, overview = ?5,
+                premiere_date = ?6, runtime_ticks = COALESCE(?7, runtime_ticks), rating = ?8,
+                tmdb_id = ?9, imdb_id = ?10, plex_guid = ?11, tagline = ?12, content_rating = ?13,
+                metadata_locked = ?14,
+                genres_json = ?15, people_json = ?16, studios_json = ?17,
+                image_paths_json = ?18, updated_at = ?19
+             WHERE id = ?20",
+            params![
+                item.title,
+                item.original_title,
+                item.sort_title,
+                item.year,
+                item.overview,
+                item.premiere_date,
+                item.runtime_ticks,
+                item.rating,
+                item.tmdb_id,
+                item.imdb_id,
+                item.plex_guid,
+                item.tagline,
+                item.content_rating,
+                item.metadata_locked as i32,
+                genres_json,
+                people_json,
+                studios_json,
+                image_paths_json,
+                now_iso(),
+                item.id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        sync_media_people_on_conn(&conn, &item.id, &item.people);
+        self.invalidate_genres_cache();
+        Ok(())
+    }
+
     pub fn get_media_item(&self, id: &str) -> Result<Option<MediaItemRecord>, String> {
         let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
         conn.query_row(

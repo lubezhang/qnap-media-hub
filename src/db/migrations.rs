@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::db::now_iso;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 10;
+pub const LATEST_SCHEMA_VERSION: i32 = 11;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -62,6 +62,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), String> {
     }
     if current_version < 10 {
         migrate_v10(conn)?;
+    }
+    if current_version < 11 {
+        migrate_v11(conn)?;
     }
     Ok(())
 }
@@ -622,6 +625,16 @@ CREATE INDEX IF NOT EXISTS idx_media_extras_library ON media_extras(library_id);
 
     tx.commit()
         .map_err(|e| format!("提交 v10 迁移事务失败: {e}"))?;
+    Ok(())
+}
+
+/// v11：记录存量季命名与误锁修复迁移版本（实际数据修正在 `Database::open` 中由 `normalize_existing_season_items_v11` 执行）。
+fn migrate_v11(conn: &mut Connection) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
+        params![now_iso()],
+    )
+    .map_err(|e| format!("记录 schema v11 失败: {e}"))?;
     Ok(())
 }
 

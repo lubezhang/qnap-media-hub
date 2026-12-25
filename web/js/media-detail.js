@@ -417,6 +417,7 @@
                     <div class="poster-fallback">${icon('tv', 'xl')}<span>${escapeHtml(s.title)}</span></div>
                     <img src="/Items/${encodeURIComponent(s.id)}/Images/Primary${(s.updated_at || item.updated_at) ? `?v=${encodeURIComponent(s.updated_at || item.updated_at)}` : ''}" loading="lazy" alt="" onerror="this.remove()">
                     ${sg.unwatched_count > 0 ? `<span class="unwatched-badge">${sg.unwatched_count}</span>` : `<span class="card-watched-badge" title="整季已看">${icon('check', 'sm')}</span>`}
+                    ${isAdmin ? `<button type="button" class="card-mini-btn season-poster-btn" data-season-poster="${escapeHtml(s.id)}" title="调整封面">${icon('image', 'sm')}</button>` : ''}
                     <button type="button" class="card-more-btn" data-season-more="${escapeHtml(s.id)}" title="更多操作">${icon('more-vertical', 'sm')}</button>
                   </div>
                   <div class="poster-meta">
@@ -517,6 +518,7 @@
                 <button type="button" class="btn" id="pp-watched-btn" title="${ud.played ? '标为未看' : '标为已看'}">${icon(ud.played ? 'check-circle' : 'eye', 'sm')} ${ud.played ? '已看' : (isSeriesOrSeason ? '全部已看' : '标为已看')}</button>
                 <button type="button" class="btn" id="pp-fav-btn">${icon(ud.is_favorite ? 'heart-filled' : 'heart', 'sm')} ${ud.is_favorite ? '已收藏' : '收藏'}</button>
                 ${isAdmin ? `<button type="button" class="btn" id="pp-edit-btn">${icon('edit', 'sm')} 编辑</button>` : ''}
+                ${isAdmin && t === 'Season' ? `<button type="button" class="btn" id="pp-poster-btn">${icon('image', 'sm')} 调整封面</button>` : ''}
                 ${isAdmin && isSeriesOrSeason ? `<button type="button" class="btn" id="pp-batch-sub-btn">${icon('subtitles', 'sm')} 批量字幕</button>` : ''}
                 ${isAdmin && isSeriesOrSeason ? `<button type="button" class="btn" id="pp-pack-sub-btn">${icon('upload', 'sm')} 上传字幕包</button>` : ''}
                 ${isAdmin && t === 'Movie' && files.length ? `<button type="button" class="btn" id="pp-batch-sub-btn">${icon('download', 'sm')} 下载中文字幕</button>` : ''}
@@ -655,6 +657,7 @@
     $('#pp-watched-btn', root).onclick = () => M().toggleWatched(item.id, !ud.played, isSeriesOrSeason);
     $('#pp-fav-btn', root).onclick = () => M().toggleFavorite(item.id, !ud.is_favorite);
     if ($('#pp-edit-btn', root)) $('#pp-edit-btn', root).onclick = () => M().openEditMetadataModal(item.id);
+    if ($('#pp-poster-btn', root)) $('#pp-poster-btn', root).onclick = () => M().openEditMetadataModal(item.id, { initialTab: 'poster' });
     if ($('#pp-batch-sub-btn', root)) $('#pp-batch-sub-btn', root).onclick = () => M().openBatchSubtitleModal(item.id);
     if ($('#pp-pack-sub-btn', root)) $('#pp-pack-sub-btn', root).onclick = () => M().openSubtitlePackModal(item.id);
     $('#pp-more-btn', root).onclick = (e) => {
@@ -852,6 +855,12 @@
       el.oncontextmenu = (e) => {
         e.preventDefault();
         M().openContextMenuForItem(sobj, e.clientX, e.clientY);
+      };
+    });
+    root.querySelectorAll('[data-season-poster]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        M().openEditMetadataModal(btn.dataset.seasonPoster, { initialTab: 'poster' });
       };
     });
     root.querySelectorAll('[data-season-more]').forEach((btn) => {

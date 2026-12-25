@@ -762,7 +762,7 @@ pub fn is_plex_id(raw: &str) -> bool {
     parse_plex_id(raw).is_some()
 }
 
-/// 解析 Plex 源 ID，返回 `(media_kind, rating_key)`，其中 `media_kind` 为 `"movie"` 或 `"show"`。
+/// 解析 Plex 源 ID，返回 `(media_kind, rating_key)`，其中 `media_kind` 为 `"movie"`、`"show"` 或 `"season"`。
 pub fn parse_plex_id(raw: &str) -> Option<(&'static str, String)> {
     let trimmed = raw.trim();
     for (prefix, kind) in [
@@ -772,6 +772,8 @@ pub fn parse_plex_id(raw: &str) -> Option<(&'static str, String)> {
         ("plex://show/", "show"),
         ("plex:tv:", "show"),
         ("plex://tv/", "show"),
+        ("plex:season:", "season"),
+        ("plex://season/", "season"),
     ] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let key = rest.trim();
@@ -1565,7 +1567,52 @@ impl PlexAgentClient {
         Ok(parse_full_metadata(&meta, "show", clean_key, &self.prefs))
     }
 
-    /// 获取剧集指定季及其全部分集（透传 `episodeOrder`）
+    /// 根据剧集 ratingKey 与季号解析对应季节点的 ratingKey
+    pub async fn resolve_season_rating_key(
+        &self,
+        show_rating_key: &str,
+        season_number: i32,
+    ) -> Result<String, String> {
+        let clean_key = show_rating_key.trim();
+        if !is_safe_rating_key(clean_key) {
+            return Err("非法的 Plex 剧集 ratingKey".to_string());
+        }
+        let features = self.ensure_features().await?;
+        let meta_base = features.metadata_path.trim_end_matches('/');
+        let seasons_url =
+            join_provider_url(&self.base_url, &format!("{meta_base}/{clean_key}/children"));
+        let seasons_cache_key = Some(format!(
+            "meta:seasons:{clean_key}:{}:{}:{}",
+            self.prefs.language, self.prefs.country, self.prefs.show_ordering
+        ));
+        let seasons_val = self
+            .execute_metadata_json(
+                Method::GET,
+                &seasons_url,
+                &[("episodeOrder", self.prefs.show_ordering.as_str())],
+                None,
+                seasons_cache_key,
+                METADATA_CACHE_TTL,
+                false,
+                false,
+                "Plex 获取季列表",
+            )
+            .await
+            .map_err(|e| match e {
+                MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
+            })?;
+        let season_node = extract_metadata_array(&seasons_val)
+            .into_iter()
+            .find(|s| s.get("index").and_then(|v| v.as_i64()) == Some(season_number as i64))
+            .ok_or_else(|| format!("未找到第 {season_number} 季"))?;
+        season_node
+            .get("ratingKey")
+            .and_then(val_as_string)
+            .filter(|s| is_safe_rating_key(s))
+            .ok_or_else(|| "季节点缺少 ratingKey".to_string())
+    }
+
+    /// 获取剧集指定季及其全部分集（透传 `episodeOrder`，检测跨季共享 thumb 并补拉季专属 `/images`）
     pub async fn fetch_tv_season(
         &self,
         show_rating_key: &str,
@@ -1600,7 +1647,20 @@ impl PlexAgentClient {
                 MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
             })?;
 
-        let season_node = extract_metadata_array(&seasons_val)
+        let all_seasons = extract_metadata_array(&seasons_val);
+        let mut thumb_counts: HashMap<String, usize> = HashMap::new();
+        for s in &all_seasons {
+            if let Some(t) = s
+                .get("thumb")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+            {
+                *thumb_counts.entry(t.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        let season_node = all_seasons
             .into_iter()
             .find(|s| s.get("index").and_then(|v| v.as_i64()) == Some(season_number as i64))
             .ok_or_else(|| format!("未找到第 {season_number} 季"))?;
@@ -1623,12 +1683,62 @@ impl PlexAgentClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let season_poster = season_node
+        let season_thumb = season_node
             .get("thumb")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .filter(|s| !s.is_empty());
+        let parent_thumb = season_node
+            .get("parentThumb")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (_, _, _, node_posters, _) =
+            extract_artwork(&season_node, self.prefs.localized_artwork, &self.prefs.language);
+        let mut raw_posters = node_posters;
+
+        let thumb_is_shared_or_parent = match season_thumb {
+            None => true,
+            Some(t) => parent_thumb == Some(t) || thumb_counts.get(t).copied().unwrap_or(0) >= 2,
+        };
+        if thumb_is_shared_or_parent || raw_posters.len() < 2 {
+            let images_url =
+                join_provider_url(&self.base_url, &format!("{meta_base}/{season_key}/images"));
+            let cache_key = Some(format!(
+                "meta:images:{season_key}:{}:{}",
+                self.prefs.language, self.prefs.country
+            ));
+            if let Ok(val) = self
+                .execute_metadata_json(
+                    Method::GET,
+                    &images_url,
+                    &[],
+                    None,
+                    cache_key,
+                    METADATA_CACHE_TTL,
+                    false,
+                    false,
+                    "Plex 获取季候选艺术图",
+                )
+                .await
+            {
+                let (img_posters, _) = parse_images_response(
+                    &val,
+                    self.prefs.localized_artwork,
+                    &self.prefs.language,
+                );
+                for c in img_posters {
+                    if !raw_posters.iter().any(|x| x == &c.url) {
+                        raw_posters.push(c.url);
+                    }
+                }
+            }
+        }
+
+        let poster_candidates =
+            rank_season_poster_candidates(&raw_posters, parent_thumb, &thumb_counts);
+        let season_poster = poster_candidates.first().cloned();
 
         let eps_url =
             join_provider_url(&self.base_url, &format!("{meta_base}/{season_key}/children"));
@@ -1700,6 +1810,8 @@ impl PlexAgentClient {
             name: season_name,
             overview: season_overview,
             poster_path: season_poster,
+            plex_guid: Some(format!("plex://season/{season_key}")),
+            poster_candidates,
             episodes,
         })
     }
@@ -1753,32 +1865,82 @@ impl PlexAgentClient {
 
         // 若 /images 接口不可用或候选不足，回退拉取条目详情摘要中的候选图并合并去重
         if posters.len() < 2 || backdrops.len() < 2 {
-            let meta_res = if kind == "show" {
-                self.fetch_tv_by_key(&key).await
-            } else {
-                self.fetch_movie_by_key(&key, false).await
-            };
-            match meta_res {
-                Ok(meta) => {
-                    for u in meta.artwork_posters {
-                        if !posters.iter().any(|x| x.url == u) {
-                            posters.push(PlexArtworkCandidate {
-                                url: u,
-                                language: None,
-                            });
-                        }
-                    }
-                    for u in meta.artwork_backdrops {
-                        if !backdrops.iter().any(|x| x.url == u) {
-                            backdrops.push(PlexArtworkCandidate {
-                                url: u,
-                                language: None,
-                            });
+            if kind == "season" {
+                if let Ok(features) = self.ensure_features().await {
+                    let meta_base = features.metadata_path.trim_end_matches('/');
+                    let detail_url =
+                        join_provider_url(&self.base_url, &format!("{meta_base}/{key}"));
+                    let cache_key = Some(format!(
+                        "meta:season:{key}:{}:{}",
+                        self.prefs.language, self.prefs.country
+                    ));
+                    if let Ok(val) = self
+                        .execute_metadata_json(
+                            Method::GET,
+                            &detail_url,
+                            &[],
+                            None,
+                            cache_key,
+                            METADATA_CACHE_TTL,
+                            false,
+                            false,
+                            "Plex 获取季详情艺术图",
+                        )
+                        .await
+                    {
+                        if let Some(meta) = extract_metadata_array(&val).into_iter().next() {
+                            let (_, _, _, p_urls, b_urls) = extract_artwork(
+                                &meta,
+                                self.prefs.localized_artwork,
+                                &self.prefs.language,
+                            );
+                            for u in p_urls {
+                                if !posters.iter().any(|x| x.url == u) {
+                                    posters.push(PlexArtworkCandidate {
+                                        url: u,
+                                        language: None,
+                                    });
+                                }
+                            }
+                            for u in b_urls {
+                                if !backdrops.iter().any(|x| x.url == u) {
+                                    backdrops.push(PlexArtworkCandidate {
+                                        url: u,
+                                        language: None,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
-                Err(e) if posters.is_empty() && backdrops.is_empty() => return Err(e),
-                Err(_) => {}
+            } else {
+                let meta_res = if kind == "show" {
+                    self.fetch_tv_by_key(&key).await
+                } else {
+                    self.fetch_movie_by_key(&key, false).await
+                };
+                match meta_res {
+                    Ok(meta) => {
+                        for u in meta.artwork_posters {
+                            if !posters.iter().any(|x| x.url == u) {
+                                posters.push(PlexArtworkCandidate {
+                                    url: u,
+                                    language: None,
+                                });
+                            }
+                        }
+                        for u in meta.artwork_backdrops {
+                            if !backdrops.iter().any(|x| x.url == u) {
+                                backdrops.push(PlexArtworkCandidate {
+                                    url: u,
+                                    language: None,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) if posters.is_empty() && backdrops.is_empty() => return Err(e),
+                    Err(_) => {}
+                }
             }
         }
 
@@ -1836,6 +1998,25 @@ impl PlexAgentClient {
         }
         if out.logo.is_none() && l_res.is_some() {
             out.logo = l_res;
+        }
+    }
+
+    pub async fn cache_season_poster(
+        &self,
+        images_dir: &Path,
+        season_id: &str,
+        poster_url: &str,
+        out: &mut ImagePaths,
+        force_overwrite: bool,
+    ) {
+        if !force_overwrite && out.primary.is_some() {
+            return;
+        }
+        if let Some(saved) = self
+            .download_image_to(images_dir, &format!("{season_id}_poster"), poster_url)
+            .await
+        {
+            out.primary = Some(saved);
         }
     }
 
@@ -2396,6 +2577,34 @@ fn collect_people(meta: &Value, field: &str, person_type: &str, max_items: usize
     out
 }
 
+/// 将季专属海报排在最前，将与剧集 `parentThumb` 相同或被多个季共享的 `thumb` 降权至末尾
+fn rank_season_poster_candidates(
+    raw: &[String],
+    parent_thumb: Option<&str>,
+    thumb_counts: &HashMap<String, usize>,
+) -> Vec<String> {
+    let mut preferred: Vec<String> = Vec::new();
+    let mut shared: Vec<String> = Vec::new();
+    for u in raw {
+        let trimmed = u.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if preferred.iter().any(|x| x == trimmed) || shared.iter().any(|x| x == trimmed) {
+            continue;
+        }
+        let is_shared = parent_thumb == Some(trimmed)
+            || thumb_counts.get(trimmed).copied().unwrap_or(0) >= 2;
+        if is_shared {
+            shared.push(trimmed.to_string());
+        } else {
+            preferred.push(trimmed.to_string());
+        }
+    }
+    preferred.extend(shared);
+    preferred
+}
+
 /// 解析 Plex 提供端 `/library/metadata/{key}/images` 响应，兼容 `MediaContainer.Image[]` 与 `MediaContainer.Metadata[0].Image[]`
 pub fn parse_images_response(
     val: &Value,
@@ -2941,5 +3150,40 @@ mod tests {
         assert_eq!(p2.len(), 1);
         assert_eq!(p2[0].url, "https://img.example.com/m1.jpg");
         assert!(b2.is_empty());
+    }
+
+    #[test]
+    fn parses_season_plex_id_and_ranks_unique_season_posters() {
+        assert_eq!(
+            parse_plex_id("plex://season/s123"),
+            Some(("season", "s123".to_string()))
+        );
+        assert_eq!(
+            parse_plex_id("plex:season:s456"),
+            Some(("season", "s456".to_string()))
+        );
+
+        let mut counts = HashMap::new();
+        counts.insert("https://img.example.com/shared.jpg".to_string(), 3);
+        let raw = vec![
+            "https://img.example.com/shared.jpg".to_string(),
+            "https://img.example.com/parent.jpg".to_string(),
+            "https://img.example.com/season-unique.jpg".to_string(),
+            "https://img.example.com/season-alt.jpg".to_string(),
+        ];
+        let ranked = rank_season_poster_candidates(
+            &raw,
+            Some("https://img.example.com/parent.jpg"),
+            &counts,
+        );
+        assert_eq!(
+            ranked,
+            vec![
+                "https://img.example.com/season-unique.jpg",
+                "https://img.example.com/season-alt.jpg",
+                "https://img.example.com/shared.jpg",
+                "https://img.example.com/parent.jpg",
+            ]
+        );
     }
 }

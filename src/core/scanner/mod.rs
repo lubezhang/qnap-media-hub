@@ -770,6 +770,7 @@ async fn scan_single_library_inner(
     let mut seen_series: HashMap<String, (String, Option<String>, Option<String>)> =
         HashMap::new();
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
+    let mut season_poster_used: HashMap<String, HashSet<String>> = HashMap::new();
     let mut ignore_cache: HashMap<PathBuf, PlexIgnoreRules> = HashMap::new();
     let existing_states = db.list_library_file_scan_states(&lib.id).unwrap_or_default();
     let mut seen_paths: HashSet<String> = HashSet::with_capacity(existing_states.len());
@@ -1012,6 +1013,7 @@ async fn scan_single_library_inner(
                     active_probe,
                     &mut seen_series,
                     &mut season_cache,
+                    &mut season_poster_used,
                     force_rescrape,
                 )
                 .await
@@ -1501,6 +1503,7 @@ pub async fn scan_library_dirs_with_probe(
     }
     let mut seen_series: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
     let mut season_cache: HashMap<(String, i32), Option<TmdbSeasonMetadata>> = HashMap::new();
+    let mut season_poster_used: HashMap<String, HashSet<String>> = HashMap::new();
     let total: i64 = candidate_files.len() as i64;
     for (root, file_path) in candidate_files {
         let p_str = file_path.to_string_lossy().to_string();
@@ -1528,6 +1531,7 @@ pub async fn scan_library_dirs_with_probe(
                 active_probe,
                 &mut seen_series,
                 &mut season_cache,
+                &mut season_poster_used,
                 false,
             )
             .await

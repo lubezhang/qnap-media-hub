@@ -119,6 +119,9 @@
     // 元数据管理组（管理员）
     if (isAdmin) {
       addItem('edit', '编辑元数据…', () => openEditMetadataModal(item.id));
+      if (t === 'Movie' || t === 'Series' || t === 'Season') {
+        addItem('image', '调整封面…', () => openEditMetadataModal(item.id, { initialTab: 'poster' }));
+      }
       addItem('refresh', '刷新元数据', () => refreshSingleItem(item.id));
       if (isPlayable || isSeriesOrSeason) {
         addItem('activity', '分析媒体', () => analyzeSingleItem(item.id));
@@ -539,7 +542,7 @@
 
   // ---------- 5-Tab Edit Metadata Modal (Plex Style + Field Locks) ----------
 
-  async function openEditMetadataModal(itemId) {
+  async function openEditMetadataModal(itemId, opts = {}) {
     const [d, allCols] = await Promise.all([
       fetchDetail(itemId),
       api('/api/admin/collections').catch(() => []),
@@ -1080,15 +1083,20 @@
     };
 
     const scrollArea = $('.edit-pane-scroll', body);
+    const activateTab = (key) => {
+      const targetTab = body.querySelector(`.edit-tab[data-etab="${key}"]`);
+      if (!targetTab) return;
+      body.querySelectorAll('.edit-tab').forEach((t) => t.classList.toggle('active', t === targetTab));
+      body.querySelectorAll('.edit-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.epane !== key));
+      if (scrollArea) scrollArea.scrollTop = 0;
+      if (key === 'poster' || key === 'backdrop') loadArtCandidates();
+    };
     body.querySelectorAll('.edit-tab').forEach((tab) => {
-      tab.onclick = () => {
-        const key = tab.dataset.etab;
-        body.querySelectorAll('.edit-tab').forEach((t) => t.classList.toggle('active', t === tab));
-        body.querySelectorAll('.edit-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.epane !== key));
-        if (scrollArea) scrollArea.scrollTop = 0;
-        if (key === 'poster' || key === 'backdrop') loadArtCandidates();
-      };
+      tab.onclick = () => activateTab(tab.dataset.etab);
     });
+    if (opts?.initialTab) {
+      activateTab(opts.initialTab);
+    }
 
     // Field lock toggles
     body.querySelectorAll('[data-lock-field]').forEach((btn) => {
@@ -1285,11 +1293,15 @@
         else { delete nextPrefs.tmdbEpisodeGroupId; delete nextPrefs.tmdb_episode_group_id; }
       }
 
+      const nextTitle = $('#em-title', body).value.trim();
+      if (nextTitle && nextTitle !== String(item.title || '').trim()) {
+        lockedSet.add('title');
+      }
       try {
         await api(`/api/admin/media/${encodeURIComponent(item.id)}`, {
           method: 'PUT',
           body: JSON.stringify({
-            title: $('#em-title', body).value.trim(),
+            title: nextTitle,
             sort_title: $('#em-sort', body).value.trim(),
             original_title: $('#em-orig', body).value.trim(),
             year: $('#em-year', body).value ? Number($('#em-year', body).value) : null,

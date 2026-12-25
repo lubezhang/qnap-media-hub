@@ -951,7 +951,8 @@ input[type="checkbox"], input[type="radio"] {
 }
 .card-mini-btn:hover, .card-more-btn:hover { background: var(--accent); color: #111; border-color: var(--accent); }
 .card-more-btn { position: absolute; right: 8px; bottom: 8px; z-index: 4; opacity: 0; transition: opacity .15s; }
-.ep-card:hover .card-more-btn, .season-card:hover .card-more-btn { opacity: 1; }
+.season-poster-btn { position: absolute; right: 42px; bottom: 8px; z-index: 4; opacity: 0; transition: opacity .15s; }
+.ep-card:hover .card-more-btn, .season-card:hover .card-more-btn, .season-card:hover .season-poster-btn, .season-card:focus-within .season-poster-btn { opacity: 1; }
 
 /* Context Menu */
 .ctx-menu {
@@ -2083,7 +2084,8 @@ input[type="checkbox"], input[type="radio"] {
 @media (hover: none) {
   .poster-card .card-hover-actions,
   .ep-card .card-more-btn,
-  .season-card .card-more-btn {
+  .season-card .card-more-btn,
+  .season-card .season-poster-btn {
     opacity: 0.92;
   }
 }

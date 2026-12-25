@@ -821,20 +821,26 @@ impl PublicMetadataClient {
             })
             .collect();
 
+        let season_name = sm
+            .as_ref()
+            .and_then(|s| s.name.clone())
+            .filter(|s| !s.trim().is_empty());
+        let season_overview = sm
+            .as_ref()
+            .and_then(|s| s.summary.as_deref())
+            .map(strip_html_tags)
+            .filter(|s| !s.is_empty());
+        let poster_path = sm
+            .and_then(|s| s.image)
+            .and_then(|img| img.original.or(img.medium));
+        let poster_candidates: Vec<String> = poster_path.clone().into_iter().collect();
         Ok(TmdbSeasonMetadata {
             season_number,
-            name: sm
-                .as_ref()
-                .and_then(|s| s.name.clone())
-                .filter(|s| !s.trim().is_empty()),
-            overview: sm
-                .as_ref()
-                .and_then(|s| s.summary.as_deref())
-                .map(strip_html_tags)
-                .filter(|s| !s.is_empty()),
-            poster_path: sm
-                .and_then(|s| s.image)
-                .and_then(|img| img.original.or(img.medium)),
+            name: season_name,
+            overview: season_overview,
+            poster_path,
+            plex_guid: None,
+            poster_candidates,
             episodes,
         })
     }
@@ -874,9 +880,21 @@ impl PublicMetadataClient {
         poster_url: &str,
         existing: &mut ImagePaths,
     ) {
-        if existing.primary.is_none() {
+        self.cache_season_poster_with_overwrite(images_dir, season_id, poster_url, existing, false)
+            .await;
+    }
+
+    pub async fn cache_season_poster_with_overwrite(
+        &self,
+        images_dir: &Path,
+        season_id: &str,
+        poster_url: &str,
+        existing: &mut ImagePaths,
+        force_overwrite: bool,
+    ) {
+        if force_overwrite || existing.primary.is_none() {
             let dst = images_dir.join(format!("{season_id}_primary.jpg"));
-            if self.download_url(poster_url, &dst).await {
+            if self.download_url_inner(poster_url, &dst, force_overwrite).await {
                 existing.primary = Some(dst.to_string_lossy().to_string());
             }
         }
@@ -972,7 +990,11 @@ impl PublicMetadataClient {
     }
 
     async fn download_url(&self, url: &str, dst: &Path) -> bool {
-        if dst.exists() {
+        self.download_url_inner(url, dst, false).await
+    }
+
+    async fn download_url_inner(&self, url: &str, dst: &Path, overwrite: bool) -> bool {
+        if !overwrite && dst.exists() {
             return true;
         }
         if !(url.starts_with("http://") || url.starts_with("https://")) {

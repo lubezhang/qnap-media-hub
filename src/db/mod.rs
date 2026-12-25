@@ -252,9 +252,12 @@ impl Database {
         let mut conn = conn;
         let prev_ver = migrations::current_version(&conn);
         migrations::run_migrations(&mut conn)?;
-        // 存量季规范化已收敛至 v8 迁移；仅在此次刚升级至 v8 时执行一次
+        // 存量季规范化：v8 处理未锁定季，v11 额外修复旧版 rematch_item_by_tmdb 误锁（父剧集已锁且季无字段锁）的季条目
         if prev_ver < 8 {
             normalize_existing_season_items(&conn)?;
+        }
+        if prev_ver < 11 {
+            normalize_existing_season_items_v11(&conn)?;
         }
 
         let read_pool = if path.to_str() == Some(":memory:") {
@@ -817,6 +820,101 @@ fn normalize_existing_season_items(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// v11 存量季规范化：在未锁定季之外，一并修复旧版 `rematch_item_by_tmdb` 调用 `force_update_metadata`
+/// 所误锁的季条目（判定条件：季 `metadata_locked = 1`、无任何字段级锁 `locked_fields_json` 为空，且父剧集 `metadata_locked = 1`）。
+fn normalize_existing_season_items_v11(conn: &Connection) -> Result<(), String> {
+    let mut updates: Vec<(String, Option<String>, String, bool, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.title, m.original_title, m.sort_title, m.season_number,
+                        m.metadata_locked, l.agent_prefs_json
+                 FROM media_items m
+                 LEFT JOIN libraries l ON l.id = m.library_id
+                 LEFT JOIN media_items p ON p.id = m.series_id
+                 WHERE m.item_type = 'Season'
+                   AND instr(COALESCE(m.locked_fields_json, '[]'), '\"title\"') = 0
+                   AND (
+                       m.metadata_locked = 0
+                       OR (
+                           m.metadata_locked = 1
+                           AND COALESCE(NULLIF(trim(m.locked_fields_json), ''), '[]') = '[]'
+                           AND COALESCE(p.metadata_locked, 0) = 1
+                       )
+                   )",
+            )
+            .map_err(|e| format!("查询 v11 存量季条目失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i32>>(4)?,
+                    r.get::<_, i32>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .map_err(|e| format!("读取 v11 存量季条目失败: {e}"))?;
+        for row in rows.flatten() {
+            let (id, title, original_title, sort_title, season_number, was_locked, prefs_json) = row;
+            let Some(sn) = season_number else { continue };
+            let use_season_titles = prefs_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<LibraryAgentPrefs>(s).ok())
+                .and_then(|p| p.use_season_titles)
+                .unwrap_or(false);
+            if use_season_titles {
+                continue;
+            }
+            let target_title = format_season_title(sn);
+            let target_sort = format_season_sort_title(sn);
+            let clear_lock = was_locked != 0;
+            if title == target_title && sort_title == target_sort && !clear_lock {
+                continue;
+            }
+            let next_orig = if original_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && !is_generic_season_title(&title)
+            {
+                Some(title)
+            } else {
+                original_title
+            };
+            updates.push((target_title, next_orig, target_sort, clear_lock, id));
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let now = now_iso();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 v11 季规范化事务失败: {e}"))?;
+    {
+        let mut up = tx
+            .prepare(
+                "UPDATE media_items
+                 SET title = ?1, original_title = ?2, sort_title = ?3,
+                     metadata_locked = CASE WHEN ?4 = 1 THEN 0 ELSE metadata_locked END,
+                     updated_at = ?5
+                 WHERE id = ?6",
+            )
+            .map_err(|e| format!("准备 v11 季更新语句失败: {e}"))?;
+        for (title, orig, sort, clear_lock, id) in updates {
+            up.execute(params![title, orig, sort, clear_lock as i32, now, id])
+                .map_err(|e| format!("规范化 v11 季条目失败: {e}"))?;
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("提交 v11 季规范化事务失败: {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod season_normalize_tests {
     use super::*;
@@ -957,5 +1055,85 @@ mod season_normalize_tests {
 
         let custom_s1 = reopened.get_media_item("sc1").unwrap().unwrap();
         assert_eq!(custom_s1.title, "黎明前");
+    }
+
+    #[test]
+    fn v11_normalizes_mis_locked_seasons_and_preserves_title_field_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("season_v11.db");
+        let db = Database::open(&db_path).unwrap();
+        let lib = db
+            .create_library("国漫", "tvshows", &["/donghua".to_string()], false)
+            .unwrap();
+        let now = now_iso();
+
+        let make_item = |id: &str, item_type: &str, parent_id: Option<&str>, sn: Option<i32>, title: &str, locked: bool, locked_fields: Vec<&str>| MediaItemRecord {
+            id: id.to_string(),
+            library_id: lib.id.clone(),
+            parent_id: parent_id.map(str::to_string),
+            series_id: parent_id.map(str::to_string),
+            item_type: item_type.to_string(),
+            title: title.to_string(),
+            original_title: None,
+            sort_title: format!("{:04}", sn.unwrap_or(0)),
+            year: None,
+            overview: None,
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: sn,
+            episode_number: None,
+            tmdb_id: None,
+            imdb_id: None,
+            plex_guid: None,
+            metadata_locked: locked,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: ImagePaths::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: locked_fields.into_iter().map(str::to_string).collect(),
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: now.clone(),
+            updated_at: now.clone(),
+        };
+
+        // 模拟旧版 rematch_item_by_tmdb：父剧集 locked=1，子季被误锁 locked=1 但 locked_fields=[]
+        db.upsert_media_item(&make_item("ser_m", "Series", None, None, "魔道祖师", true, vec![])).unwrap();
+        db.upsert_media_item(&make_item("s1_m", "Season", Some("ser_m"), Some(1), "前尘篇", true, vec![])).unwrap();
+        db.upsert_media_item(&make_item("s2_m", "Season", Some("ser_m"), Some(2), "羡云篇", true, vec![])).unwrap();
+        // 显式锁定 title 字段的季必须保留自定义名称
+        db.upsert_media_item(&make_item("s3_tlock", "Season", Some("ser_m"), Some(3), "我的完结篇", true, vec!["title"])).unwrap();
+        // 仅锁 poster 的季也应保留原状不被 v11 误解
+        db.upsert_media_item(&make_item("s4_plock", "Season", Some("ser_m"), Some(4), "番外季", true, vec!["poster"])).unwrap();
+
+        {
+            let conn = db.write_lock().unwrap();
+            conn.execute("DELETE FROM schema_migrations WHERE version >= 11", [])
+                .unwrap();
+        }
+        drop(db);
+
+        let reopened = Database::open(&db_path).unwrap();
+        let s1 = reopened.get_media_item("s1_m").unwrap().unwrap();
+        assert_eq!(s1.title, "第一季");
+        assert_eq!(s1.original_title.as_deref(), Some("前尘篇"));
+        assert!(!s1.metadata_locked);
+
+        let s2 = reopened.get_media_item("s2_m").unwrap().unwrap();
+        assert_eq!(s2.title, "第二季");
+        assert_eq!(s2.original_title.as_deref(), Some("羡云篇"));
+        assert!(!s2.metadata_locked);
+
+        let s3 = reopened.get_media_item("s3_tlock").unwrap().unwrap();
+        assert_eq!(s3.title, "我的完结篇");
+        assert!(s3.metadata_locked);
+
+        let s4 = reopened.get_media_item("s4_plock").unwrap().unwrap();
+        assert_eq!(s4.title, "番外季");
+        assert!(s4.metadata_locked);
     }
 }

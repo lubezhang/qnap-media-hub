@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::config::AppPaths;
@@ -26,6 +26,7 @@ pub(super) async fn process_episode(
     probe: Option<&ProbeManager>,
     seen_series: &mut HashMap<String, (String, Option<String>, Option<String>)>,
     season_cache: &mut HashMap<(String, i32), Option<TmdbSeasonMetadata>>,
+    season_poster_used: &mut HashMap<String, HashSet<String>>,
     force_rescrape: bool,
 ) -> Result<bool, String> {
     let path_str = video_path.to_string_lossy().to_string();
@@ -419,6 +420,15 @@ pub(super) async fn process_episode(
                 .and_then(|im| im.primary.as_ref())
                 .is_some();
         if !already_has_primary {
+            if let Some(ref pp) = pending_poster {
+                let t = pp.trim();
+                if !t.is_empty() {
+                    season_poster_used
+                        .entry(series_id.clone())
+                        .or_default()
+                        .insert(t.to_string());
+                }
+            }
             match pending_art_source {
                 Some("plex") => {
                     if let Some(pa) = plex_agent {
@@ -593,6 +603,8 @@ pub(super) async fn process_episode(
                     name: Some(gid),
                     overview: None,
                     poster_path: None,
+                    plex_guid: None,
+                    poster_candidates: vec![],
                     episodes: vec![],
                 });
                 season_cache.insert(lookup_key.clone(), marker);
@@ -620,6 +632,8 @@ pub(super) async fn process_episode(
                             name: Some(detail.name),
                             overview: None,
                             poster_path: None,
+                            plex_guid: None,
+                            poster_candidates: vec![],
                             episodes: detail.flat_episodes,
                         }),
                     );
@@ -696,9 +710,18 @@ pub(super) async fn process_episode(
     let s1_max_ep = tmdb_season_meta
         .filter(|sm| !sm.episodes.is_empty())
         .and_then(|sm| sm.episodes.iter().map(|e| e.episode_number).max());
-    let season_poster_opt = tmdb_season_meta.and_then(|sm| sm.poster_path.clone());
     let season_name_opt = tmdb_season_meta.and_then(|sm| sm.name.clone());
     let season_overview_opt = tmdb_season_meta.and_then(|sm| sm.overview.clone());
+    let season_plex_guid_opt = tmdb_season_meta.and_then(|sm| sm.plex_guid.clone());
+    let season_poster_meta_opt = tmdb_season_meta.map(|sm| TmdbSeasonMetadata {
+        season_number: sm.season_number,
+        name: None,
+        overview: None,
+        poster_path: sm.poster_path.clone(),
+        plex_guid: sm.plex_guid.clone(),
+        poster_candidates: sm.poster_candidates.clone(),
+        episodes: vec![],
+    });
 
     // 匹配单集元数据（日期剧按 air_date 匹配，常规剧按 episode_number 匹配；
     // 若为 S01 且绝对集号超过第 1 季最大集号，则顺延累加各季正片集数映射到真实季集的元数据）
@@ -721,7 +744,6 @@ pub(super) async fn process_episode(
                 .cloned()
         })
     });
-    let _ = tmdb_season_meta;
 
     if matched_tmdb_ep.is_none() && season_num == 1 && ep_num > 0 {
         if let Some(max_ep) = s1_max_ep {
@@ -741,6 +763,17 @@ pub(super) async fn process_episode(
     }
 
     let season_id = stable_id(&format!("season:{series_id}:{season_num}"));
+    let existing_season_opt = db.get_media_item(&season_id).ok().flatten();
+    let season_poster_locked = existing_season_opt.as_ref().is_some_and(|it| {
+        it.metadata_locked
+            || it
+                .locked_fields
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("poster"))
+    });
+    let season_already_has_primary = existing_season_opt
+        .as_ref()
+        .is_some_and(|it| it.image_paths.primary.is_some());
     let season_nfo = if allow_local_assets {
         nfo::find_season_nfo(&series_dir, season_dir_opt, season_num)
             .and_then(|p| nfo::parse_nfo_file(&p))
@@ -749,40 +782,68 @@ pub(super) async fn process_episode(
     };
     let mut season_imgs =
         nfo::discover_season_images_with_dir(&series_dir, season_dir_opt, season_num);
-    if season_from_plex {
-        if let (Some(pa), Some(pp)) = (plex_agent, season_poster_opt.as_ref()) {
-            pa.cache_still_image(&paths.images_dir, &season_id, pp, &mut season_imgs)
+    let season_from_public = !season_from_plex
+        && series_tmdb_id
+            .as_deref()
+            .is_some_and(|t| t.starts_with("tvmaze:"));
+    if season_imgs.primary.is_none() && !season_poster_locked && (force_rescrape || !season_already_has_primary) {
+        let poster_seen_key = format!("__season_done__:{season_id}");
+        let used_set = season_poster_used.entry(series_id.clone()).or_default();
+        if !used_set.contains(&poster_seen_key) {
+            used_set.insert(poster_seen_key);
+            if let Some(chosen) = super::maintenance::pick_distinct_season_poster(
+                season_num,
+                season_poster_meta_opt.as_ref(),
+                season_from_plex,
+                season_from_public,
+                None,
+                used_set,
+                plex_agent,
+                series_plex_guid.as_deref(),
+                tmdb,
+                series_tmdb_id.as_deref(),
+                public_meta,
+            )
+            .await
+            {
+                super::maintenance::apply_chosen_season_poster(
+                    &chosen,
+                    paths,
+                    &season_id,
+                    &mut season_imgs,
+                    force_rescrape,
+                    plex_agent,
+                    tmdb,
+                    public_meta,
+                )
                 .await;
+            }
         }
-    } else if let (Some(client), Some(pp)) = (tmdb, season_poster_opt.as_ref()) {
-        client
-            .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
-            .await;
-    } else if let (Some(pub_client), Some(pp)) = (public_meta, season_poster_opt.as_ref()) {
-        pub_client
-            .cache_season_poster(&paths.images_dir, &season_id, pp, &mut season_imgs)
-            .await;
     }
     let use_season_titles = lib.agent_prefs.use_season_titles.unwrap_or(false);
     let default_season_title = crate::db::format_season_title(season_num);
+    let nfo_season_title = season_nfo
+        .as_ref()
+        .and_then(|n| n.title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let scraped_season_name = season_name_opt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let season_title = season_nfo
-        .as_ref()
-        .and_then(|n| n.title.clone())
-        .or_else(|| {
-            if use_season_titles {
-                scraped_season_name.clone()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(default_season_title);
+    let season_title = if use_season_titles {
+        nfo_season_title
+            .clone()
+            .or_else(|| scraped_season_name.clone())
+            .unwrap_or(default_season_title)
+    } else {
+        default_season_title
+    };
     let season_original_title = if !use_season_titles {
-        scraped_season_name
+        nfo_season_title
+            .or(scraped_season_name)
             .filter(|n| n != &season_title && !crate::db::is_generic_season_title(n))
     } else {
         None
@@ -810,7 +871,7 @@ pub(super) async fn process_episode(
         episode_number: None,
         tmdb_id: None,
         imdb_id: None,
-        plex_guid: None,
+        plex_guid: season_plex_guid_opt,
         metadata_locked: false,
         genres: vec![],
         people: vec![],
