@@ -3466,3 +3466,376 @@ async fn season_rules_naming_distinct_posters_and_manual_artwork_e2e() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn plex_full_artwork_candidates_thumb_art_en_fallback_and_refresh_e2e() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let tv_dir = tmp.path().join("tv").join("Evangelion (1995)");
+    std::fs::create_dir_all(&tv_dir).unwrap();
+    std::fs::write(tv_dir.join("Evangelion S01E01.mp4"), b"dummy").unwrap();
+
+    let refreshed = Arc::new(AtomicBool::new(false));
+    let refreshed_mock = refreshed.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock_base = format!("http://127.0.0.1:{port}");
+    let mb = mock_base.clone();
+
+    let mock_app = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "MediaProvider": {
+                        "identifier": "tv.plex.provider.metadata",
+                        "Feature": [
+                            { "type": "metadata", "key": "/library/metadata" },
+                            { "type": "match", "key": "/library/metadata/matches" }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/library/metadata/eva",
+            axum::routing::get({
+                let mb = mb.clone();
+                let refreshed_mock = refreshed_mock.clone();
+                move |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let mb = mb.clone();
+                    let is_ref = refreshed_mock.load(Ordering::SeqCst);
+                    async move {
+                        let lang = q.get("X-Plex-Language").map(String::as_str).unwrap_or("");
+                        if lang.starts_with("en") {
+                            return axum::Json(json!({
+                                "MediaContainer": {
+                                    "Metadata": [{
+                                        "ratingKey": "eva",
+                                        "type": "show",
+                                        "title": "Neon Genesis Evangelion",
+                                        "Thumb": [
+                                            {
+                                                "key": format!("{mb}/img/eva-en-1.jpg"),
+                                                "previewKey": format!("{mb}/img/eva-en-1-sm.jpg"),
+                                                "source": "tmdb",
+                                                "width": 1000,
+                                                "height": 1500
+                                            },
+                                            {
+                                                "key": format!("{mb}/img/eva-en-2.jpg"),
+                                                "source": "tvdb",
+                                                "width": 680,
+                                                "height": 1000
+                                            }
+                                        ],
+                                        "Art": [
+                                            {
+                                                "key": format!("{mb}/img/bg-en-1.jpg"),
+                                                "source": "fanart",
+                                                "width": 1920,
+                                                "height": 1080
+                                            }
+                                        ]
+                                    }]
+                                }
+                            }));
+                        }
+
+                        let mut thumbs = vec![
+                            json!({
+                                "key": format!("{mb}/img/eva-zh.jpg"),
+                                "previewKey": format!("{mb}/img/eva-zh-sm.jpg"),
+                                "source": "tmdb",
+                                "width": 2000,
+                                "height": 3000
+                            }),
+                            json!({
+                                "key": format!("{mb}/img/eva-tvdb.jpg"),
+                                "source": "tvdb",
+                                "width": 680,
+                                "height": 1000
+                            }),
+                        ];
+                        if is_ref {
+                            thumbs.push(json!({
+                                "key": format!("{mb}/img/eva-new.jpg"),
+                                "source": "fanart",
+                                "width": 1000,
+                                "height": 1426
+                            }));
+                        }
+                        axum::Json(json!({
+                            "MediaContainer": {
+                                "Metadata": [{
+                                    "ratingKey": "eva",
+                                    "type": "show",
+                                    "title": "新世纪福音战士",
+                                    "Image": [
+                                        {
+                                            "type": "coverPoster",
+                                            "url": format!("{mb}/img/eva-zh.jpg"),
+                                            "language": "zh"
+                                        }
+                                    ],
+                                    "OriginalImage": [
+                                        {
+                                            "type": "coverPoster",
+                                            "url": format!("{mb}/img/eva-ja.jpg"),
+                                            "language": "ja"
+                                        }
+                                    ],
+                                    "Thumb": thumbs,
+                                    "Art": [
+                                        {
+                                            "key": format!("{mb}/img/bg-zh.jpg"),
+                                            "previewKey": format!("{mb}/img/bg-zh-sm.jpg"),
+                                            "source": "tmdb",
+                                            "width": 3840,
+                                            "height": 2160
+                                        }
+                                    ]
+                                }]
+                            }
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/library/metadata/eva/images",
+            axum::routing::get({
+                let mb = mb.clone();
+                move |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let mb = mb.clone();
+                    async move {
+                        let lang = q.get("X-Plex-Language").map(String::as_str).unwrap_or("");
+                        let imgs = if lang.starts_with("en") {
+                            vec![json!({
+                                "type": "coverPoster",
+                                "url": format!("{mb}/img/eva-en-img.jpg"),
+                                "language": "en"
+                            })]
+                        } else {
+                            vec![json!({
+                                "type": "coverPoster",
+                                "url": format!("{mb}/img/eva-zh.jpg"),
+                                "language": "zh"
+                            })]
+                        };
+                        axum::Json(json!({
+                            "MediaContainer": {
+                                "Image": imgs
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let paths = Arc::new(AppPaths::from_data_dir(tmp.path().join("data")));
+    let cfg = Arc::new(paths.load_or_create_config().unwrap());
+    let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
+    let mut settings = db.get_settings().unwrap();
+    settings.plex_metadata_enabled = true;
+    settings.plex_metadata_url = mock_base.clone();
+    settings.plex_metadata_token = "test-plex-tok".to_string();
+    settings.language = "zh-CN".to_string();
+    db.save_settings(&settings).unwrap();
+
+    let state = AppState::new(cfg, paths, db.clone());
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (st, _, lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("X-Emby-Token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "动漫",
+                    "collection_type": "tvshows",
+                    "paths": [tmp.path().join("tv").to_string_lossy()],
+                    "language": "zh-CN",
+                    "agent": "tv.plex.agents.series",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let lib_id = lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{lib_id}/scan"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let series_id = db
+        .list_items_in_library(&lib_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.item_type == "Series")
+        .unwrap()
+        .id;
+    let mut srec = db.get_media_item(&series_id).unwrap().unwrap();
+    srec.plex_guid = Some("plex://show/eva".to_string());
+    db.upsert_media_item(&srec).unwrap();
+
+    // 1) 首次拉取：应合并 zh 详情 Thumb[]/Art[]/OriginalImage[] + zh /images + en-US 补拉池
+    let (st, _, cands) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media/{series_id}/artwork/candidates"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let posters = cands["posters"].as_array().unwrap();
+    let backdrops = cands["backdrops"].as_array().unwrap();
+
+    let zh_cand = posters
+        .iter()
+        .find(|p| p["apply_url"] == format!("{mock_base}/img/eva-zh.jpg"))
+        .expect("should contain zh poster");
+    assert_eq!(zh_cand["url"], format!("{mock_base}/img/eva-zh-sm.jpg"));
+    assert_eq!(zh_cand["dimensions"], "2000×3000");
+    assert_eq!(zh_cand["label"], "zh · TMDB");
+
+    assert!(posters
+        .iter()
+        .any(|p| p["apply_url"] == format!("{mock_base}/img/eva-tvdb.jpg")
+            && p["label"] == "TVDB"));
+    assert!(posters
+        .iter()
+        .any(|p| p["apply_url"] == format!("{mock_base}/img/eva-ja.jpg")));
+    assert!(posters
+        .iter()
+        .any(|p| p["apply_url"] == format!("{mock_base}/img/eva-en-1.jpg")));
+    assert!(posters
+        .iter()
+        .any(|p| p["apply_url"] == format!("{mock_base}/img/eva-en-2.jpg")));
+    assert!(posters
+        .iter()
+        .any(|p| p["apply_url"] == format!("{mock_base}/img/eva-en-img.jpg")));
+    assert!(backdrops
+        .iter()
+        .any(|b| b["apply_url"] == format!("{mock_base}/img/bg-zh.jpg")
+            && b["dimensions"] == "3840×2160"));
+    assert!(backdrops
+        .iter()
+        .any(|b| b["apply_url"] == format!("{mock_base}/img/bg-en-1.jpg")
+            && b["label"] == "Fanart"));
+
+    // URL 去重检查
+    let keys: std::collections::HashSet<&str> = posters
+        .iter()
+        .filter_map(|p| p["key"].as_str())
+        .collect();
+    assert_eq!(keys.len(), posters.len());
+
+    // 2) Plex 原生 /posters 与 /arts 也返回完整候选图
+    let (st, _, plex_posters) = send_json(
+        &app,
+        Request::get(format!("/library/metadata/{series_id}/posters"))
+            .header("X-Plex-Token", &token)
+            .header(header::ACCEPT, "application/json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        plex_posters["MediaContainer"]["Photo"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 6
+    );
+    let (st, _, plex_arts) = send_json(
+        &app,
+        Request::get(format!("/library/metadata/{series_id}/arts"))
+            .header("X-Plex-Token", &token)
+            .header(header::ACCEPT, "application/json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        plex_arts["MediaContainer"]["Photo"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 2
+    );
+
+    // 3) 上游新增候选图后，?refresh=1 必须绕过缓存并拉回新图
+    refreshed.store(true, Ordering::SeqCst);
+    let (st, _, cands_cached) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media/{series_id}/artwork/candidates"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!cands_cached["posters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["apply_url"] == format!("{mock_base}/img/eva-new.jpg")));
+
+    let (st, _, cands_fresh) = send_json(
+        &app,
+        Request::get(format!(
+            "/api/admin/media/{series_id}/artwork/candidates?refresh=1"
+        ))
+        .header("X-Emby-Token", &token)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cands_fresh["posters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["apply_url"] == format!("{mock_base}/img/eva-new.jpg")
+            && p["label"] == "Fanart"));
+
+    server_handle.abort();
+}

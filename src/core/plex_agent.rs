@@ -23,14 +23,18 @@ use crate::db::{AppSettings, ImagePaths, LibraryRecord, PersonEntry};
 pub const DEFAULT_PLEX_METADATA_URL: &str = "https://metadata.provider.plex.tv";
 pub const PLEX_PROVIDER_VERSION: &str = "5.1";
 const FEATURE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-const MAX_ARTWORK_CANDIDATES: usize = 12;
-const MAX_PICKER_ARTWORK_CANDIDATES: usize = 36;
+const MAX_ARTWORK_CANDIDATES: usize = 24;
+const MAX_PICKER_ARTWORK_CANDIDATES: usize = 100;
 
-/// Plex 候选艺术图条目（包含原始 URL 与可选语言标签）
+/// Plex 候选艺术图条目（包含原始 URL、可选缩略图、语言、来源与尺寸）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlexArtworkCandidate {
     pub url: String,
+    pub preview_url: Option<String>,
     pub language: Option<String>,
+    pub source: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 // 对齐 Plex Media Server 1.43.5 静态分析实证参数
@@ -1705,17 +1709,22 @@ impl PlexAgentClient {
         if thumb_is_shared_or_parent || raw_posters.len() < 2 {
             let images_url =
                 join_provider_url(&self.base_url, &format!("{meta_base}/{season_key}/images"));
-            let cache_key = Some(format!(
+            let images_cache_key = Some(format!(
                 "meta:images:{season_key}:{}:{}",
                 self.prefs.language, self.prefs.country
             ));
+            let images_query = [
+                ("X-Plex-Language", self.prefs.language.as_str()),
+                ("X-Plex-Country", self.prefs.country.as_str()),
+                ("episodeOrder", self.prefs.show_ordering.as_str()),
+            ];
             if let Ok(val) = self
                 .execute_metadata_json(
                     Method::GET,
                     &images_url,
-                    &[],
+                    &images_query,
                     None,
-                    cache_key,
+                    images_cache_key,
                     METADATA_CACHE_TTL,
                     false,
                     false,
@@ -1723,12 +1732,52 @@ impl PlexAgentClient {
                 )
                 .await
             {
-                let (img_posters, _) = parse_images_response(
+                let (img_posters, _) = parse_images_response_with_base(
                     &val,
                     self.prefs.localized_artwork,
                     &self.prefs.language,
+                    Some(&self.base_url),
                 );
                 for c in img_posters {
+                    if !raw_posters.iter().any(|x| x == &c.url) {
+                        raw_posters.push(c.url);
+                    }
+                }
+            }
+
+            let detail_url =
+                join_provider_url(&self.base_url, &format!("{meta_base}/{season_key}"));
+            let detail_cache_key = Some(format!(
+                "meta:art_detail:season:{season_key}:{}:{}",
+                self.prefs.language, self.prefs.country
+            ));
+            let detail_query = [
+                ("updating", "1"),
+                ("X-Plex-Language", self.prefs.language.as_str()),
+                ("X-Plex-Country", self.prefs.country.as_str()),
+                ("X-Plex-Text-Format", "markdown"),
+            ];
+            if let Ok(val) = self
+                .execute_metadata_json(
+                    Method::GET,
+                    &detail_url,
+                    &detail_query,
+                    None,
+                    detail_cache_key,
+                    METADATA_CACHE_TTL,
+                    false,
+                    false,
+                    "Plex 获取季详情候选艺术图",
+                )
+                .await
+            {
+                let (detail_posters, _) = parse_images_response_with_base(
+                    &val,
+                    self.prefs.localized_artwork,
+                    &self.prefs.language,
+                    Some(&self.base_url),
+                );
+                for c in detail_posters {
                     if !raw_posters.iter().any(|x| x == &c.url) {
                         raw_posters.push(c.url);
                     }
@@ -1816,10 +1865,20 @@ impl PlexAgentClient {
         })
     }
 
-    /// 返回 Plex 提供端给出的全量海报与背景图候选列表（优先调用 `/library/metadata/{key}/images`，对齐 PMS `sub_96ec1c`）
+    /// 返回 Plex 提供端给出的全量海报与背景图候选列表（同时合并详情 `Thumb[]`/`Art[]`/`OriginalImage[]` 与 `/images` 端点）
     pub async fn fetch_artwork_candidates(
         &self,
         plex_guid_or_key: &str,
+    ) -> Result<(Vec<PlexArtworkCandidate>, Vec<PlexArtworkCandidate>), String> {
+        self.fetch_artwork_candidates_with_refresh(plex_guid_or_key, false)
+            .await
+    }
+
+    /// 返回 Plex 提供端给出的全量海报与背景图候选列表；`bypass_cache=true` 时绕过本地缓存强制刷新上游。
+    pub async fn fetch_artwork_candidates_with_refresh(
+        &self,
+        plex_guid_or_key: &str,
+        bypass_cache: bool,
     ) -> Result<(Vec<PlexArtworkCandidate>, Vec<PlexArtworkCandidate>), String> {
         let (kind, key) = if let Some((k, rk)) = parse_plex_id(plex_guid_or_key) {
             (k, rk)
@@ -1831,116 +1890,157 @@ impl PlexAgentClient {
 
         let mut posters: Vec<PlexArtworkCandidate> = Vec::new();
         let mut backdrops: Vec<PlexArtworkCandidate> = Vec::new();
+        let mut last_err: Option<String> = None;
 
-        if let Ok(features) = self.ensure_features().await {
+        let fetch_pair = async |client: &PlexAgentClient,
+                                bypass: bool,
+                                out_p: &mut Vec<PlexArtworkCandidate>,
+                                out_b: &mut Vec<PlexArtworkCandidate>|
+               -> Option<String> {
+            let mut err_msg: Option<String> = None;
+            let features = match client.ensure_features().await {
+                Ok(f) => f,
+                Err(e) => return Some(e),
+            };
             let meta_base = features.metadata_path.trim_end_matches('/');
-            let images_url = join_provider_url(&self.base_url, &format!("{meta_base}/{key}/images"));
-            let cache_key = Some(format!(
-                "meta:images:{key}:{}:{}",
-                self.prefs.language, self.prefs.country
+
+            // 1) 条目详情接口：承载全量 Thumb[] / Art[] / OriginalImage[]（对齐 PMS sub_9750a8 / sub_f0fd8c）
+            let detail_url =
+                join_provider_url(&client.base_url, &format!("{meta_base}/{key}"));
+            let mut detail_query: Vec<(&str, &str)> = vec![
+                ("updating", "1"),
+                ("X-Plex-Language", client.prefs.language.as_str()),
+                ("X-Plex-Country", client.prefs.country.as_str()),
+                ("X-Plex-Text-Format", "markdown"),
+            ];
+            if kind == "show" {
+                detail_query.push(("includeChildren", "1"));
+                detail_query.push(("episodeOrder", client.prefs.show_ordering.as_str()));
+            } else if kind == "movie" {
+                detail_query.push(("includeReviews", "1"));
+            }
+            let detail_cache_key = Some(format!(
+                "meta:art_detail:{kind}:{key}:{}:{}",
+                client.prefs.language, client.prefs.country
             ));
-            if let Ok(val) = self
+            match client
+                .execute_metadata_json(
+                    Method::GET,
+                    &detail_url,
+                    &detail_query,
+                    None,
+                    detail_cache_key,
+                    METADATA_CACHE_TTL,
+                    false,
+                    bypass,
+                    "Plex 获取详情候选艺术图",
+                )
+                .await
+            {
+                Ok(val) => {
+                    let (p, b) = parse_images_response_with_base(
+                        &val,
+                        client.prefs.localized_artwork,
+                        &client.prefs.language,
+                        Some(&client.base_url),
+                    );
+                    for c in p {
+                        merge_artwork_candidate(out_p, c);
+                    }
+                    for c in b {
+                        merge_artwork_candidate(out_b, c);
+                    }
+                }
+                Err(e) => {
+                    err_msg = Some(match e {
+                        MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
+                    });
+                }
+            }
+
+            // 2) 专用 /images 接口（对齐 PMS sub_96ec1c）
+            let images_url =
+                join_provider_url(&client.base_url, &format!("{meta_base}/{key}/images"));
+            let mut images_query: Vec<(&str, &str)> = vec![
+                ("X-Plex-Language", client.prefs.language.as_str()),
+                ("X-Plex-Country", client.prefs.country.as_str()),
+            ];
+            if kind == "show" || kind == "season" {
+                images_query.push(("episodeOrder", client.prefs.show_ordering.as_str()));
+            }
+            let images_cache_key = Some(format!(
+                "meta:images:{key}:{}:{}",
+                client.prefs.language, client.prefs.country
+            ));
+            match client
                 .execute_metadata_json(
                     Method::GET,
                     &images_url,
-                    &[],
+                    &images_query,
                     None,
-                    cache_key,
+                    images_cache_key,
                     METADATA_CACHE_TTL,
                     false,
-                    false,
+                    bypass,
                     "Plex 获取全量候选艺术图",
                 )
                 .await
             {
-                let (p, b) = parse_images_response(
-                    &val,
-                    self.prefs.localized_artwork,
-                    &self.prefs.language,
-                );
-                posters = p;
-                backdrops = b;
+                Ok(val) => {
+                    let (p, b) = parse_images_response_with_base(
+                        &val,
+                        client.prefs.localized_artwork,
+                        &client.prefs.language,
+                        Some(&client.base_url),
+                    );
+                    for c in p {
+                        merge_artwork_candidate(out_p, c);
+                    }
+                    for c in b {
+                        merge_artwork_candidate(out_b, c);
+                    }
+                }
+                Err(e) => {
+                    if err_msg.is_none() {
+                        err_msg = Some(match e {
+                            MetadataCallError::Abort(m) | MetadataCallError::Retryable(m) => m,
+                        });
+                    }
+                }
+            }
+
+            err_msg
+        };
+
+        if let Some(e) = fetch_pair(self, bypass_cache, &mut posters, &mut backdrops).await {
+            last_err = Some(e);
+        }
+
+        // 3) 若当前语言非英文且候选偏少，追加补拉 en-US/US 国际及无文字候选池（不抢占本地化首选顺序）
+        let lang_short = self
+            .prefs
+            .language
+            .split('-')
+            .next()
+            .unwrap_or(&self.prefs.language);
+        if !lang_short.eq_ignore_ascii_case("en") && (posters.len() < 8 || backdrops.len() < 6) {
+            let mut en_client = self.clone();
+            en_client.prefs.language = "en-US".to_string();
+            en_client.prefs.country = "US".to_string();
+            let mut en_posters: Vec<PlexArtworkCandidate> = Vec::new();
+            let mut en_backdrops: Vec<PlexArtworkCandidate> = Vec::new();
+            let _ = fetch_pair(&en_client, bypass_cache, &mut en_posters, &mut en_backdrops).await;
+            for c in en_posters {
+                merge_artwork_candidate(&mut posters, c);
+            }
+            for c in en_backdrops {
+                merge_artwork_candidate(&mut backdrops, c);
             }
         }
 
-        // 若 /images 接口不可用或候选不足，回退拉取条目详情摘要中的候选图并合并去重
-        if posters.len() < 2 || backdrops.len() < 2 {
-            if kind == "season" {
-                if let Ok(features) = self.ensure_features().await {
-                    let meta_base = features.metadata_path.trim_end_matches('/');
-                    let detail_url =
-                        join_provider_url(&self.base_url, &format!("{meta_base}/{key}"));
-                    let cache_key = Some(format!(
-                        "meta:season:{key}:{}:{}",
-                        self.prefs.language, self.prefs.country
-                    ));
-                    if let Ok(val) = self
-                        .execute_metadata_json(
-                            Method::GET,
-                            &detail_url,
-                            &[],
-                            None,
-                            cache_key,
-                            METADATA_CACHE_TTL,
-                            false,
-                            false,
-                            "Plex 获取季详情艺术图",
-                        )
-                        .await
-                    {
-                        if let Some(meta) = extract_metadata_array(&val).into_iter().next() {
-                            let (_, _, _, p_urls, b_urls) = extract_artwork(
-                                &meta,
-                                self.prefs.localized_artwork,
-                                &self.prefs.language,
-                            );
-                            for u in p_urls {
-                                if !posters.iter().any(|x| x.url == u) {
-                                    posters.push(PlexArtworkCandidate {
-                                        url: u,
-                                        language: None,
-                                    });
-                                }
-                            }
-                            for u in b_urls {
-                                if !backdrops.iter().any(|x| x.url == u) {
-                                    backdrops.push(PlexArtworkCandidate {
-                                        url: u,
-                                        language: None,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                let meta_res = if kind == "show" {
-                    self.fetch_tv_by_key(&key).await
-                } else {
-                    self.fetch_movie_by_key(&key, false).await
-                };
-                match meta_res {
-                    Ok(meta) => {
-                        for u in meta.artwork_posters {
-                            if !posters.iter().any(|x| x.url == u) {
-                                posters.push(PlexArtworkCandidate {
-                                    url: u,
-                                    language: None,
-                                });
-                            }
-                        }
-                        for u in meta.artwork_backdrops {
-                            if !backdrops.iter().any(|x| x.url == u) {
-                                backdrops.push(PlexArtworkCandidate {
-                                    url: u,
-                                    language: None,
-                                });
-                            }
-                        }
-                    }
-                    Err(e) if posters.is_empty() && backdrops.is_empty() => return Err(e),
-                    Err(_) => {}
-                }
+        if posters.is_empty() && backdrops.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
 
@@ -2605,90 +2705,412 @@ fn rank_season_poster_candidates(
     preferred
 }
 
-/// 解析 Plex 提供端 `/library/metadata/{key}/images` 响应，兼容 `MediaContainer.Image[]` 与 `MediaContainer.Metadata[0].Image[]`
+fn resolve_artwork_url(raw: &str, base_url: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with('/') {
+        return base_url.map(|b| join_provider_url(b, trimmed));
+    }
+    if base_url.is_none() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_dim_u32(val: Option<&Value>) -> Option<u32> {
+    match val? {
+        Value::Number(n) => n.as_u64().and_then(|v| (v > 0).then(|| u32::try_from(v).ok()).flatten()),
+        Value::String(s) => s
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v > 0),
+        _ => None,
+    }
+}
+
+fn merge_artwork_candidate(list: &mut Vec<PlexArtworkCandidate>, cand: PlexArtworkCandidate) {
+    if let Some(existing) = list.iter_mut().find(|x| x.url == cand.url) {
+        if existing.preview_url.is_none() {
+            existing.preview_url = cand.preview_url;
+        }
+        if existing.language.is_none() {
+            existing.language = cand.language;
+        }
+        if existing.source.is_none() {
+            existing.source = cand.source;
+        }
+        if existing.width.is_none() {
+            existing.width = cand.width;
+        }
+        if existing.height.is_none() {
+            existing.height = cand.height;
+        }
+    } else {
+        list.push(cand);
+    }
+}
+
+fn artwork_lang_priority(raw_lang: Option<&str>, localized_artwork: bool, lang_short: &str, is_bg: bool) -> i32 {
+    let ilang = raw_lang.unwrap_or("").to_ascii_lowercase();
+    if is_bg {
+        if ilang.is_empty() {
+            0
+        } else if localized_artwork && ilang.starts_with(lang_short) {
+            1
+        } else if ilang.starts_with("en") {
+            2
+        } else {
+            3
+        }
+    } else if (localized_artwork && !ilang.is_empty() && ilang.starts_with(lang_short))
+        || (!localized_artwork && ilang.is_empty())
+    {
+        0
+    } else if ilang.is_empty() {
+        1
+    } else if ilang.starts_with("en") {
+        2
+    } else {
+        3
+    }
+}
+
+fn parse_image_object(
+    obj: &Value,
+    default_kind: Option<&str>,
+    base_url: Option<&str>,
+) -> Option<(bool, PlexArtworkCandidate)> {
+    let itype = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_bg = match itype.as_str() {
+        "coverposter" | "poster" | "thumb" | "coverart" => false,
+        "background" | "art" | "fanart" => true,
+        "" => match default_kind {
+            Some("poster") => false,
+            Some("background") => true,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let primary_raw = match default_kind {
+        Some(_) => obj
+            .get("key")
+            .or_else(|| obj.get("url"))
+            .or_else(|| obj.get("thumb"))
+            .and_then(|v| v.as_str()),
+        None => obj
+            .get("url")
+            .or_else(|| obj.get("key"))
+            .and_then(|v| v.as_str()),
+    }?;
+    let url = resolve_artwork_url(primary_raw, base_url)?;
+    let preview_url = obj
+        .get("previewKey")
+        .or_else(|| obj.get("preview_key"))
+        .or_else(|| {
+            if default_kind.is_some() && obj.get("key").is_some() {
+                obj.get("thumb")
+            } else {
+                None
+            }
+        })
+        .and_then(|v| v.as_str())
+        .and_then(|r| resolve_artwork_url(r, base_url))
+        .filter(|p| p != &url);
+
+    let language = obj
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let source = obj
+        .get("source")
+        .or_else(|| obj.get("provider"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let width = parse_dim_u32(obj.get("width"));
+    let height = parse_dim_u32(obj.get("height"));
+
+    Some((
+        is_bg,
+        PlexArtworkCandidate {
+            url,
+            preview_url,
+            language,
+            source,
+            width,
+            height,
+        },
+    ))
+}
+
+struct ArtworkBuckets {
+    primary_posters: Vec<(i32, PlexArtworkCandidate)>,
+    primary_backdrops: Vec<(i32, PlexArtworkCandidate)>,
+    extra_posters: Vec<(i32, PlexArtworkCandidate)>,
+    extra_backdrops: Vec<(i32, PlexArtworkCandidate)>,
+}
+
+impl ArtworkBuckets {
+    fn new() -> Self {
+        Self {
+            primary_posters: Vec::new(),
+            primary_backdrops: Vec::new(),
+            extra_posters: Vec::new(),
+            extra_backdrops: Vec::new(),
+        }
+    }
+
+    fn into_merged(mut self) -> (Vec<PlexArtworkCandidate>, Vec<PlexArtworkCandidate>) {
+        self.primary_posters.sort_by_key(|(p, _)| *p);
+        self.primary_backdrops.sort_by_key(|(p, _)| *p);
+        self.extra_posters.sort_by_key(|(p, _)| *p);
+        self.extra_backdrops.sort_by_key(|(p, _)| *p);
+
+        let mut out_p: Vec<PlexArtworkCandidate> = Vec::new();
+        let mut out_b: Vec<PlexArtworkCandidate> = Vec::new();
+        for (_, c) in self.primary_posters.into_iter().chain(self.extra_posters) {
+            merge_artwork_candidate(&mut out_p, c);
+        }
+        for (_, c) in self
+            .primary_backdrops
+            .into_iter()
+            .chain(self.extra_backdrops)
+        {
+            merge_artwork_candidate(&mut out_b, c);
+        }
+        (out_p, out_b)
+    }
+}
+
+fn collect_artwork_from_obj(
+    obj: &Value,
+    localized_artwork: bool,
+    lang_short: &str,
+    base_url: Option<&str>,
+    buckets: &mut ArtworkBuckets,
+) {
+    if let Some(arr) = obj.get("Image").and_then(|v| v.as_array()) {
+        for img in arr {
+            if let Some((is_bg, cand)) = parse_image_object(img, None, base_url) {
+                let prio = artwork_lang_priority(
+                    cand.language.as_deref(),
+                    localized_artwork,
+                    lang_short,
+                    is_bg,
+                );
+                if is_bg {
+                    buckets.primary_backdrops.push((prio, cand));
+                } else {
+                    buckets.primary_posters.push((prio, cand));
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = obj.get("Thumb").and_then(|v| v.as_array()) {
+        for img in arr {
+            if let Some((is_bg, cand)) = parse_image_object(img, Some("poster"), base_url) {
+                let prio = artwork_lang_priority(
+                    cand.language.as_deref(),
+                    localized_artwork,
+                    lang_short,
+                    is_bg,
+                );
+                if is_bg {
+                    buckets.extra_backdrops.push((prio, cand));
+                } else {
+                    buckets.extra_posters.push((prio, cand));
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = obj.get("Art").and_then(|v| v.as_array()) {
+        for img in arr {
+            if let Some((is_bg, cand)) = parse_image_object(img, Some("background"), base_url) {
+                let prio = artwork_lang_priority(
+                    cand.language.as_deref(),
+                    localized_artwork,
+                    lang_short,
+                    is_bg,
+                );
+                if is_bg {
+                    buckets.extra_backdrops.push((prio, cand));
+                } else {
+                    buckets.extra_posters.push((prio, cand));
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = obj.get("OriginalImage").and_then(|v| v.as_array()) {
+        for img in arr {
+            if let Some((is_bg, cand)) = parse_image_object(img, None, base_url) {
+                let prio = artwork_lang_priority(
+                    cand.language.as_deref(),
+                    localized_artwork,
+                    lang_short,
+                    is_bg,
+                );
+                if is_bg {
+                    buckets.extra_backdrops.push((prio, cand));
+                } else {
+                    buckets.extra_posters.push((prio, cand));
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = obj.get("Photo").and_then(|v| v.as_array()) {
+        for img in arr {
+            if let Some((is_bg, cand)) = parse_image_object(img, Some("poster"), base_url) {
+                let prio = artwork_lang_priority(
+                    cand.language.as_deref(),
+                    localized_artwork,
+                    lang_short,
+                    is_bg,
+                );
+                if is_bg {
+                    buckets.extra_backdrops.push((prio, cand));
+                } else {
+                    buckets.extra_posters.push((prio, cand));
+                }
+            }
+        }
+    }
+}
+
+/// 从单个 Plex Metadata 节点提取海报与背景图候选（兼容 `Image[]`、`Thumb[]`、`Art[]`、`OriginalImage[]`、`Photo[]` 与标量 `thumb`/`art`）。
+pub fn parse_artwork_from_metadata_node(
+    meta: &Value,
+    localized_artwork: bool,
+    lang: &str,
+    base_url: Option<&str>,
+) -> (Vec<PlexArtworkCandidate>, Vec<PlexArtworkCandidate>) {
+    let lang_short = lang.split('-').next().unwrap_or(lang).to_ascii_lowercase();
+    let mut buckets = ArtworkBuckets::new();
+
+    collect_artwork_from_obj(meta, localized_artwork, &lang_short, base_url, &mut buckets);
+
+    if let Some((is_bg, cand)) = parse_image_object(meta, None, base_url) {
+        let prio =
+            artwork_lang_priority(cand.language.as_deref(), localized_artwork, &lang_short, is_bg);
+        if is_bg {
+            buckets.primary_backdrops.push((prio, cand));
+        } else {
+            buckets.primary_posters.push((prio, cand));
+        }
+    }
+
+    let (mut out_p, mut out_b) = buckets.into_merged();
+
+    if let Some(thumb) = meta
+        .get("thumb")
+        .and_then(|v| v.as_str())
+        .and_then(|r| resolve_artwork_url(r, base_url))
+    {
+        if !out_p.iter().any(|x| x.url == thumb) {
+            out_p.push(PlexArtworkCandidate {
+                url: thumb,
+                preview_url: None,
+                language: None,
+                source: None,
+                width: None,
+                height: None,
+            });
+        }
+    }
+    if let Some(art) = meta
+        .get("art")
+        .and_then(|v| v.as_str())
+        .and_then(|r| resolve_artwork_url(r, base_url))
+    {
+        if !out_b.iter().any(|x| x.url == art) {
+            out_b.push(PlexArtworkCandidate {
+                url: art,
+                preview_url: None,
+                language: None,
+                source: None,
+                width: None,
+                height: None,
+            });
+        }
+    }
+
+    out_p.truncate(MAX_PICKER_ARTWORK_CANDIDATES);
+    out_b.truncate(MAX_PICKER_ARTWORK_CANDIDATES);
+    (out_p, out_b)
+}
+
+/// 解析 Plex 提供端 `/library/metadata/{key}/images` 及详情响应（支持可选 `base_url` 拼接相对路径）。
+pub fn parse_images_response_with_base(
+    val: &Value,
+    localized_artwork: bool,
+    lang: &str,
+    base_url: Option<&str>,
+) -> (Vec<PlexArtworkCandidate>, Vec<PlexArtworkCandidate>) {
+    let lang_short = lang.split('-').next().unwrap_or(lang).to_ascii_lowercase();
+    let mut buckets = ArtworkBuckets::new();
+
+    if let Some(mc) = val.get("MediaContainer") {
+        collect_artwork_from_obj(mc, localized_artwork, &lang_short, base_url, &mut buckets);
+        if let Some(meta_arr) = mc.get("Metadata").and_then(|v| v.as_array()) {
+            for meta in meta_arr {
+                let (mp, mb) =
+                    parse_artwork_from_metadata_node(meta, localized_artwork, lang, base_url);
+                for c in mp {
+                    let prio = artwork_lang_priority(
+                        c.language.as_deref(),
+                        localized_artwork,
+                        &lang_short,
+                        false,
+                    );
+                    buckets.primary_posters.push((prio, c));
+                }
+                for c in mb {
+                    let prio = artwork_lang_priority(
+                        c.language.as_deref(),
+                        localized_artwork,
+                        &lang_short,
+                        true,
+                    );
+                    buckets.primary_backdrops.push((prio, c));
+                }
+            }
+        }
+    } else {
+        collect_artwork_from_obj(val, localized_artwork, &lang_short, base_url, &mut buckets);
+    }
+
+    let (mut out_p, mut out_b) = buckets.into_merged();
+    out_p.truncate(MAX_PICKER_ARTWORK_CANDIDATES);
+    out_b.truncate(MAX_PICKER_ARTWORK_CANDIDATES);
+    (out_p, out_b)
+}
+
+/// 解析 Plex 提供端 `/library/metadata/{key}/images` 响应，兼容 `MediaContainer.Image[]`、`OriginalImage[]`、`Thumb[]`、`Art[]`、`Photo[]` 与 `MediaContainer.Metadata[].*`
 pub fn parse_images_response(
     val: &Value,
     localized_artwork: bool,
     lang: &str,
 ) -> (Vec<PlexArtworkCandidate>, Vec<PlexArtworkCandidate>) {
-    let lang_short = lang.split('-').next().unwrap_or(lang).to_ascii_lowercase();
-    let arr_opt = val
-        .pointer("/MediaContainer/Image")
-        .and_then(|v| v.as_array())
-        .or_else(|| {
-            val.pointer("/MediaContainer/Metadata/0/Image")
-                .and_then(|v| v.as_array())
-        })
-        .or_else(|| val.get("Image").and_then(|v| v.as_array()));
-
-    let mut posters: Vec<(i32, PlexArtworkCandidate)> = Vec::new();
-    let mut backdrops: Vec<(i32, PlexArtworkCandidate)> = Vec::new();
-
-    if let Some(arr) = arr_opt {
-        for img in arr {
-            let itype = img.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(url) = img
-                .get("url")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let raw_lang = img
-                .get("language")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let ilang = raw_lang
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let priority = if (localized_artwork
-                && !ilang.is_empty()
-                && ilang.starts_with(&lang_short))
-                || (!localized_artwork && ilang.is_empty())
-            {
-                0
-            } else if ilang.is_empty() {
-                1
-            } else {
-                2
-            };
-            let cand = PlexArtworkCandidate {
-                url: url.to_string(),
-                language: raw_lang,
-            };
-            match itype {
-                "coverPoster" => posters.push((priority, cand)),
-                "background" => {
-                    let bg_prio = if ilang.is_empty() { 0 } else { priority + 1 };
-                    backdrops.push((bg_prio, cand));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    posters.sort_by_key(|(prio, _)| *prio);
-    backdrops.sort_by_key(|(prio, _)| *prio);
-
-    let mut out_p: Vec<PlexArtworkCandidate> = Vec::new();
-    for (_, c) in posters {
-        if !out_p.iter().any(|x| x.url == c.url) {
-            out_p.push(c);
-        }
-    }
-    let mut out_b: Vec<PlexArtworkCandidate> = Vec::new();
-    for (_, c) in backdrops {
-        if !out_b.iter().any(|x| x.url == c.url) {
-            out_b.push(c);
-        }
-    }
-    out_p.truncate(MAX_PICKER_ARTWORK_CANDIDATES);
-    out_b.truncate(MAX_PICKER_ARTWORK_CANDIDATES);
-    (out_p, out_b)
+    parse_images_response_with_base(val, localized_artwork, lang, None)
 }
 
 type ExtractedArtwork = (Option<String>, Option<String>, Option<String>, Vec<String>, Vec<String>);
@@ -2768,6 +3190,19 @@ fn extract_artwork(meta: &Value, localized_artwork: bool, lang: &str) -> Extract
     {
         if !backdrops.iter().any(|x| x == art) {
             backdrops.insert(0, art.to_string());
+        }
+    }
+
+    let (node_posters, node_backdrops) =
+        parse_artwork_from_metadata_node(meta, localized_artwork, lang, None);
+    for c in node_posters {
+        if !poster_urls.iter().any(|x| x == &c.url) {
+            poster_urls.push(c.url);
+        }
+    }
+    for c in node_backdrops {
+        if !backdrops.iter().any(|x| x == &c.url) {
+            backdrops.push(c.url);
         }
     }
 
@@ -3150,6 +3585,79 @@ mod tests {
         assert_eq!(p2.len(), 1);
         assert_eq!(p2[0].url, "https://img.example.com/m1.jpg");
         assert!(b2.is_empty());
+    }
+
+    #[test]
+    fn parses_thumb_art_and_original_image_and_merges_metadata() {
+        let doc = json!({
+            "MediaContainer": {
+                "Metadata": [{
+                    "Image": [
+                        { "type": "coverPoster", "url": "https://img.example.com/eva-1.jpg", "language": "zh" },
+                        { "type": "background", "url": "https://img.example.com/bg-1.jpg" }
+                    ],
+                    "OriginalImage": [
+                        { "type": "coverPoster", "url": "https://img.example.com/eva-orig.jpg", "language": "ja" },
+                        { "type": "background", "url": "https://img.example.com/bg-orig.jpg", "language": "ja" }
+                    ],
+                    "Thumb": [
+                        {
+                            "key": "https://img.example.com/eva-1.jpg",
+                            "previewKey": "https://img.example.com/eva-1-sm.jpg",
+                            "source": "tmdb",
+                            "width": 2000,
+                            "height": 3000
+                        },
+                        {
+                            "key": "/library/metadata/eva/thumb/2",
+                            "previewKey": "/library/metadata/eva/thumb/2?w=342",
+                            "source": "tvdb",
+                            "width": 680,
+                            "height": 1000
+                        },
+                        {
+                            "key": "https://img.example.com/logo.png",
+                            "type": "clearLogo",
+                            "source": "fanart"
+                        }
+                    ],
+                    "Art": [
+                        {
+                            "key": "https://img.example.com/bg-2.jpg",
+                            "previewKey": "https://img.example.com/bg-2-sm.jpg",
+                            "source": "fanart",
+                            "width": 1920,
+                            "height": 1080
+                        }
+                    ]
+                }]
+            }
+        });
+        let (p, b) =
+            parse_images_response_with_base(&doc, true, "zh-CN", Some("https://plex.test"));
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].url, "https://img.example.com/eva-1.jpg");
+        assert_eq!(
+            p[0].preview_url.as_deref(),
+            Some("https://img.example.com/eva-1-sm.jpg")
+        );
+        assert_eq!(p[0].source.as_deref(), Some("tmdb"));
+        assert_eq!(p[0].width, Some(2000));
+        assert_eq!(p[0].height, Some(3000));
+        assert_eq!(p[0].language.as_deref(), Some("zh"));
+        assert_eq!(p[1].url, "https://plex.test/library/metadata/eva/thumb/2");
+        assert_eq!(
+            p[1].preview_url.as_deref(),
+            Some("https://plex.test/library/metadata/eva/thumb/2?w=342")
+        );
+        assert_eq!(p[1].source.as_deref(), Some("tvdb"));
+        assert_eq!(p[2].url, "https://img.example.com/eva-orig.jpg");
+        assert_eq!(b.len(), 3);
+        assert_eq!(b[0].url, "https://img.example.com/bg-1.jpg");
+        assert!(b.iter().any(|x| x.url == "https://img.example.com/bg-2.jpg"
+            && x.source.as_deref() == Some("fanart")
+            && x.width == Some(1920)));
+        assert!(b.iter().any(|x| x.url == "https://img.example.com/bg-orig.jpg"));
     }
 
     #[test]

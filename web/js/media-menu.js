@@ -931,9 +931,15 @@
       if (existing) existing.remove();
       const el = document.createElement('div');
       el.className = 'art-lightbox';
-      const src = artworkSrc(cand.url);
+      const fullUrl = (cand.apply_url && /^https?:\/\//i.test(cand.apply_url)) ? cand.apply_url : cand.url;
+      const src = artworkSrc(fullUrl);
       const canApply = Boolean(cand.apply_url) && !cand.selected;
-      const infoParts = [artSourceNames[cand.source] || cand.source, cand.language || cand.label, cand.dimensions].filter(Boolean);
+      const infoParts = [];
+      const srcLabel = artSourceNames[cand.source] || cand.source;
+      const detailLabel = cand.label || cand.language;
+      if (srcLabel) infoParts.push(srcLabel);
+      if (detailLabel && detailLabel.toLowerCase() !== String(srcLabel || '').toLowerCase()) infoParts.push(detailLabel);
+      if (cand.dimensions) infoParts.push(cand.dimensions);
       el.innerHTML = `
         <img class="art-lightbox-img" src="${escapeHtml(src)}" alt="">
         <div class="art-lightbox-bar">
@@ -998,7 +1004,7 @@
             ? (c.label || '本地')
             : c.source === 'current'
               ? (kind === 'backdrop' ? '当前背景' : '当前海报')
-              : (c.language || (c.source === 'plex' ? 'Plex' : '无文字'));
+              : (c.label || c.language || (c.source === 'plex' ? 'Plex' : '无文字'));
         return `
           <div class="art-cand ${c.selected ? 'active' : ''}" data-art-idx="${idx}" title="点击设为当前${kind === 'backdrop' ? '背景图' : '海报'}">
             <div class="art-cand-thumb">
@@ -1055,7 +1061,8 @@
         $('#art-gal-backdrop', body).innerHTML = '<div class="art-empty">正在刷新候选背景图…</div>';
       }
       try {
-        const res = await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/candidates`);
+        const qs = force ? '?refresh=1' : '';
+        const res = await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/candidates${qs}`);
         artData.primary = Array.isArray(res.posters) ? res.posters : [];
         artData.backdrop = Array.isArray(res.backdrops) ? res.backdrops : [];
         renderArtGallery('primary');

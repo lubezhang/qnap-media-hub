@@ -2245,6 +2245,96 @@ pub(crate) async fn collect_artwork_candidates(
     state: &AppState,
     item: &MediaItemRecord,
 ) -> (Vec<Value>, Vec<Value>) {
+    collect_artwork_candidates_with_refresh(state, item, false).await
+}
+
+fn format_plex_candidate_label(
+    c: &crate::core::plex_agent::PlexArtworkCandidate,
+    suffix: Option<&str>,
+) -> String {
+    let source_name = c.source.as_deref().and_then(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "" => None,
+            "tmdb" | "themoviedb" => Some("TMDB".to_string()),
+            "tvdb" | "thetvdb" => Some("TVDB".to_string()),
+            "fanart" | "fanarttv" | "fanart.tv" => Some("Fanart".to_string()),
+            "gracenote" => Some("Gracenote".to_string()),
+            "plex" => Some("Plex".to_string()),
+            _ => Some(raw.trim().to_string()),
+        }
+    });
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ref lang) = c.language {
+        if !lang.trim().is_empty() {
+            parts.push(lang.trim().to_string());
+        }
+    }
+    if let Some(src) = source_name {
+        if !parts.iter().any(|p| p.eq_ignore_ascii_case(&src)) {
+            parts.push(src);
+        }
+    }
+    if parts.is_empty() {
+        parts.push(match suffix {
+            Some("剧集") => "剧集海报".to_string(),
+            _ => "Plex".to_string(),
+        });
+    } else if let Some(sfx) = suffix {
+        parts.push(sfx.to_string());
+    }
+    parts.join(" · ")
+}
+
+fn sort_tmdb_images(arr: &[Value], target_lang: &str, is_backdrop: bool) -> Vec<Value> {
+    let mut ranked: Vec<(i32, f64, Value)> = arr
+        .iter()
+        .filter(|it| {
+            it.get("file_path")
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|it| {
+            let ilang = it
+                .get("iso_639_1")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let prio = if is_backdrop {
+                if ilang.is_empty() {
+                    0
+                } else if ilang == target_lang {
+                    1
+                } else if ilang == "en" {
+                    2
+                } else {
+                    3
+                }
+            } else if !ilang.is_empty() && ilang == target_lang {
+                0
+            } else if ilang.is_empty() {
+                1
+            } else if ilang == "en" {
+                2
+            } else {
+                3
+            };
+            let va = it.get("vote_average").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let vc = it.get("vote_count").and_then(|x| x.as_u64()).unwrap_or(0).max(1) as f64;
+            let score = va * vc.ln_1p();
+            (prio, -score, it.clone())
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, v)| v).collect()
+}
+
+pub(crate) async fn collect_artwork_candidates_with_refresh(
+    state: &AppState,
+    item: &MediaItemRecord,
+    bypass_cache: bool,
+) -> (Vec<Value>, Vec<Value>) {
     let mut posters: Vec<Value> = Vec::new();
     let mut backdrops: Vec<Value> = Vec::new();
 
@@ -2396,14 +2486,46 @@ pub(crate) async fn collect_artwork_candidates(
         }
     };
 
+    let push_plex_candidate = |list: &mut Vec<Value>,
+                               seen: &mut std::collections::HashSet<String>,
+                               c: crate::core::plex_agent::PlexArtworkCandidate,
+                               suffix: Option<&str>| {
+        let lbl = format_plex_candidate_label(&c, suffix);
+        let thumb = c.preview_url.clone().unwrap_or_else(|| c.url.clone());
+        let dims = c.width.zip(c.height).map(|(w, h)| format!("{w}×{h}"));
+        let entry = json!({
+            "key": c.url,
+            "source": "plex",
+            "label": lbl,
+            "url": thumb,
+            "apply_url": c.url,
+            "selected": false,
+            "deletable": false,
+            "dimensions": dims,
+            "language": c.language
+        });
+        push_unique(list, seen, entry);
+    };
+
+    let item_plex_guid = item.plex_guid.as_deref().or_else(|| {
+        item.tmdb_id
+            .as_deref()
+            .filter(|id| crate::core::plex_agent::is_plex_id(id))
+    });
+    let series_plex_guid = parent_series.as_ref().and_then(|s| {
+        s.plex_guid.as_deref().or_else(|| {
+            s.tmdb_id
+                .as_deref()
+                .filter(|id| crate::core::plex_agent::is_plex_id(id))
+        })
+    });
+
     if let Some(pc) = plex_client_opt {
         if item.item_type == "Season" {
-            let mut season_guid_opt = item.plex_guid.clone();
+            let mut season_guid_opt = item_plex_guid.map(str::to_string);
             if season_guid_opt.is_none() {
-                if let (Some(series), Some(sn)) = (parent_series.as_ref(), item.season_number) {
-                    if let Some((_, show_key)) = series
-                        .plex_guid
-                        .as_deref()
+                if let Some(sn) = item.season_number {
+                    if let Some((_, show_key)) = series_plex_guid
                         .and_then(crate::core::plex_agent::parse_plex_id)
                     {
                         if let Ok(skey) = pc.resolve_season_rating_key(&show_key, sn).await {
@@ -2413,125 +2535,38 @@ pub(crate) async fn collect_artwork_candidates(
                 }
             }
             if let Some(ref sguid) = season_guid_opt {
-                if let Ok((p_list, b_list)) = pc.fetch_artwork_candidates(sguid).await {
+                if let Ok((p_list, b_list)) =
+                    pc.fetch_artwork_candidates_with_refresh(sguid, bypass_cache).await
+                {
                     for c in p_list {
-                        let lang_label = c.language.clone();
-                        push_unique(
-                            &mut posters,
-                            &mut seen_poster_keys,
-                            json!({
-                                "key": c.url,
-                                "source": "plex",
-                                "label": lang_label.as_deref().unwrap_or("Plex"),
-                                "url": c.url,
-                                "apply_url": c.url,
-                                "selected": false,
-                                "deletable": false,
-                                "dimensions": Value::Null,
-                                "language": lang_label
-                            }),
-                        );
+                        push_plex_candidate(&mut posters, &mut seen_poster_keys, c, None);
                     }
                     for c in b_list {
-                        let lang_label = c.language.clone();
-                        push_unique(
-                            &mut backdrops,
-                            &mut seen_backdrop_keys,
-                            json!({
-                                "key": c.url,
-                                "source": "plex",
-                                "label": lang_label.as_deref().unwrap_or("Plex"),
-                                "url": c.url,
-                                "apply_url": c.url,
-                                "selected": false,
-                                "deletable": false,
-                                "dimensions": Value::Null,
-                                "language": lang_label
-                            }),
-                        );
+                        push_plex_candidate(&mut backdrops, &mut seen_backdrop_keys, c, None);
                     }
                 }
             }
-            if let Some(series_guid) = parent_series.as_ref().and_then(|s| s.plex_guid.as_deref()) {
-                if let Ok((p_list, b_list)) = pc.fetch_artwork_candidates(series_guid).await {
+            if let Some(series_guid) = series_plex_guid {
+                if let Ok((p_list, b_list)) =
+                    pc.fetch_artwork_candidates_with_refresh(series_guid, bypass_cache).await
+                {
                     for c in p_list {
-                        let lbl = match c.language.as_deref() {
-                            Some(l) => format!("{l} · 剧集"),
-                            None => "剧集海报".to_string(),
-                        };
-                        push_unique(
-                            &mut posters,
-                            &mut seen_poster_keys,
-                            json!({
-                                "key": c.url,
-                                "source": "plex",
-                                "label": lbl,
-                                "url": c.url,
-                                "apply_url": c.url,
-                                "selected": false,
-                                "deletable": false,
-                                "dimensions": Value::Null,
-                                "language": c.language
-                            }),
-                        );
+                        push_plex_candidate(&mut posters, &mut seen_poster_keys, c, Some("剧集"));
                     }
                     for c in b_list {
-                        let lang_label = c.language.clone();
-                        push_unique(
-                            &mut backdrops,
-                            &mut seen_backdrop_keys,
-                            json!({
-                                "key": c.url,
-                                "source": "plex",
-                                "label": lang_label.as_deref().unwrap_or("Plex"),
-                                "url": c.url,
-                                "apply_url": c.url,
-                                "selected": false,
-                                "deletable": false,
-                                "dimensions": Value::Null,
-                                "language": lang_label
-                            }),
-                        );
+                        push_plex_candidate(&mut backdrops, &mut seen_backdrop_keys, c, None);
                     }
                 }
             }
-        } else if let Some(ref pguid) = item.plex_guid {
-            if let Ok((p_list, b_list)) = pc.fetch_artwork_candidates(pguid).await {
+        } else if let Some(pguid) = item_plex_guid {
+            if let Ok((p_list, b_list)) =
+                pc.fetch_artwork_candidates_with_refresh(pguid, bypass_cache).await
+            {
                 for c in p_list {
-                    let lang_label = c.language.clone();
-                    push_unique(
-                        &mut posters,
-                        &mut seen_poster_keys,
-                        json!({
-                            "key": c.url,
-                            "source": "plex",
-                            "label": lang_label.as_deref().unwrap_or("Plex"),
-                            "url": c.url,
-                            "apply_url": c.url,
-                            "selected": false,
-                            "deletable": false,
-                            "dimensions": Value::Null,
-                            "language": lang_label
-                        }),
-                    );
+                    push_plex_candidate(&mut posters, &mut seen_poster_keys, c, None);
                 }
                 for c in b_list {
-                    let lang_label = c.language.clone();
-                    push_unique(
-                        &mut backdrops,
-                        &mut seen_backdrop_keys,
-                        json!({
-                            "key": c.url,
-                            "source": "plex",
-                            "label": lang_label.as_deref().unwrap_or("Plex"),
-                            "url": c.url,
-                            "apply_url": c.url,
-                            "selected": false,
-                            "deletable": false,
-                            "dimensions": Value::Null,
-                            "language": lang_label
-                        }),
-                    );
+                    push_plex_candidate(&mut backdrops, &mut seen_backdrop_keys, c, None);
                 }
             }
         }
@@ -2565,6 +2600,12 @@ pub(crate) async fn collect_artwork_candidates(
             reqwest::redirect::Policy::limited(3),
             None,
         ) {
+            let target_lang = settings
+                .language
+                .split('-')
+                .next()
+                .unwrap_or("zh")
+                .to_ascii_lowercase();
             // Season 专属海报候选
             if item.item_type == "Season" {
                 if let Some(sn) = item.season_number {
@@ -2576,7 +2617,7 @@ pub(crate) async fn collect_artwork_candidates(
                     if let Ok(resp) = client.get(&season_url).send().await {
                         if let Ok(v) = resp.json::<Value>().await {
                             if let Some(arr) = v.get("posters").and_then(|x| x.as_array()) {
-                                for p in arr.iter().take(24) {
+                                for p in sort_tmdb_images(arr, &target_lang, false).into_iter().take(48) {
                                     if let Some(fp) = p.get("file_path").and_then(|x| x.as_str()) {
                                         let full = format!("{img_prefix}/original{fp}");
                                         let thumb = format!("{img_prefix}/w342{fp}");
@@ -2620,7 +2661,7 @@ pub(crate) async fn collect_artwork_candidates(
             if let Ok(resp) = client.get(&api_url).send().await {
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Some(arr) = v.get("posters").and_then(|x| x.as_array()) {
-                        for p in arr.iter().take(24) {
+                        for p in sort_tmdb_images(arr, &target_lang, false).into_iter().take(48) {
                             if let Some(fp) = p.get("file_path").and_then(|x| x.as_str()) {
                                 let full = format!("{img_prefix}/original{fp}");
                                 let thumb = format!("{img_prefix}/w342{fp}");
@@ -2655,7 +2696,7 @@ pub(crate) async fn collect_artwork_candidates(
                         }
                     }
                     if let Some(arr) = v.get("backdrops").and_then(|x| x.as_array()) {
-                        for b in arr.iter().take(24) {
+                        for b in sort_tmdb_images(arr, &target_lang, true).into_iter().take(48) {
                             if let Some(fp) = b.get("file_path").and_then(|x| x.as_str()) {
                                 let full = format!("{img_prefix}/original{fp}");
                                 let thumb = format!("{img_prefix}/w780{fp}");
@@ -2705,7 +2746,10 @@ pub async fn artwork_candidates(
     let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
     };
-    let (posters, backdrops) = collect_artwork_candidates(&state, &item).await;
+    let refresh = query
+        .get("refresh")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (posters, backdrops) = collect_artwork_candidates_with_refresh(&state, &item, refresh).await;
     Json(json!({ "posters": posters, "backdrops": backdrops })).into_response()
 }
 
