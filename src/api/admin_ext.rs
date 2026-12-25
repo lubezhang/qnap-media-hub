@@ -1046,6 +1046,96 @@ pub struct SetArtworkReq {
     pub url: String,
 }
 
+pub(crate) async fn download_and_store_artwork_url(
+    state: &AppState,
+    item_id: &str,
+    kind: &str,
+    raw_url: &str,
+) -> Result<crate::api::admin_media::StoredArtwork, (StatusCode, String)> {
+    let settings = state.db.get_settings().unwrap_or_default();
+    let client = crate::core::net_guard::build_http_client(
+        20,
+        &settings.http_proxy,
+        reqwest::redirect::Policy::none(),
+        Some("Mozilla/5.0 QnapMediaHub/1.0"),
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let mut current_url = raw_url.trim().to_string();
+    let mut final_resp = None;
+    for hop in 0..=5 {
+        let allow_private = is_configured_metadata_origin(&current_url, &settings);
+        crate::core::net_guard::validate_outbound_url_async(&current_url, allow_private)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+        let mut req = client.get(&current_url).header(
+            reqwest::header::ACCEPT,
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        );
+        let matches_plex_origin = !settings.plex_metadata_url.trim().is_empty()
+            && crate::core::net_guard::url_matches_allowed_host(
+                &current_url,
+                &settings.plex_metadata_url,
+            );
+        if matches_plex_origin && !settings.plex_metadata_token.trim().is_empty() {
+            req = req.header("X-Plex-Token", settings.plex_metadata_token.trim());
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("下载图片失败: {e}")))?;
+        let status = resp.status();
+        let is_redirect = matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        );
+        if is_redirect {
+            if hop == 5 {
+                return Err((StatusCode::BAD_GATEWAY, "下载图片重定向次数过多".to_string()));
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((StatusCode::BAD_GATEWAY, "下载图片重定向缺少 Location".to_string()));
+            };
+            let base = reqwest::Url::parse(&current_url)
+                .map_err(|_| (StatusCode::BAD_REQUEST, "无效的图片 URL".to_string()))?;
+            let next = base
+                .join(loc)
+                .map_err(|_| (StatusCode::BAD_REQUEST, "无效的重定向地址".to_string()))?;
+            current_url = next.to_string();
+            continue;
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let Some(resp) = final_resp else {
+        return Err((StatusCode::BAD_GATEWAY, "下载图片失败".to_string()));
+    };
+    if !resp.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("下载图片失败: HTTP {}", resp.status().as_u16()),
+        ));
+    }
+    let bytes = crate::core::net_guard::read_response_bytes_limited(resp, 15 * 1024 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    crate::api::admin_media::save_uploaded_artwork_bytes(&state.paths, item_id, kind, &bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 pub async fn set_media_artwork(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1063,62 +1153,29 @@ pub async fn set_media_artwork(
     let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
     };
-    let url = req.url.trim();
-    if let Err(e) = crate::core::net_guard::validate_outbound_url_async(url, false).await {
-        return json_error(StatusCode::BAD_REQUEST, &e);
-    }
-    let kind = match req.image_type.to_ascii_lowercase().as_str() {
-        "backdrop" | "art" | "fanart" => "backdrop",
-        _ => "primary",
-    };
-    let settings = state.db.get_settings().unwrap_or_default();
-    let client = match crate::core::net_guard::build_http_client(
-        20,
-        &settings.http_proxy,
-        reqwest::redirect::Policy::none(),
-        None,
-    ) {
-        Ok(c) => c,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-    let resp = match client.get(url).send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                &format!("下载图片失败: HTTP {}", r.status().as_u16()),
-            )
-        }
-        Err(e) => return json_error(StatusCode::BAD_GATEWAY, &format!("下载图片失败: {e}")),
-    };
-    let bytes = match crate::core::net_guard::read_response_bytes_limited(resp, 15 * 1024 * 1024).await {
-        Ok(b) if !b.is_empty() => b,
-        _ => return json_error(StatusCode::BAD_REQUEST, "图片为空或超过 15MB 上限"),
-    };
-    let ext = match image::guess_format(&bytes) {
-        Ok(image::ImageFormat::Png) => "png",
-        Ok(image::ImageFormat::WebP) => "webp",
-        Ok(image::ImageFormat::Jpeg) => "jpg",
-        _ => return json_error(StatusCode::BAD_REQUEST, "仅支持有效的 JPEG / PNG / WebP 图片"),
-    };
-    let _ = fs::create_dir_all(&state.paths.images_dir);
-    let dest: PathBuf = state
-        .paths
-        .images_dir
-        .join(format!("{}-{kind}-custom.{ext}", item.id));
-    if let Err(e) = fs::write(&dest, &bytes) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存图片失败: {e}"));
-    }
+    let kind = crate::api::admin_media::normalize_artwork_kind(&req.image_type);
+    let (dest, key, deduplicated, dims) =
+        match download_and_store_artwork_url(&state, &item.id, kind, &req.url).await {
+            Ok(v) => v,
+            Err((st, msg)) => return json_error(st, &msg),
+        };
     let mut imgs = item.image_paths.clone();
     let p_str = dest.to_string_lossy().to_string();
-    if kind == "backdrop" {
-        imgs.backdrop = Some(p_str);
-    } else {
-        imgs.primary = Some(p_str);
+    match kind {
+        "backdrop" => imgs.backdrop = Some(p_str),
+        "thumb" => imgs.thumb = Some(p_str),
+        "logo" => imgs.logo = Some(p_str),
+        _ => imgs.primary = Some(p_str),
     }
-    if let Err(e) = state.db.update_item_image_paths(&id, &imgs) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
+    let locked_fields = match state.db.update_item_artwork_and_lock(
+        &id,
+        &imgs,
+        crate::api::admin_media::artwork_lock_field(kind),
+        None,
+    ) {
+        Ok(lf) => lf,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
     state
         .events
         .publish(crate::core::events::ServerEvent::MediaChanged {
@@ -1126,7 +1183,15 @@ pub async fn set_media_artwork(
             item_id: Some(item.id.clone()),
             reason: "updated".to_string(),
         });
-    Json(json!({ "ok": true, "image_paths": imgs })).into_response()
+    Json(json!({
+        "ok": true,
+        "image_paths": imgs,
+        "key": key,
+        "deduplicated": deduplicated,
+        "dimensions": dims.map(|(w, h)| format!("{w}×{h}")),
+        "locked_fields": locked_fields
+    }))
+    .into_response()
 }
 
 fn is_configured_metadata_origin(target: &str, settings: &crate::db::AppSettings) -> bool {

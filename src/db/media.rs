@@ -1635,6 +1635,42 @@ impl Database {
         Ok(())
     }
 
+    /// 仅更新艺术图路径与字段级锁（`poster` / `backdrop`），不再强行置 `metadata_locked = 1`
+    pub fn update_item_artwork_and_lock(
+        &self,
+        item_id: &str,
+        image_paths: &ImagePaths,
+        lock_field: Option<&str>,
+        unlock_field: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let json = serde_json::to_string(image_paths).unwrap_or_else(|_| "{}".into());
+        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let current_locked_json: String = conn
+            .query_row(
+                "SELECT locked_fields_json FROM media_items WHERE id = ?1",
+                params![item_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut locked: Vec<String> =
+            serde_json::from_str(&current_locked_json).unwrap_or_default();
+        if let Some(uf) = unlock_field {
+            locked.retain(|f| f != uf);
+        }
+        if let Some(lf) = lock_field {
+            if !locked.iter().any(|f| f == lf) {
+                locked.push(lf.to_string());
+            }
+        }
+        let locked_json = serde_json::to_string(&locked).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "UPDATE media_items SET image_paths_json = ?1, locked_fields_json = ?2, updated_at = ?3 WHERE id = ?4",
+            params![json, locked_json, now_iso(), item_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(locked)
+    }
+
     pub fn delete_media_item(&self, item_id: &str) -> Result<Vec<String>, String> {
         let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
         // 收集待删文件（含剧集下属分集）

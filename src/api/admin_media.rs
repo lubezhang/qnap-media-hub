@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::api::plex::xml::PlexNode;
 use crate::api::stream;
@@ -1442,7 +1443,302 @@ pub async fn apply_subtitle_pack(
     .into_response()
 }
 
-// ---------- Artwork Upload / Delete / Candidates ----------
+// ---------- Artwork Upload / Delete / Select / Candidates ----------
+
+pub(crate) fn normalize_artwork_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "backdrop" | "art" | "fanart" => "backdrop",
+        "thumb" => "thumb",
+        "logo" | "clearlogo" => "logo",
+        _ => "primary",
+    }
+}
+
+pub(crate) fn artwork_lock_field(kind: &str) -> Option<&'static str> {
+    match kind {
+        "backdrop" => Some("backdrop"),
+        "primary" => Some("poster"),
+        _ => None,
+    }
+}
+
+pub(crate) fn artwork_uploads_dir(
+    paths: &crate::config::AppPaths,
+    item_id: &str,
+    kind: &str,
+) -> PathBuf {
+    paths.images_dir.join("uploads").join(item_id).join(kind)
+}
+
+fn is_safe_upload_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn image_mime_from_ext(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/jpeg",
+    }
+}
+
+fn format_dims(dims: Option<(u32, u32)>) -> Option<String> {
+    dims.map(|(w, h)| format!("{w}×{h}"))
+}
+
+fn canonical_eq(a: &str, b: &Path) -> bool {
+    let pa = Path::new(a);
+    match (fs::canonicalize(pa), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => pa == b,
+    }
+}
+
+pub(crate) type StoredArtwork = (PathBuf, String, bool, Option<(u32, u32)>);
+
+/// 将上传/下载的图片字节按 SHA-256 去重持久化保存至 `${DATA_DIR}/images/uploads/{item_id}/{kind}/`
+pub(crate) fn save_uploaded_artwork_bytes(
+    paths: &crate::config::AppPaths,
+    item_id: &str,
+    kind: &str,
+    bytes: &[u8],
+) -> Result<StoredArtwork, String> {
+    if bytes.is_empty() || bytes.len() > MAX_ARTWORK_UPLOAD_BYTES {
+        return Err("图片为空或超过 15MB 上限".to_string());
+    }
+    let ext = match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(image::ImageFormat::Jpeg) => "jpg",
+        Ok(image::ImageFormat::Gif) => "gif",
+        _ => return Err("仅支持 JPEG / PNG / WebP / GIF 图片".to_string()),
+    };
+    let digest = Sha256::digest(bytes);
+    let short_hash = hex::encode(&digest[..8]);
+    let filename = format!("{short_hash}.{ext}");
+    let dir = artwork_uploads_dir(paths, item_id, kind);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建图片目录失败: {e}"))?;
+    let dest = dir.join(&filename);
+    let deduplicated = dest.exists();
+    if !deduplicated {
+        fs::write(&dest, bytes).map_err(|e| format!("保存图片失败: {e}"))?;
+    }
+    let dims = image::image_dimensions(&dest).ok();
+    let key = format!("upload://{kind}/{filename}");
+    Ok((dest, key, deduplicated, dims))
+}
+
+fn list_uploaded_artwork_files(
+    paths: &crate::config::AppPaths,
+    item_id: &str,
+    kind: &str,
+) -> Vec<(String, PathBuf, u64)> {
+    let dir = artwork_uploads_dir(paths, item_id, kind);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_safe_upload_filename(fname) {
+            continue;
+        }
+        let ext_ok = matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("jpg") | Some("jpeg") | Some("png") | Some("webp") | Some("gif")
+        );
+        if !ext_ok {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        out.push((format!("upload://{kind}/{fname}"), path, mtime));
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// 扫描条目关联文件目录中的本地侧载图片（`poster.*`/`folder.*`/`fanart.*`/`backdrop.*` 等）
+fn discover_local_sidecar_artwork(
+    state: &AppState,
+    item: &MediaItemRecord,
+    kind: &str,
+) -> Vec<(String, PathBuf)> {
+    let files = state.db.list_media_files_for_item(&item.id).unwrap_or_default();
+    let mut dirs_with_stems: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for f in files {
+        let fp = PathBuf::from(&f.path);
+        let Some(parent) = fp.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let stem = fp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some((_, stems)) = dirs_with_stems.iter_mut().find(|(d, _)| d == &parent) {
+            if let Some(s) = stem {
+                if !stems.contains(&s) {
+                    stems.push(s);
+                }
+            }
+        } else if dirs_with_stems.len() < 3 {
+            dirs_with_stems.push((parent, stem.into_iter().collect()));
+        }
+    }
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    for (dir, stems) in dirs_with_stems {
+        let Ok(canon_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut dir_matches: Vec<PathBuf> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext_ok = matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("jpg") | Some("jpeg") | Some("png") | Some("webp")
+            );
+            if !ext_ok {
+                continue;
+            }
+            let Some(fstem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                continue;
+            };
+            let matched = if kind == "backdrop" {
+                matches!(
+                    fstem.as_str(),
+                    "fanart" | "backdrop" | "art" | "background"
+                ) || stems.iter().any(|st| {
+                    fstem == format!("{st}-fanart")
+                        || fstem == format!("{st}-backdrop")
+                        || fstem == format!("{st}-art")
+                        || fstem == format!("{st}-background")
+                })
+            } else {
+                matches!(fstem.as_str(), "poster" | "folder" | "cover" | "show")
+                    || fstem.starts_with("season")
+                    || stems.iter().any(|st| {
+                        fstem == format!("{st}-poster")
+                            || fstem == format!("{st}-cover")
+                            || fstem == st.as_str()
+                    })
+            };
+            if !matched {
+                continue;
+            }
+            if let Ok(cp) = fs::canonicalize(&path) {
+                if cp.starts_with(&canon_dir) && !found.iter().any(|existing| existing == &cp) {
+                    dir_matches.push(cp);
+                }
+            }
+        }
+        dir_matches.sort();
+        found.extend(dir_matches);
+    }
+
+    found
+        .into_iter()
+        .enumerate()
+        .map(|(idx, p)| (format!("local://{kind}/{idx}"), p))
+        .collect()
+}
+
+fn resolve_candidate_file_path(
+    state: &AppState,
+    item: &MediaItemRecord,
+    key: &str,
+) -> Result<(PathBuf, &'static str), (StatusCode, &'static str)> {
+    let trimmed = key.trim();
+    if let Some(rest) = trimmed.strip_prefix("upload://") {
+        let Some((raw_kind, fname)) = rest.split_once('/') else {
+            return Err((StatusCode::BAD_REQUEST, "无效的上传图片 key"));
+        };
+        let kind: &'static str = match raw_kind {
+            "primary" => "primary",
+            "backdrop" => "backdrop",
+            "thumb" => "thumb",
+            "logo" => "logo",
+            _ => return Err((StatusCode::BAD_REQUEST, "无效的艺术图类型")),
+        };
+        if !is_safe_upload_filename(fname) {
+            return Err((StatusCode::BAD_REQUEST, "非法的上传文件名"));
+        }
+        let dir = artwork_uploads_dir(&state.paths, &item.id, kind);
+        let target = dir.join(fname);
+        if !target.is_file() {
+            return Err((StatusCode::NOT_FOUND, "已上传图片不存在"));
+        }
+        let canon_dir = fs::canonicalize(&dir)
+            .map_err(|_| (StatusCode::NOT_FOUND, "上传目录不存在"))?;
+        let canon_file = fs::canonicalize(&target)
+            .map_err(|_| (StatusCode::NOT_FOUND, "图片文件不存在"))?;
+        if !canon_file.starts_with(&canon_dir) {
+            return Err((StatusCode::BAD_REQUEST, "非法路径访问"));
+        }
+        return Ok((canon_file, kind));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("local://") {
+        let Some((raw_kind, idx_str)) = rest.split_once('/') else {
+            return Err((StatusCode::BAD_REQUEST, "无效的本地图片 key"));
+        };
+        let kind: &'static str = match raw_kind {
+            "primary" => "primary",
+            "backdrop" => "backdrop",
+            _ => return Err((StatusCode::BAD_REQUEST, "无效的艺术图类型")),
+        };
+        let idx = idx_str
+            .parse::<usize>()
+            .map_err(|_| (StatusCode::BAD_REQUEST, "无效的本地图片索引"))?;
+        let list = discover_local_sidecar_artwork(state, item, kind);
+        let Some((_, path)) = list.into_iter().nth(idx) else {
+            return Err((StatusCode::NOT_FOUND, "本地侧载图片不存在"));
+        };
+        return Ok((path, kind));
+    }
+
+    Err((StatusCode::BAD_REQUEST, "不支持的候选图片 key"))
+}
 
 pub async fn upload_artwork(
     State(state): State<AppState>,
@@ -1458,39 +1754,19 @@ pub async fn upload_artwork(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
-    if body.is_empty() || body.len() > MAX_ARTWORK_UPLOAD_BYTES {
-        return json_error(StatusCode::BAD_REQUEST, "图片为空或超过 15MB 上限");
-    }
     let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
     };
-    let ext = match image::guess_format(&body) {
-        Ok(image::ImageFormat::Png) => "png",
-        Ok(image::ImageFormat::WebP) => "webp",
-        Ok(image::ImageFormat::Jpeg) => "jpg",
-        _ => return json_error(StatusCode::BAD_REQUEST, "仅支持上传 JPEG / PNG / WebP 图片"),
-    };
-    let kind = match query
+    let kind = query
         .get("image_type")
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("backdrop") | Some("art") | Some("fanart") => "backdrop",
-        Some("thumb") => "thumb",
-        Some("logo") | Some("clearlogo") => "logo",
-        _ => "primary",
-    };
-    let _ = fs::create_dir_all(&state.paths.images_dir);
-    let dest = state
-        .paths
-        .images_dir
-        .join(format!("{}-{kind}-custom.{ext}", item.id));
-    if let Err(e) = fs::write(&dest, &body) {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("保存图片失败: {e}"),
-        );
-    }
+        .map(|s| normalize_artwork_kind(s))
+        .unwrap_or("primary");
+    let (dest, key, deduplicated, dims) =
+        match save_uploaded_artwork_bytes(&state.paths, &item.id, kind, &body) {
+            Ok(v) => v,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+        };
+
     let mut imgs = item.image_paths.clone();
     let p_str = dest.to_string_lossy().to_string();
     match kind {
@@ -1499,9 +1775,14 @@ pub async fn upload_artwork(
         "logo" => imgs.logo = Some(p_str),
         _ => imgs.primary = Some(p_str),
     }
-    if let Err(e) = state.db.update_item_image_paths(&id, &imgs) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
+    let lock_field = artwork_lock_field(kind);
+    let locked_fields = match state
+        .db
+        .update_item_artwork_and_lock(&id, &imgs, lock_field, None)
+    {
+        Ok(lf) => lf,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
     state
         .events
         .publish(crate::core::events::ServerEvent::MediaChanged {
@@ -1509,7 +1790,243 @@ pub async fn upload_artwork(
             item_id: Some(item.id.clone()),
             reason: "updated".to_string(),
         });
-    Json(json!({ "ok": true, "image_paths": imgs })).into_response()
+    Json(json!({
+        "ok": true,
+        "image_paths": imgs,
+        "key": key,
+        "deduplicated": deduplicated,
+        "dimensions": format_dims(dims),
+        "locked_fields": locked_fields
+    }))
+    .into_response()
+}
+
+pub async fn serve_artwork_candidate_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    let Some(key) = query.get("key").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "缺少 key 参数");
+    };
+    let (path, _) = match resolve_candidate_file_path(&state, &item, key) {
+        Ok(v) => v,
+        Err((st, msg)) => return json_error(st, msg),
+    };
+    let bytes = match fs::read(&path) {
+        Ok(b) if !b.is_empty() => b,
+        _ => return json_error(StatusCode::NOT_FOUND, "读取图片失败"),
+    };
+    let mime = image_mime_from_ext(&path);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(mime))
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        )
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Deserialize)]
+pub struct SelectArtworkReq {
+    pub image_type: String,
+    pub key: String,
+}
+
+pub(crate) async fn apply_artwork_selection_core(
+    state: &AppState,
+    item: &MediaItemRecord,
+    raw_kind: &str,
+    raw_key: &str,
+) -> Result<(crate::db::ImagePaths, Vec<String>), (StatusCode, String)> {
+    let kind = normalize_artwork_kind(raw_kind);
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "缺少图片 key 或 URL".to_string()));
+    }
+
+    let chosen_path = if key.starts_with("http://") || key.starts_with("https://") {
+        let (dest, _, _, _) =
+            crate::api::admin_ext::download_and_store_artwork_url(state, &item.id, kind, key)
+                .await?;
+        dest
+    } else {
+        let (path, resolved_kind) = resolve_candidate_file_path(state, item, key)
+            .map_err(|(st, m)| (st, m.to_string()))?;
+        if resolved_kind != kind {
+            return Err((StatusCode::BAD_REQUEST, "图片类型不匹配".to_string()));
+        }
+        path
+    };
+
+    let mut imgs = item.image_paths.clone();
+    let p_str = chosen_path.to_string_lossy().to_string();
+    match kind {
+        "backdrop" => imgs.backdrop = Some(p_str),
+        "thumb" => imgs.thumb = Some(p_str),
+        "logo" => imgs.logo = Some(p_str),
+        _ => imgs.primary = Some(p_str),
+    }
+    let locked_fields = state
+        .db
+        .update_item_artwork_and_lock(&item.id, &imgs, artwork_lock_field(kind), None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state
+        .events
+        .publish(crate::core::events::ServerEvent::MediaChanged {
+            library_id: Some(item.library_id.clone()),
+            item_id: Some(item.id.clone()),
+            reason: "updated".to_string(),
+        });
+    Ok((imgs, locked_fields))
+}
+
+pub async fn select_artwork_candidate(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<SelectArtworkReq>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    match apply_artwork_selection_core(&state, &item, &req.image_type, &req.key).await {
+        Ok((imgs, locked_fields)) => Json(json!({
+            "ok": true,
+            "image_paths": imgs,
+            "locked_fields": locked_fields
+        }))
+        .into_response(),
+        Err((st, msg)) => json_error(st, &msg),
+    }
+}
+
+pub async fn delete_uploaded_artwork(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    let Some(key) = query.get("key").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "缺少 key 参数");
+    };
+    if !key.starts_with("upload://") {
+        return json_error(StatusCode::BAD_REQUEST, "仅支持删除已上传的自定义图片");
+    }
+    let (target_path, kind) = match resolve_candidate_file_path(&state, &item, key) {
+        Ok(v) => v,
+        Err((st, msg)) => return json_error(st, msg),
+    };
+
+    let mut imgs = item.image_paths.clone();
+    let cleared_active = match kind {
+        "backdrop" => imgs
+            .backdrop
+            .as_deref()
+            .is_some_and(|p| canonical_eq(p, &target_path)),
+        "logo" => imgs
+            .logo
+            .as_deref()
+            .is_some_and(|p| canonical_eq(p, &target_path)),
+        "thumb" => imgs
+            .thumb
+            .as_deref()
+            .is_some_and(|p| canonical_eq(p, &target_path)),
+        _ => imgs
+            .primary
+            .as_deref()
+            .is_some_and(|p| canonical_eq(p, &target_path)),
+    };
+    if let Err(e) = fs::remove_file(&target_path) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("删除图片失败: {e}"));
+    }
+    if cleared_active {
+        match kind {
+            "backdrop" => imgs.backdrop = None,
+            "logo" => imgs.logo = None,
+            "thumb" => imgs.thumb = None,
+            _ => imgs.primary = None,
+        }
+        if let Err(e) = state.db.update_item_image_paths_keep_lock(&id, &imgs) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        state
+            .events
+            .publish(crate::core::events::ServerEvent::MediaChanged {
+                library_id: Some(item.library_id.clone()),
+                item_id: Some(item.id.clone()),
+                reason: "updated".to_string(),
+            });
+    }
+    Json(json!({
+        "ok": true,
+        "cleared_active": cleared_active,
+        "image_paths": imgs
+    }))
+    .into_response()
+}
+
+pub(crate) fn clear_artwork_core(
+    state: &AppState,
+    item: &MediaItemRecord,
+    raw_kind: &str,
+    unlock: bool,
+) -> Result<(crate::db::ImagePaths, Vec<String>), String> {
+    let kind = normalize_artwork_kind(raw_kind);
+    let mut imgs = item.image_paths.clone();
+    match kind {
+        "backdrop" => imgs.backdrop = None,
+        "logo" => imgs.logo = None,
+        "thumb" => imgs.thumb = None,
+        _ => imgs.primary = None,
+    }
+    let unlock_field = if unlock { artwork_lock_field(kind) } else { None };
+    let locked_fields = state
+        .db
+        .update_item_artwork_and_lock(&item.id, &imgs, None, unlock_field)?;
+    state
+        .events
+        .publish(crate::core::events::ServerEvent::MediaChanged {
+            library_id: Some(item.library_id.clone()),
+            item_id: Some(item.id.clone()),
+            reason: "updated".to_string(),
+        });
+    Ok((imgs, locked_fields))
 }
 
 pub async fn delete_artwork(
@@ -1528,34 +2045,267 @@ pub async fn delete_artwork(
     let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
     };
-    let kind = match query
+    let kind = query
         .get("image_type")
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("backdrop") | Some("art") | Some("fanart") => "backdrop",
-        Some("logo") => "logo",
-        Some("thumb") => "thumb",
-        _ => "primary",
-    };
-    let mut imgs = item.image_paths.clone();
-    match kind {
-        "backdrop" => imgs.backdrop = None,
-        "logo" => imgs.logo = None,
-        "thumb" => imgs.thumb = None,
-        _ => imgs.primary = None,
+        .map(|s| s.as_str())
+        .unwrap_or("primary");
+    let unlock = query
+        .get("unlock")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    match clear_artwork_core(&state, &item, kind, unlock) {
+        Ok((imgs, locked_fields)) => Json(json!({
+            "ok": true,
+            "image_paths": imgs,
+            "locked_fields": locked_fields
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
-    if let Err(e) = state.db.update_item_image_paths_keep_lock(&id, &imgs) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+}
+
+pub(crate) async fn collect_artwork_candidates(
+    state: &AppState,
+    item: &MediaItemRecord,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut posters: Vec<Value> = Vec::new();
+    let mut backdrops: Vec<Value> = Vec::new();
+
+    let mut matched_current_poster = false;
+    let mut matched_current_backdrop = false;
+    let active_poster = item.image_paths.primary.as_deref();
+    let active_backdrop = item.image_paths.backdrop.as_deref();
+
+    // 1) 已上传持久化图片（按修改时间倒序，支持切换与删除）
+    for (kind, out, active, matched_flag) in [
+        ("primary", &mut posters, active_poster, &mut matched_current_poster),
+        ("backdrop", &mut backdrops, active_backdrop, &mut matched_current_backdrop),
+    ] {
+        for (key, path, _) in list_uploaded_artwork_files(&state.paths, &item.id, kind) {
+            let selected = active.is_some_and(|a| canonical_eq(a, &path));
+            if selected {
+                *matched_flag = true;
+            }
+            let dims = format_dims(image::image_dimensions(&path).ok());
+            out.push(json!({
+                "key": key,
+                "source": "upload",
+                "label": "已上传",
+                "url": format!(
+                    "/api/admin/media/{}/artwork/file?key={}",
+                    urlencoding::encode(&item.id),
+                    urlencoding::encode(&key)
+                ),
+                "apply_url": key,
+                "selected": selected,
+                "deletable": true,
+                "dimensions": dims,
+                "language": Value::Null
+            }));
+        }
     }
-    state
-        .events
-        .publish(crate::core::events::ServerEvent::MediaChanged {
-            library_id: Some(item.library_id.clone()),
-            item_id: Some(item.id.clone()),
-            reason: "updated".to_string(),
-        });
-    Json(json!({ "ok": true, "image_paths": imgs })).into_response()
+
+    // 2) 本地媒体目录侧载图片（只读扫描）
+    for (kind, out, active, matched_flag) in [
+        ("primary", &mut posters, active_poster, &mut matched_current_poster),
+        ("backdrop", &mut backdrops, active_backdrop, &mut matched_current_backdrop),
+    ] {
+        for (key, path) in discover_local_sidecar_artwork(state, item, kind) {
+            let selected = active.is_some_and(|a| canonical_eq(a, &path));
+            if selected {
+                *matched_flag = true;
+            }
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("本地图片");
+            let dims = format_dims(image::image_dimensions(&path).ok());
+            out.push(json!({
+                "key": key,
+                "source": "local",
+                "label": fname,
+                "url": format!(
+                    "/api/admin/media/{}/artwork/file?key={}",
+                    urlencoding::encode(&item.id),
+                    urlencoding::encode(&key)
+                ),
+                "apply_url": key,
+                "selected": selected,
+                "deletable": false,
+                "dimensions": dims,
+                "language": Value::Null
+            }));
+        }
+    }
+
+    // 3) 若当前生效图未被上传库或本地侧载图命中，前置插入“当前海报/当前背景图”避免重复
+    if let Some(cur_p) = active_poster {
+        if !matched_current_poster {
+            let dims = format_dims(image::image_dimensions(cur_p).ok());
+            posters.insert(
+                0,
+                json!({
+                    "key": "current://primary",
+                    "source": "current",
+                    "label": "当前海报",
+                    "url": format!("/Items/{}/Images/Primary?v={}", item.id, item.updated_at),
+                    "apply_url": Value::Null,
+                    "selected": true,
+                    "deletable": false,
+                    "dimensions": dims,
+                    "language": Value::Null
+                }),
+            );
+        }
+    }
+    if let Some(cur_b) = active_backdrop {
+        if !matched_current_backdrop {
+            let dims = format_dims(image::image_dimensions(cur_b).ok());
+            backdrops.insert(
+                0,
+                json!({
+                    "key": "current://backdrop",
+                    "source": "current",
+                    "label": "当前背景图",
+                    "url": format!("/Items/{}/Images/Backdrop?v={}", item.id, item.updated_at),
+                    "apply_url": Value::Null,
+                    "selected": true,
+                    "deletable": false,
+                    "dimensions": dims,
+                    "language": Value::Null
+                }),
+            );
+        }
+    }
+
+    // 4) 优先拉取 Plex 默认刮削服务全量候选图（/library/metadata/{key}/images）
+    let settings = state.db.get_settings().unwrap_or_default();
+    if let Some(ref pguid) = item.plex_guid {
+        let lib_opt = state.db.get_library(&item.library_id).ok().flatten();
+        let machine_id = state.db.get_or_create_machine_id();
+        if let Some(pc) = crate::core::plex_agent::PlexAgentClient::from_settings(
+            &settings,
+            lib_opt.as_ref(),
+            Some(&item.item_prefs),
+            &machine_id,
+        ) {
+            if let Ok((p_list, b_list)) = pc.fetch_artwork_candidates(pguid).await {
+                for c in p_list {
+                    let lang_label = c.language.clone();
+                    posters.push(json!({
+                        "key": c.url,
+                        "source": "plex",
+                        "label": lang_label.as_deref().unwrap_or("Plex"),
+                        "url": c.url,
+                        "apply_url": c.url,
+                        "selected": false,
+                        "deletable": false,
+                        "dimensions": Value::Null,
+                        "language": lang_label
+                    }));
+                }
+                for c in b_list {
+                    let lang_label = c.language.clone();
+                    backdrops.push(json!({
+                        "key": c.url,
+                        "source": "plex",
+                        "label": lang_label.as_deref().unwrap_or("Plex"),
+                        "url": c.url,
+                        "apply_url": c.url,
+                        "selected": false,
+                        "deletable": false,
+                        "dimensions": Value::Null,
+                        "language": lang_label
+                    }));
+                }
+            }
+        }
+    }
+
+    // 5) 若已配置 TMDB API Key 且条目已匹配 TMDB ID，拉取最多 24 张候选图（带宽高与语言）
+    if let (Some(ref api_key), Some(ref tid)) = (
+        (!settings.tmdb_api_key.trim().is_empty()).then_some(settings.tmdb_api_key.trim()),
+        item.tmdb_id
+            .as_ref()
+            .filter(|s| s.chars().all(|c| c.is_ascii_digit())),
+    ) {
+        let endpoint = if item.item_type == "Series" {
+            "tv"
+        } else {
+            "movie"
+        };
+        let base = settings.tmdb_api_base.trim().trim_end_matches('/');
+        let img_base = settings.tmdb_image_base.trim().trim_end_matches('/');
+        let api_url = if base.ends_with("/3") {
+            format!("{base}/{endpoint}/{tid}/images?api_key={api_key}")
+        } else {
+            format!("{base}/3/{endpoint}/{tid}/images?api_key={api_key}")
+        };
+        let img_prefix = if img_base.ends_with("/t/p") {
+            img_base.to_string()
+        } else {
+            format!("{img_base}/t/p")
+        };
+        if let Ok(client) = crate::core::net_guard::build_http_client(
+            10,
+            &settings.http_proxy,
+            reqwest::redirect::Policy::limited(3),
+            None,
+        ) {
+            if let Ok(resp) = client.get(&api_url).send().await {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v.get("posters").and_then(|x| x.as_array()) {
+                        for p in arr.iter().take(24) {
+                            if let Some(fp) = p.get("file_path").and_then(|x| x.as_str()) {
+                                let full = format!("{img_prefix}/original{fp}");
+                                let thumb = format!("{img_prefix}/w342{fp}");
+                                let lang = p.get("iso_639_1").and_then(|x| x.as_str());
+                                let w = p.get("width").and_then(|x| x.as_u64());
+                                let h = p.get("height").and_then(|x| x.as_u64());
+                                let dims = w.zip(h).map(|(ww, hh)| format!("{ww}×{hh}"));
+                                posters.push(json!({
+                                    "key": full,
+                                    "source": "tmdb",
+                                    "label": lang.unwrap_or("无文字"),
+                                    "url": thumb,
+                                    "apply_url": full,
+                                    "selected": false,
+                                    "deletable": false,
+                                    "dimensions": dims,
+                                    "language": lang
+                                }));
+                            }
+                        }
+                    }
+                    if let Some(arr) = v.get("backdrops").and_then(|x| x.as_array()) {
+                        for b in arr.iter().take(24) {
+                            if let Some(fp) = b.get("file_path").and_then(|x| x.as_str()) {
+                                let full = format!("{img_prefix}/original{fp}");
+                                let thumb = format!("{img_prefix}/w780{fp}");
+                                let lang = b.get("iso_639_1").and_then(|x| x.as_str());
+                                let w = b.get("width").and_then(|x| x.as_u64());
+                                let h = b.get("height").and_then(|x| x.as_u64());
+                                let dims = w.zip(h).map(|(ww, hh)| format!("{ww}×{hh}"));
+                                backdrops.push(json!({
+                                    "key": full,
+                                    "source": "tmdb",
+                                    "label": lang.unwrap_or("无文字"),
+                                    "url": thumb,
+                                    "apply_url": full,
+                                    "selected": false,
+                                    "deletable": false,
+                                    "dimensions": dims,
+                                    "language": lang
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (posters, backdrops)
 }
 
 pub async fn artwork_candidates(
@@ -1574,118 +2324,7 @@ pub async fn artwork_candidates(
     let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
     };
-    let mut posters: Vec<Value> = Vec::new();
-    let mut backdrops: Vec<Value> = Vec::new();
-
-    if item.image_paths.primary.is_some() {
-        posters.push(json!({
-            "source": "current",
-            "label": "当前海报",
-            "url": format!("/Items/{}/Images/Primary?v={}", item.id, item.updated_at),
-            "apply_url": Value::Null
-        }));
-    }
-    if item.image_paths.backdrop.is_some() {
-        backdrops.push(json!({
-            "source": "current",
-            "label": "当前背景图",
-            "url": format!("/Items/{}/Images/Backdrop?v={}", item.id, item.updated_at),
-            "apply_url": Value::Null
-        }));
-    }
-
-    // 优先拉取 Plex 默认刮削服务提供的海报与背景候选图
-    let settings = state.db.get_settings().unwrap_or_default();
-    if let Some(ref pguid) = item.plex_guid {
-        let lib_opt = state.db.get_library(&item.library_id).ok().flatten();
-        let machine_id = state.db.get_or_create_machine_id();
-        if let Some(pc) = crate::core::plex_agent::PlexAgentClient::from_settings(
-            &settings,
-            lib_opt.as_ref(),
-            Some(&item.item_prefs),
-            &machine_id,
-        ) {
-            if let Ok((p_list, b_list)) = pc.fetch_artwork_candidates(pguid).await {
-                for u in p_list {
-                    posters.push(json!({
-                        "source": "plex",
-                        "label": "Plex",
-                        "url": u,
-                        "apply_url": u
-                    }));
-                }
-                for u in b_list {
-                    backdrops.push(json!({
-                        "source": "plex",
-                        "label": "Plex",
-                        "url": u,
-                        "apply_url": u
-                    }));
-                }
-            }
-        }
-    }
-
-    // 若已配置 TMDB API Key 且条目已匹配 TMDB ID，则拉取可选海报与背景图列表
-    if let (Some(ref api_key), Some(ref tid)) = (
-        (!settings.tmdb_api_key.trim().is_empty()).then_some(settings.tmdb_api_key.trim()),
-        item.tmdb_id.as_ref().filter(|s| s.chars().all(|c| c.is_ascii_digit())),
-    ) {
-        let endpoint = if item.item_type == "Series" { "tv" } else { "movie" };
-        let base = settings.tmdb_api_base.trim().trim_end_matches('/');
-        let img_base = settings.tmdb_image_base.trim().trim_end_matches('/');
-        let api_url = if base.ends_with("/3") {
-            format!("{base}/{endpoint}/{tid}/images?api_key={api_key}")
-        } else {
-            format!("{base}/3/{endpoint}/{tid}/images?api_key={api_key}")
-        };
-        let img_prefix = if img_base.ends_with("/t/p") {
-            img_base.to_string()
-        } else {
-            format!("{img_base}/t/p")
-        };
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
-        if !settings.http_proxy.trim().is_empty() {
-            if let Ok(p) = reqwest::Proxy::all(settings.http_proxy.trim()) {
-                builder = builder.proxy(p);
-            }
-        }
-        if let Ok(client) = builder.build() {
-            if let Ok(resp) = client.get(&api_url).send().await {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(arr) = v.get("posters").and_then(|x| x.as_array()) {
-                        for p in arr.iter().take(12) {
-                            if let Some(fp) = p.get("file_path").and_then(|x| x.as_str()) {
-                                let full = format!("{img_prefix}/original{fp}");
-                                let thumb = format!("{img_prefix}/w342{fp}");
-                                posters.push(json!({
-                                    "source": "tmdb",
-                                    "label": p.get("iso_639_1").and_then(|x| x.as_str()).unwrap_or("无文字"),
-                                    "url": thumb,
-                                    "apply_url": full
-                                }));
-                            }
-                        }
-                    }
-                    if let Some(arr) = v.get("backdrops").and_then(|x| x.as_array()) {
-                        for b in arr.iter().take(12) {
-                            if let Some(fp) = b.get("file_path").and_then(|x| x.as_str()) {
-                                let full = format!("{img_prefix}/original{fp}");
-                                let thumb = format!("{img_prefix}/w780{fp}");
-                                backdrops.push(json!({
-                                    "source": "tmdb",
-                                    "label": b.get("iso_639_1").and_then(|x| x.as_str()).unwrap_or("无文字"),
-                                    "url": thumb,
-                                    "apply_url": full
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    let (posters, backdrops) = collect_artwork_candidates(&state, &item).await;
     Json(json!({ "posters": posters, "backdrops": backdrops })).into_response()
 }
 

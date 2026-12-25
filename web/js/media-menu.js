@@ -663,53 +663,89 @@
           </div>
 
           <div class="edit-pane hidden" data-epane="poster">
-            <div class="edit-section">
-              <div class="art-pane-head">
-                <img class="art-preview poster" id="art-prev-primary" src="/Items/${encodeURIComponent(item.id)}/Images/Primary?t=${Date.now()}" onerror="this.style.visibility='hidden'">
-                <div class="art-controls">
-                  <div class="inline-controls">
-                    <label class="btn small primary">${icon('upload', 'sm')} 上传本地图片<input type="file" id="art-file-primary" accept="image/jpeg,image/png,image/webp" hidden></label>
-                    <button type="button" class="btn danger small" id="art-del-primary">${icon('trash', 'sm')} 清除海报</button>
-                  </div>
-                  <div class="inline-controls" style="margin-top:10px">
-                    <input type="url" id="art-url-primary" placeholder="输入图片 URL (https://...)" style="flex:1">
-                    <button type="button" class="btn small" id="art-apply-url-primary">下载应用</button>
-                  </div>
-                  <div class="art-lock-row"><span>海报锁定</span> ${lockBtn('poster')}</div>
+            <div class="art-toolbar">
+              <div class="art-filter-tabs" id="art-filters-primary"></div>
+              <div class="art-toolbar-actions">
+                <span class="art-lock-pill"><span>锁定海报</span>${lockBtn('poster')}</span>
+                <button type="button" class="btn small ghost" id="art-refresh-primary" title="刷新候选海报">${icon('refresh', 'sm')} 刷新</button>
+                <button type="button" class="btn small danger" id="art-del-primary">${icon('trash', 'sm')} 清除并解锁</button>
+              </div>
+            </div>
+            <div class="art-upload-zone" id="art-upload-primary">
+              <div class="art-upload-prompt">
+                <label class="art-upload-link">${icon('upload', 'sm')} 选择图片<input type="file" id="art-file-primary" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden></label>
+                <span class="art-upload-sep">·</span>
+                <span>拖拽图片到此处上传（支持多选）</span>
+                <span class="art-upload-sep">·</span>
+                <button type="button" class="art-upload-link" id="art-url-toggle-primary">输入图片网址</button>
+              </div>
+              <div class="art-upload-progress" id="art-prog-primary">正在上传海报…</div>
+              <div class="art-upload-success">
+                <span>海报已上传并设为当前</span>
+                <span class="art-upload-sep">·</span>
+                <button type="button" class="art-upload-link" data-art-reset="primary">继续上传</button>
+              </div>
+              <div class="art-upload-error">
+                <span id="art-err-primary">上传失败</span>
+                <span class="art-upload-sep">·</span>
+                <button type="button" class="art-upload-link" data-art-reset="primary">重试</button>
+              </div>
+              <div class="art-upload-form" id="art-form-primary">
+                <div class="art-upload-url-row">
+                  <input type="url" id="art-url-primary" placeholder="输入海报 URL (https://...)">
+                  <button type="button" class="btn small primary" id="art-apply-url-primary">下载并应用</button>
+                  <button type="button" class="btn small" id="art-url-cancel-primary">取消</button>
+                </div>
+                <div class="art-upload-help">
+                  <span>按 Esc 取消</span>
+                  <span>按 Enter 立即下载并导入历史库</span>
                 </div>
               </div>
             </div>
-            <div class="edit-section">
-              <div class="edit-section-head">
-                <span class="edit-section-title">候选海报</span>
-              </div>
-              <div class="art-gallery" id="art-gal-primary"><span class="muted small">正在加载候选…</span></div>
-            </div>
+            <div class="art-gallery" id="art-gal-primary"><div class="art-empty">正在加载候选海报…</div></div>
           </div>
 
           <div class="edit-pane hidden" data-epane="backdrop">
-            <div class="edit-section">
-              <div class="art-pane-head">
-                <img class="art-preview backdrop" id="art-prev-backdrop" src="/Items/${encodeURIComponent(item.id)}/Images/Backdrop?t=${Date.now()}" onerror="this.style.visibility='hidden'">
-                <div class="art-controls">
-                  <div class="inline-controls">
-                    <label class="btn small primary">${icon('upload', 'sm')} 上传本地图片<input type="file" id="art-file-backdrop" accept="image/jpeg,image/png,image/webp" hidden></label>
-                    <button type="button" class="btn danger small" id="art-del-backdrop">${icon('trash', 'sm')} 清除背景</button>
-                  </div>
-                  <div class="inline-controls" style="margin-top:10px">
-                    <input type="url" id="art-url-backdrop" placeholder="输入背景图 URL (https://...)" style="flex:1">
-                    <button type="button" class="btn small" id="art-apply-url-backdrop">下载应用</button>
-                  </div>
-                  <div class="art-lock-row"><span>背景锁定</span> ${lockBtn('backdrop')}</div>
+            <div class="art-toolbar">
+              <div class="art-filter-tabs" id="art-filters-backdrop"></div>
+              <div class="art-toolbar-actions">
+                <span class="art-lock-pill"><span>锁定背景</span>${lockBtn('backdrop')}</span>
+                <button type="button" class="btn small ghost" id="art-refresh-backdrop" title="刷新候选背景图">${icon('refresh', 'sm')} 刷新</button>
+                <button type="button" class="btn small danger" id="art-del-backdrop">${icon('trash', 'sm')} 清除并解锁</button>
+              </div>
+            </div>
+            <div class="art-upload-zone" id="art-upload-backdrop">
+              <div class="art-upload-prompt">
+                <label class="art-upload-link">${icon('upload', 'sm')} 选择图片<input type="file" id="art-file-backdrop" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden></label>
+                <span class="art-upload-sep">·</span>
+                <span>拖拽图片到此处上传（支持多选）</span>
+                <span class="art-upload-sep">·</span>
+                <button type="button" class="art-upload-link" id="art-url-toggle-backdrop">输入图片网址</button>
+              </div>
+              <div class="art-upload-progress" id="art-prog-backdrop">正在上传背景图…</div>
+              <div class="art-upload-success">
+                <span>背景图已上传并设为当前</span>
+                <span class="art-upload-sep">·</span>
+                <button type="button" class="art-upload-link" data-art-reset="backdrop">继续上传</button>
+              </div>
+              <div class="art-upload-error">
+                <span id="art-err-backdrop">上传失败</span>
+                <span class="art-upload-sep">·</span>
+                <button type="button" class="art-upload-link" data-art-reset="backdrop">重试</button>
+              </div>
+              <div class="art-upload-form" id="art-form-backdrop">
+                <div class="art-upload-url-row">
+                  <input type="url" id="art-url-backdrop" placeholder="输入背景图 URL (https://...)">
+                  <button type="button" class="btn small primary" id="art-apply-url-backdrop">下载并应用</button>
+                  <button type="button" class="btn small" id="art-url-cancel-backdrop">取消</button>
+                </div>
+                <div class="art-upload-help">
+                  <span>按 Esc 取消</span>
+                  <span>按 Enter 立即下载并导入历史库</span>
                 </div>
               </div>
             </div>
-            <div class="edit-section">
-              <div class="edit-section-head">
-                <span class="edit-section-title">候选背景图</span>
-              </div>
-              <div class="art-gallery backdrop-gal" id="art-gal-backdrop"><span class="muted small">正在加载候选…</span></div>
-            </div>
+            <div class="art-gallery backdrop-gal" id="art-gal-backdrop"><div class="art-empty">正在加载候选背景图…</div></div>
           </div>
 
           <div class="edit-pane hidden" data-epane="advanced">
@@ -866,45 +902,180 @@
       };
     }
 
-    // Tab switching + lazy artwork candidates
+    // Tab switching + full Plex-style artwork manager
     let artLoaded = false;
-    const loadArtCandidates = async () => {
-      if (artLoaded) return;
+    const artData = { primary: [], backdrop: [] };
+    const artFilter = { primary: 'all', backdrop: 'all' };
+    const artSourceNames = {
+      all: '全部',
+      upload: '已上传',
+      local: '本地',
+      current: '当前',
+      plex: 'Plex',
+      tmdb: 'TMDB',
+    };
+    const artworkSrc = (raw) => {
+      const u = String(raw || '').trim();
+      if (!u) return '';
+      if (u.startsWith('/api/admin/') && state.token && !u.includes('api_key=')) {
+        return `${u}${u.includes('?') ? '&' : '?'}api_key=${encodeURIComponent(state.token)}`;
+      }
+      return proxyImageUrl(u);
+    };
+
+    const openArtLightbox = (cand, kind) => {
+      const existing = document.querySelector('.art-lightbox');
+      if (existing) existing.remove();
+      const el = document.createElement('div');
+      el.className = 'art-lightbox';
+      const src = artworkSrc(cand.url);
+      const canApply = Boolean(cand.apply_url) && !cand.selected;
+      const infoParts = [artSourceNames[cand.source] || cand.source, cand.language || cand.label, cand.dimensions].filter(Boolean);
+      el.innerHTML = `
+        <img class="art-lightbox-img" src="${escapeHtml(src)}" alt="">
+        <div class="art-lightbox-bar">
+          <span>${escapeHtml(infoParts.join(' · '))}</span>
+          ${canApply ? `<button type="button" class="btn small primary" data-lb-apply="1">设为当前${kind === 'backdrop' ? '背景图' : '海报'}</button>` : ''}
+          <button type="button" class="btn small" data-lb-close="1">关闭</button>
+        </div>`;
+      const closeLb = () => el.remove();
+      el.onclick = (e) => { if (e.target === el) closeLb(); };
+      el.querySelector('[data-lb-close]').onclick = closeLb;
+      const applyBtn = el.querySelector('[data-lb-apply]');
+      if (applyBtn) {
+        applyBtn.onclick = async () => {
+          await applyArtworkSelection(kind, cand.apply_url);
+          closeLb();
+        };
+      }
+      document.body.appendChild(el);
+    };
+
+    const syncLockedFromServer = (list) => {
+      if (!Array.isArray(list)) return;
+      lockedSet.clear();
+      list.forEach((f) => lockedSet.add(f));
+      syncLockUI();
+    };
+
+    const renderArtGallery = (kind) => {
+      const galEl = $(`#art-gal-${kind}`, body);
+      const filterEl = $(`#art-filters-${kind}`, body);
+      const all = artData[kind] || [];
+
+      const counts = { all: all.length };
+      all.forEach((c) => { counts[c.source] = (counts[c.source] || 0) + 1; });
+      if (!counts[artFilter[kind]]) artFilter[kind] = 'all';
+
+      if (filterEl) {
+        const order = ['all', 'upload', 'local', 'current', 'plex', 'tmdb'].filter((k) => k === 'all' || counts[k] > 0);
+        filterEl.innerHTML = order.map((k) => `
+          <button type="button" class="art-filter-btn ${artFilter[kind] === k ? 'active' : ''}" data-art-filter="${k}">
+            ${escapeHtml(artSourceNames[k] || k)} (${counts[k] || 0})
+          </button>`).join('');
+        filterEl.querySelectorAll('[data-art-filter]').forEach((btn) => {
+          btn.onclick = () => {
+            artFilter[kind] = btn.dataset.artFilter;
+            renderArtGallery(kind);
+          };
+        });
+      }
+
+      const shown = artFilter[kind] === 'all' ? all : all.filter((c) => c.source === artFilter[kind]);
+      if (!shown.length) {
+        galEl.innerHTML = `<div class="art-empty">${kind === 'backdrop' ? '暂无候选背景图，可直接拖拽上传或输入 URL 导入' : '暂无候选海报，可直接拖拽上传或输入 URL 导入'}</div>`;
+        return;
+      }
+
+      galEl.innerHTML = shown.map((c, idx) => {
+        const src = artworkSrc(c.url);
+        const badgeText = c.source === 'upload'
+          ? '已上传'
+          : c.source === 'local'
+            ? (c.label || '本地')
+            : c.source === 'current'
+              ? (kind === 'backdrop' ? '当前背景' : '当前海报')
+              : (c.language || (c.source === 'plex' ? 'Plex' : '无文字'));
+        return `
+          <div class="art-cand ${c.selected ? 'active' : ''}" data-art-idx="${idx}" title="点击设为当前${kind === 'backdrop' ? '背景图' : '海报'}">
+            <div class="art-cand-thumb">
+              <img src="${escapeHtml(src)}" loading="lazy" alt="" onerror="this.parentElement.classList.add('is-broken')">
+              <span class="art-cand-fallback">加载失败</span>
+              <div class="art-cand-actions">
+                <button type="button" class="art-cand-btn" data-art-zoom="${idx}" title="查看大图">⤢</button>
+                ${c.deletable ? `<button type="button" class="art-cand-btn danger" data-art-rm="${idx}" title="删除此上传图">${icon('trash', 'sm')}</button>` : ''}
+              </div>
+            </div>
+            <div class="art-cand-meta">
+              <span class="art-cand-label" title="${escapeHtml(c.label || '')}">${escapeHtml(badgeText)}</span>
+              ${c.dimensions ? `<span class="art-cand-dim">${escapeHtml(c.dimensions)}</span>` : ''}
+            </div>
+          </div>`;
+      }).join('');
+
+      galEl.querySelectorAll('.art-cand').forEach((card) => {
+        const cand = shown[Number(card.dataset.artIdx)];
+        card.onclick = async (e) => {
+          if (e.target.closest('.art-cand-actions')) return;
+          if (!cand || cand.selected || !cand.apply_url) return;
+          await applyArtworkSelection(kind, cand.apply_url);
+        };
+      });
+      galEl.querySelectorAll('[data-art-zoom]').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const cand = shown[Number(btn.dataset.artZoom)];
+          if (cand) openArtLightbox(cand, kind);
+        };
+      });
+      galEl.querySelectorAll('[data-art-rm]').forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.stopPropagation();
+          const cand = shown[Number(btn.dataset.artRm)];
+          if (!cand?.key) return;
+          if (!confirm('确认永久删除这张已上传的图片？')) return;
+          try {
+            await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/upload?image_type=${kind}&key=${encodeURIComponent(cand.key)}`, { method: 'DELETE' });
+            toast('已删除上传图片');
+            await loadArtCandidates(true);
+            triggerRefresh();
+          } catch (err) { toast(err.message, false); }
+        };
+      });
+    };
+
+    const loadArtCandidates = async (force = false) => {
+      if (artLoaded && !force) return;
       artLoaded = true;
+      if (force) {
+        $('#art-gal-primary', body).innerHTML = '<div class="art-empty">正在刷新候选海报…</div>';
+        $('#art-gal-backdrop', body).innerHTML = '<div class="art-empty">正在刷新候选背景图…</div>';
+      }
       try {
         const res = await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/candidates`);
-        const renderGal = (id, list, kind) => {
-          const el = $(id, body);
-          if (!list?.length) {
-            el.innerHTML = '<span class="muted small">暂无候选（匹配 TMDB 且配置 API Key 后可浏览更多候选图）</span>';
-            return;
-          }
-          el.innerHTML = list.map((c) => `
-            <div class="art-cand ${c.source === 'current' ? 'active' : ''}" data-apply-kind="${kind}" data-apply-url="${escapeHtml(c.apply_url || '')}">
-              <img src="${escapeHtml(proxyImageUrl(c.url))}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">
-              <span>${escapeHtml(c.label)}</span>
-            </div>`).join('');
-          el.querySelectorAll('[data-apply-url]').forEach((card) => {
-            card.onclick = async () => {
-              const u = card.dataset.applyUrl;
-              if (!u) return;
-              try {
-                await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork`, {
-                  method: 'POST', body: JSON.stringify({ image_type: kind, url: u }),
-                });
-                toast('已应用图片');
-                const prev = $(kind === 'backdrop' ? '#art-prev-backdrop' : '#art-prev-primary', body);
-                prev.style.visibility = 'visible';
-                prev.src = `/Items/${encodeURIComponent(item.id)}/Images/${kind === 'backdrop' ? 'Backdrop' : 'Primary'}?t=${Date.now()}`;
-                triggerRefresh();
-              } catch (e) { toast(e.message, false); }
-            };
-          });
-        };
-        renderGal('#art-gal-primary', res.posters, 'primary');
-        renderGal('#art-gal-backdrop', res.backdrops, 'backdrop');
+        artData.primary = Array.isArray(res.posters) ? res.posters : [];
+        artData.backdrop = Array.isArray(res.backdrops) ? res.backdrops : [];
+        renderArtGallery('primary');
+        renderArtGallery('backdrop');
       } catch (e) {
-        $('#art-gal-primary', body).innerHTML = `<span class="error-text small">${escapeHtml(e.message)}</span>`;
+        const errHtml = `<div class="art-empty error-text">${escapeHtml(e.message)}</div>`;
+        $('#art-gal-primary', body).innerHTML = errHtml;
+        $('#art-gal-backdrop', body).innerHTML = errHtml;
+      }
+    };
+
+    const applyArtworkSelection = async (kind, key) => {
+      try {
+        const res = await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/select`, {
+          method: 'PUT',
+          body: JSON.stringify({ image_type: kind, key }),
+        });
+        syncLockedFromServer(res?.locked_fields);
+        toast(`已切换当前${kind === 'backdrop' ? '背景图' : '海报'}`);
+        await loadArtCandidates(true);
+        triggerRefresh();
+      } catch (e) {
+        toast(e.message, false);
       }
     };
 
@@ -931,51 +1102,134 @@
       };
     });
 
-    // Artwork uploads / url / delete
+    // Artwork 3-in-1 drag-and-drop / multi-file / URL uploader
     const wireArt = (kind) => {
+      const paneKey = kind === 'backdrop' ? 'backdrop' : 'poster';
+      const pane = body.querySelector(`.edit-pane[data-epane="${paneKey}"]`);
+      const zone = $(`#art-upload-${kind}`, body);
       const fileInp = $(`#art-file-${kind}`, body);
+      const urlToggle = $(`#art-url-toggle-${kind}`, body);
+      const urlCancel = $(`#art-url-cancel-${kind}`, body);
+      const urlInp = $(`#art-url-${kind}`, body);
       const urlBtn = $(`#art-apply-url-${kind}`, body);
+      const progEl = $(`#art-prog-${kind}`, body);
+      const errEl = $(`#art-err-${kind}`, body);
+      const refreshBtn = $(`#art-refresh-${kind}`, body);
       const delBtn = $(`#art-del-${kind}`, body);
-      const prev = $(`#art-prev-${kind}`, body);
-      const imgPathName = kind === 'backdrop' ? 'Backdrop' : 'Primary';
-      fileInp.onchange = async () => {
-        const file = fileInp.files?.[0];
-        if (!file) return;
+
+      const resetZone = () => zone.classList.remove('show-form', 'show-progress', 'show-success', 'show-error', 'drag-hover');
+      zone.querySelectorAll(`[data-art-reset="${kind}"]`).forEach((b) => { b.onclick = resetZone; });
+
+      const uploadFiles = async (fileList) => {
+        const files = Array.from(fileList || []).filter((f) => /^image\//i.test(f.type) || /\.(jpe?g|png|webp|gif)$/i.test(f.name || ''));
+        if (!files.length) {
+          resetZone();
+          errEl.textContent = '请选择有效的图片文件 (JPG / PNG / WebP / GIF)';
+          zone.classList.add('show-error');
+          return;
+        }
+        resetZone();
+        zone.classList.add('show-progress');
+        let lastLocked = null;
+        let okCount = 0;
+        let lastErr = '';
+        for (let i = 0; i < files.length; i += 1) {
+          progEl.textContent = files.length > 1 ? `正在上传 (${i + 1}/${files.length})…` : `正在上传${kind === 'backdrop' ? '背景图' : '海报'}…`;
+          try {
+            const resp = await fetch(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/upload?image_type=${kind}`, {
+              method: 'POST',
+              headers: state.token ? { 'X-Emby-Token': state.token } : {},
+              body: files[i],
+            });
+            if (resp.status === 401) { window.QnapApp?.logout?.(); throw new Error('登录已过期'); }
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || '上传失败');
+            okCount += 1;
+            if (Array.isArray(data.locked_fields)) lastLocked = data.locked_fields;
+          } catch (e) {
+            lastErr = e.message;
+          }
+        }
+        zone.classList.remove('show-progress');
+        if (lastLocked) syncLockedFromServer(lastLocked);
+        if (okCount > 0) {
+          zone.classList.add('show-success');
+          toast(okCount === 1 ? '图片已上传并设为当前' : `已上传 ${okCount} 张图片`);
+          await loadArtCandidates(true);
+          triggerRefresh();
+        } else {
+          errEl.textContent = lastErr || '上传失败';
+          zone.classList.add('show-error');
+        }
+        fileInp.value = '';
+      };
+
+      const submitUrl = async () => {
+        const u = urlInp.value.trim();
+        if (!u) { zone.classList.remove('show-form'); return; }
+        resetZone();
+        zone.classList.add('show-progress');
+        progEl.textContent = '正在从 URL 下载并校验图片…';
         try {
-          const resp = await fetch(`/api/admin/media/${encodeURIComponent(item.id)}/artwork/upload?image_type=${kind}`, {
+          const res = await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork`, {
             method: 'POST',
-            headers: state.token ? { 'X-Emby-Token': state.token } : {},
-            body: file,
+            body: JSON.stringify({ image_type: kind, url: u }),
           });
-          if (resp.status === 401) { window.QnapApp?.logout?.(); throw new Error('登录已过期'); }
-          if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || '上传失败');
-          toast('图片已上传并应用');
-          prev.style.visibility = 'visible';
-          prev.src = `/Items/${encodeURIComponent(item.id)}/Images/${imgPathName}?t=${Date.now()}`;
-          lockedSet.add(kind === 'backdrop' ? 'backdrop' : 'poster');
-          syncLockUI();
+          urlInp.value = '';
+          zone.classList.remove('show-progress');
+          zone.classList.add('show-success');
+          syncLockedFromServer(res?.locked_fields);
+          toast('图片已导入并设为当前');
+          await loadArtCandidates(true);
           triggerRefresh();
-        } catch (e) { toast(e.message, false); }
+        } catch (e) {
+          zone.classList.remove('show-progress');
+          errEl.textContent = e.message || '下载失败';
+          zone.classList.add('show-error');
+        }
       };
-      urlBtn.onclick = async () => {
-        const u = $(`#art-url-${kind}`, body).value.trim();
-        if (!u) return;
-        try {
-          await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork`, {
-            method: 'POST', body: JSON.stringify({ image_type: kind, url: u }),
-          });
-          toast('图片已下载并应用');
-          prev.style.visibility = 'visible';
-          prev.src = `/Items/${encodeURIComponent(item.id)}/Images/${imgPathName}?t=${Date.now()}`;
-          triggerRefresh();
-        } catch (e) { toast(e.message, false); }
+
+      let dragDepth = 0;
+      pane.addEventListener('dragenter', (e) => {
+        e.preventDefault();
+        dragDepth += 1;
+        zone.classList.add('drag-hover');
+      });
+      pane.addEventListener('dragover', (e) => { e.preventDefault(); });
+      pane.addEventListener('dragleave', () => {
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) zone.classList.remove('drag-hover');
+      });
+      pane.addEventListener('drop', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragDepth = 0;
+        zone.classList.remove('drag-hover');
+        uploadFiles(e.dataTransfer?.files);
+      });
+
+      fileInp.onchange = () => uploadFiles(fileInp.files);
+      urlToggle.onclick = () => {
+        resetZone();
+        zone.classList.add('show-form');
+        urlInp.focus();
       };
+      urlCancel.onclick = () => zone.classList.remove('show-form');
+      urlBtn.onclick = submitUrl;
+      urlInp.onkeydown = (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); submitUrl(); }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); zone.classList.remove('show-form'); }
+      };
+      refreshBtn.onclick = () => loadArtCandidates(true);
       delBtn.onclick = async () => {
-        if (!confirm(`确认清除当前${kind === 'backdrop' ? '背景图' : '海报'}？`)) return;
-        await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork?image_type=${kind}`, { method: 'DELETE' });
-        prev.style.visibility = 'hidden';
-        toast('已清除图片');
-        triggerRefresh();
+        if (!confirm(`确认清除当前${kind === 'backdrop' ? '背景图' : '海报'}并解除锁定？`)) return;
+        try {
+          const res = await api(`/api/admin/media/${encodeURIComponent(item.id)}/artwork?image_type=${kind}&unlock=1`, { method: 'DELETE' });
+          syncLockedFromServer(res?.locked_fields);
+          toast('已清除并解锁');
+          await loadArtCandidates(true);
+          triggerRefresh();
+        } catch (e) { toast(e.message, false); }
       };
     };
     wireArt('primary');

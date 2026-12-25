@@ -500,6 +500,156 @@ pub async fn metadata_related(
     respond(container, &headers, &query)
 }
 
+pub async fn metadata_list_posters(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    metadata_list_artwork_common(state, id, "primary", headers, query).await
+}
+
+pub async fn metadata_list_arts(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    metadata_list_artwork_common(state, id, "backdrop", headers, query).await
+}
+
+async fn metadata_list_artwork_common(
+    state: AppState,
+    id: String,
+    kind: &str,
+    headers: HeaderMap,
+    query: HashMap<String, String>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    let (posters, backdrops) = crate::api::admin_media::collect_artwork_candidates(&state, &item).await;
+    let list = if kind == "backdrop" { backdrops } else { posters };
+    let children: Vec<PlexNode> = list
+        .into_iter()
+        .map(|c| {
+            let key = c.get("apply_url").and_then(|v| v.as_str()).or_else(|| c.get("key").and_then(|v| v.as_str())).unwrap_or("");
+            let thumb = c.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let provider = c.get("source").and_then(|v| v.as_str()).unwrap_or("local");
+            let selected = c.get("selected").and_then(|v| v.as_bool()).unwrap_or(false);
+            PlexNode::new("Photo")
+                .str("key", key)
+                .str("ratingKey", key)
+                .str("thumb", thumb)
+                .str("provider", provider)
+                .int("selected", if selected { 1 } else { 0 })
+        })
+        .collect();
+    let container = PlexNode::new("MediaContainer")
+        .int("size", children.len() as i64)
+        .children(children);
+    respond(container, &headers, &query)
+}
+
+pub async fn metadata_select_poster(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    metadata_select_artwork_common(state, id, "primary", headers, query).await
+}
+
+pub async fn metadata_select_art(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    metadata_select_artwork_common(state, id, "backdrop", headers, query).await
+}
+
+async fn metadata_select_artwork_common(
+    state: AppState,
+    id: String,
+    kind: &str,
+    headers: HeaderMap,
+    query: HashMap<String, String>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    let Some(url) = query.get("url").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "缺少 url 参数");
+    };
+    match crate::api::admin_media::apply_artwork_selection_core(&state, &item, kind, url).await {
+        Ok(_) => {
+            let path = if kind == "backdrop" {
+                format!("/library/metadata/{}/art", item.id)
+            } else {
+                format!("/library/metadata/{}/thumb", item.id)
+            };
+            (StatusCode::OK, path).into_response()
+        }
+        Err((st, msg)) => json_error(st, &msg),
+    }
+}
+
+pub async fn metadata_delete_poster(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    metadata_delete_artwork_common(state, id, "primary", headers, query).await
+}
+
+pub async fn metadata_delete_art(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    metadata_delete_artwork_common(state, id, "backdrop", headers, query).await
+}
+
+async fn metadata_delete_artwork_common(
+    state: AppState,
+    id: String,
+    kind: &str,
+    headers: HeaderMap,
+    query: HashMap<String, String>,
+) -> Response {
+    let user = match require_plex_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(item) = state.db.get_media_item(&id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "媒体条目不存在");
+    };
+    match crate::api::admin_media::clear_artwork_core(&state, &item, kind, true) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
 pub async fn metadata_set_poster(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,

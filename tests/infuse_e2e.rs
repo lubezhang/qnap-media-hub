@@ -2812,3 +2812,255 @@ async fn admin_metadata_image_proxy_fetches_valid_images_and_blocks_ssrf() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn plex_artwork_migration_full_lifecycle_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let movie_dir = tmp.path().join("movies").join("Dune (2021)");
+    fs::create_dir_all(&movie_dir).unwrap();
+    fs::write(movie_dir.join("Dune.2021.mp4"), b"FAKE_MP4").unwrap();
+
+    // 生成两张合法但不同的测试图片（1x1 与 2x2 PNG）
+    let mut png1 = Vec::new();
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut std::io::Cursor::new(&mut png1), image::ImageFormat::Png)
+        .unwrap();
+    let mut png2 = Vec::new();
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut std::io::Cursor::new(&mut png2), image::ImageFormat::Png)
+        .unwrap();
+
+    // 写入本地侧载 poster.png 与 fanart.png
+    fs::write(movie_dir.join("poster.png"), &png2).unwrap();
+    fs::write(movie_dir.join("fanart.png"), &png2).unwrap();
+
+    let paths = Arc::new(AppPaths::from_data_dir(tmp.path().join("data")));
+    let cfg = Arc::new(paths.load_or_create_config().unwrap());
+    let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
+    let state = AppState::new(cfg, paths, db.clone());
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login["token"].as_str().unwrap().to_string();
+
+    let (st, _, lib) = send_json(
+        &app,
+        Request::post("/api/admin/libraries")
+            .header("X-Emby-Token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "电影",
+                    "collection_type": "movies",
+                    "paths": [tmp.path().join("movies").to_string_lossy()],
+                    "agent": "tv.plex.agents.localmedia",
+                    "auto_scan": false
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let lib_id = lib["id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = send_json(
+        &app,
+        Request::post(format!("/api/admin/libraries/{lib_id}/scan"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, list) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media?library_id={lib_id}&types=Movie"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let item_id = list["items"][0]["id"].as_str().unwrap().to_string();
+
+    // 1) 首次上传 png1：持久化保存、仅锁字段级 poster，不置 metadata_locked = true
+    let (st, _, up1) = send_json(
+        &app,
+        Request::post(format!("/api/admin/media/{item_id}/artwork/upload?image_type=primary"))
+            .header("X-Emby-Token", &token)
+            .body(Body::from(png1.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(up1["deduplicated"], false);
+    let up_key = up1["key"].as_str().unwrap().to_string();
+    assert!(up_key.starts_with("upload://primary/"));
+    assert_eq!(up1["locked_fields"], json!(["poster"]));
+    let item_after_up = db.get_media_item(&item_id).unwrap().unwrap();
+    assert!(!item_after_up.metadata_locked);
+
+    // 2) 重复上传相同字节 png1：SHA-256 去重命中
+    let (st, _, up2) = send_json(
+        &app,
+        Request::post(format!("/api/admin/media/{item_id}/artwork/upload?image_type=primary"))
+            .header("X-Emby-Token", &token)
+            .body(Body::from(png1.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(up2["deduplicated"], true);
+    assert_eq!(up2["key"], json!(up_key));
+
+    // 3) 候选列表应同时包含 upload（选中）和 local，且无重复 current 卡片
+    let (st, _, cands) = send_json(
+        &app,
+        Request::get(format!("/api/admin/media/{item_id}/artwork/candidates"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let posters = cands["posters"].as_array().unwrap();
+    assert!(posters.iter().any(|p| p["source"] == "upload" && p["selected"] == true));
+    assert!(posters.iter().any(|p| p["source"] == "local"));
+    assert!(!posters.iter().any(|p| p["source"] == "current"));
+    let local_key = posters
+        .iter()
+        .find(|p| p["source"] == "local")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4) 读取候选文件：upload 与 local 均返回 200，路径穿越被拒 400
+    let enc = |s: &str| urlencoding::encode(s).into_owned();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/admin/media/{item_id}/artwork/file?key={}&api_key={token}",
+                enc(&up_key)
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(collect_bytes(r.into_body()).await, png1);
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/admin/media/{item_id}/artwork/file?key={}&api_key={token}",
+                enc("upload://primary/../../secret.txt")
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // 5) 切换选中为本地侧载海报
+    let (st, _, sel) = send_json(
+        &app,
+        Request::put(format!("/api/admin/media/{item_id}/artwork/select"))
+            .header("X-Emby-Token", &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "image_type": "primary", "key": local_key }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sel["image_paths"]["primary"]
+        .as_str()
+        .unwrap()
+        .ends_with("poster.png"));
+
+    // 6) Plex 原生接口：GET /posters、GET /arts、PUT /poster、DELETE /poster
+    let (st, _, plex_posters) = send_json(
+        &app,
+        Request::get(format!("/library/metadata/{item_id}/posters"))
+            .header("X-Plex-Token", &token)
+            .header(header::ACCEPT, "application/json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(plex_posters["MediaContainer"]["Photo"].as_array().unwrap().len() >= 2);
+
+    let (st, _, plex_arts) = send_json(
+        &app,
+        Request::get(format!("/library/metadata/{item_id}/arts"))
+            .header("X-Plex-Token", &token)
+            .header(header::ACCEPT, "application/json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!plex_arts["MediaContainer"]["Photo"].as_array().unwrap().is_empty());
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/library/metadata/{item_id}/poster?url={}",
+                enc(&up_key)
+            ))
+            .header("X-Plex-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 7) 删除已上传图：因为它是当前选中图，应自动清空 active
+    let (st, _, del_up) = send_json(
+        &app,
+        Request::delete(format!(
+            "/api/admin/media/{item_id}/artwork/upload?image_type=primary&key={}",
+            enc(&up_key)
+        ))
+        .header("X-Emby-Token", &token)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_up["cleared_active"], true);
+
+    // 8) 清除并解锁
+    let (st, _, clr) = send_json(
+        &app,
+        Request::delete(format!("/api/admin/media/{item_id}/artwork?image_type=primary&unlock=1"))
+            .header("X-Emby-Token", &token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(clr["locked_fields"], json!([]));
+}

@@ -292,11 +292,24 @@ fn plex_router() -> Router<AppState> {
         )
         .route(
             "/library/metadata/{id}/posters",
-            post(plex::routes::metadata_set_poster).put(plex::routes::metadata_set_poster),
+            get(plex::routes::metadata_list_posters)
+                .post(plex::routes::metadata_set_poster)
+                .put(plex::routes::metadata_set_poster),
         )
         .route(
             "/library/metadata/{id}/arts",
-            post(plex::routes::metadata_set_art).put(plex::routes::metadata_set_art),
+            get(plex::routes::metadata_list_arts)
+                .post(plex::routes::metadata_set_art)
+                .put(plex::routes::metadata_set_art),
+        )
+        .route(
+            "/library/metadata/{id}/poster",
+            put(plex::routes::metadata_select_poster)
+                .delete(plex::routes::metadata_delete_poster),
+        )
+        .route(
+            "/library/metadata/{id}/art",
+            put(plex::routes::metadata_select_art).delete(plex::routes::metadata_delete_art),
         )
         .route("/library/parts/{part_id}", put(plex::routes::part_set_streams))
         .route(
@@ -600,7 +613,16 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/admin/media/{id}/artwork/upload",
             post(admin_media::upload_artwork)
+                .delete(admin_media::delete_uploaded_artwork)
                 .layer(axum::extract::DefaultBodyLimit::max(15 * 1024 * 1024)),
+        )
+        .route(
+            "/api/admin/media/{id}/artwork/file",
+            get(admin_media::serve_artwork_candidate_file),
+        )
+        .route(
+            "/api/admin/media/{id}/artwork/select",
+            put(admin_media::select_artwork_candidate),
         )
         .route(
             "/api/admin/media/{id}/artwork/candidates",
