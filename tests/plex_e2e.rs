@@ -126,7 +126,13 @@ async fn plex_interop_acl_collections_probe_and_web_flow() {
         .map(|s| s.success())
         .unwrap_or(false);
     if !has_ffmpeg {
-        fs::write(&m1_path, b"FAKE_MP4_BYTES_0123456789").unwrap();
+        // 保持主测试文件体积大于后续 13.6 步创建的 DuneAlt（28 字节），
+        // 确保无 ffmpeg 环境下 split（按 size DESC）拆出的是 DuneAlt 而非原 Dune 文件。
+        fs::write(
+            &m1_path,
+            b"FAKE_MP4_BYTES_0123456789_PRIMARY_DUNE_FILE_PADDING_0123456789AB",
+        )
+        .unwrap();
     }
 
     fs::write(
