@@ -1129,6 +1129,151 @@ pub async fn set_media_artwork(
     Json(json!({ "ok": true, "image_paths": imgs })).into_response()
 }
 
+fn is_configured_metadata_origin(target: &str, settings: &crate::db::AppSettings) -> bool {
+    let candidates = [
+        settings.plex_metadata_url.as_str(),
+        settings.tmdb_image_base.as_str(),
+        settings.tmdb_api_base.as_str(),
+    ];
+    candidates.iter().any(|base| {
+        !base.trim().is_empty() && crate::core::net_guard::url_matches_allowed_host(target, base)
+    })
+}
+
+/// 同源元数据图片预览代理（供 Fix Match 候选列表与编辑海报/背景画廊绕开严格 CSP `img-src 'self'` 并复用服务端 `http_proxy`）。
+pub async fn proxy_metadata_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_user(&state, &headers, &query) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = acl::require_admin(&user) {
+        return r;
+    }
+    let Some(raw_url) = query.get("url").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "缺少 url 参数");
+    };
+    if raw_url.len() > 2048 {
+        return json_error(StatusCode::BAD_REQUEST, "图片 URL 过长");
+    }
+
+    let settings = state.db.get_settings().unwrap_or_default();
+    let client = match crate::core::net_guard::build_http_client(
+        12,
+        &settings.http_proxy,
+        reqwest::redirect::Policy::none(),
+        Some("Mozilla/5.0 QnapMediaHub/1.0"),
+    ) {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+
+    let mut current_url = raw_url.to_string();
+    let mut final_resp = None;
+    for hop in 0..=5 {
+        let allow_private = is_configured_metadata_origin(&current_url, &settings);
+        if let Err(e) =
+            crate::core::net_guard::validate_outbound_url_async(&current_url, allow_private).await
+        {
+            return json_error(StatusCode::BAD_REQUEST, &e);
+        }
+
+        let mut req = client.get(&current_url).header(
+            reqwest::header::ACCEPT,
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        );
+        let matches_plex_origin = !settings.plex_metadata_url.trim().is_empty()
+            && crate::core::net_guard::url_matches_allowed_host(
+                &current_url,
+                &settings.plex_metadata_url,
+            );
+        if matches_plex_origin && !settings.plex_metadata_token.trim().is_empty() {
+            req = req.header("X-Plex-Token", settings.plex_metadata_token.trim());
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return json_error(StatusCode::BAD_GATEWAY, &format!("拉取预览图失败: {e}")),
+        };
+
+        let status = resp.status();
+        let is_redirect = matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        );
+        if is_redirect {
+            if hop == 5 {
+                return json_error(StatusCode::BAD_GATEWAY, "预览图重定向次数过多");
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json_error(StatusCode::BAD_GATEWAY, "预览图重定向缺少 Location");
+            };
+            let Ok(base) = reqwest::Url::parse(&current_url) else {
+                return json_error(StatusCode::BAD_REQUEST, "无效的预览图 URL");
+            };
+            let Ok(next) = base.join(loc) else {
+                return json_error(StatusCode::BAD_REQUEST, "无效的重定向地址");
+            };
+            current_url = next.to_string();
+            continue;
+        }
+
+        final_resp = Some(resp);
+        break;
+    }
+
+    let Some(resp) = final_resp else {
+        return json_error(StatusCode::BAD_GATEWAY, "预览图请求失败");
+    };
+    if !resp.status().is_success() {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            &format!("预览图返回 HTTP {}", resp.status().as_u16()),
+        );
+    }
+
+    let bytes = match crate::core::net_guard::read_response_bytes_limited(resp, 8 * 1024 * 1024).await
+    {
+        Ok(b) if !b.is_empty() => b,
+        _ => return json_error(StatusCode::BAD_REQUEST, "预览图为空或超过 8MB 上限"),
+    };
+
+    let content_type = match image::guess_format(&bytes) {
+        Ok(image::ImageFormat::Jpeg) => "image/jpeg",
+        Ok(image::ImageFormat::Png) => "image/png",
+        Ok(image::ImageFormat::WebP) => "image/webp",
+        Ok(image::ImageFormat::Gif) => "image/gif",
+        _ => return json_error(StatusCode::BAD_REQUEST, "目标地址未返回受支持的图片格式"),
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        )
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 pub async fn delete_media(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,

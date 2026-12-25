@@ -445,6 +445,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/admin/tmdb/search", get(admin::search_tmdb))
         .route("/api/admin/tmdb/tv/{tmdb_id}/episode-groups", get(admin_media::get_tmdb_episode_groups))
         .route("/api/admin/metadata/search", get(admin::search_tmdb))
+        .route("/api/admin/metadata/image-proxy", get(admin_ext::proxy_metadata_image))
         .route(
             "/api/admin/users",
             get(admin::list_users).post(admin::create_user),

@@ -302,6 +302,16 @@
     return icon(iconName, cls);
   }
 
+  function proxyImageUrl(rawUrl) {
+    const u = String(rawUrl || '').trim();
+    if (!u) return '';
+    if (u.startsWith('/') || u.startsWith('data:') || u.startsWith('blob:')) return u;
+    if (!/^https?:\/\//i.test(u)) return u;
+    const params = new URLSearchParams({ url: u });
+    if (state.token) params.set('api_key', state.token);
+    return `/api/admin/metadata/image-proxy?${params.toString()}`;
+  }
+
   window.QI = {
     TOKEN_KEY,
     state,
@@ -316,6 +326,7 @@
     setWebPrefs,
     api,
     downloadFile,
+    proxyImageUrl,
     openModal,
     closeModal,
     onModalClose,

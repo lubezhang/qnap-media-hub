@@ -1,5 +1,5 @@
 (() => {
-  const { $, escapeHtml, toast, formatBytes, formatDuration, formatTime, api, openModal, closeModal, state, icon, dict } = window.QI;
+  const { $, escapeHtml, toast, formatBytes, formatDuration, formatTime, api, proxyImageUrl, openModal, closeModal, state, icon, dict } = window.QI;
 
   let activeMenuEl = null;
   let selectionIds = new Set();
@@ -558,6 +558,12 @@
       return `<button type="button" class="field-lock-btn ${locked ? 'locked' : ''}" data-lock-field="${field}" title="${locked ? '已锁定（点击解锁）' : '点击锁定此字段'}">${icon(locked ? 'lock' : 'unlock', 'sm')}</button>`;
     };
 
+    const renderFooterLockStatus = (globalLocked) => {
+      if (globalLocked) return `${icon('lock', 'sm')} 已全局锁定元数据`;
+      if (lockedSet.size > 0) return `${icon('lock', 'sm')} 已锁定 ${lockedSet.size} 个字段`;
+      return `${icon('unlock', 'sm')} 未锁定字段`;
+    };
+
     const body = openModal(`编辑 · ${item.title}`, `
       <div class="edit-tabs" role="tablist">
         <button type="button" class="edit-tab active" data-etab="general">常规</button>
@@ -567,135 +573,263 @@
         <button type="button" class="edit-tab" data-etab="advanced">高级</button>
       </div>
       <form id="edit-meta-form">
-        <div class="edit-pane" data-epane="general">
-          <div class="form-row-2">
-            <label class="lockable-label"><span>标题 ${lockBtn('title')}</span><input type="text" id="em-title" value="${escapeHtml(item.title)}" required></label>
-            <label class="lockable-label"><span>排序标题 ${lockBtn('sort_title')}</span><input type="text" id="em-sort" value="${escapeHtml(item.sort_title || '')}"></label>
-          </div>
-          <div class="form-row-2">
-            <label class="lockable-label"><span>原标题 ${lockBtn('original_title')}</span><input type="text" id="em-orig" value="${escapeHtml(item.original_title || '')}"></label>
-            <label class="lockable-label"><span>年份 ${lockBtn('year')}</span><input type="number" id="em-year" value="${item.year || ''}"></label>
-          </div>
-          <div class="form-row-2">
-            <label class="lockable-label"><span>首映日期 ${lockBtn('premiere_date')}</span><input type="text" id="em-prem" value="${escapeHtml(item.premiere_date || '')}" placeholder="YYYY-MM-DD"></label>
-            <label class="lockable-label"><span>分级 ${lockBtn('content_rating')}</span><input type="text" id="em-cr" value="${escapeHtml(item.content_rating || '')}" placeholder="PG-13 / TV-MA"></label>
-          </div>
-          <div class="form-row-2">
-            <label class="lockable-label"><span>评分 (0-10) ${lockBtn('rating')}</span><input type="number" step="0.1" min="0" max="10" id="em-rating" value="${item.rating ?? ''}"></label>
-            <label class="lockable-label"><span>标语 (Tagline) ${lockBtn('tagline')}</span><input type="text" id="em-tagline" value="${escapeHtml(item.tagline || '')}"></label>
-          </div>
-          <label class="lockable-label"><span>制片厂 / 出品方（逗号分隔） ${lockBtn('studios')}</span><input type="text" id="em-studios" value="${escapeHtml((item.studios || []).join(', '))}"></label>
-          <label class="lockable-label"><span>简介 ${lockBtn('overview')}</span><textarea id="em-overview" rows="4">${escapeHtml(item.overview || '')}</textarea></label>
-        </div>
-
-        <div class="edit-pane hidden" data-epane="tags">
-          <label class="lockable-label"><span>类型 / 流派（逗号分隔） ${lockBtn('genres')}</span><input type="text" id="em-genres" value="${escapeHtml((item.genres || []).join(', '))}"></label>
-          <label class="lockable-label"><span>共享 / 分类标签 Labels（逗号分隔）</span><input type="text" id="em-labels" value="${escapeHtml((item.labels || []).join(', '))}" placeholder="例如：家庭必看, 4K收藏"></label>
-          <div class="form-row-2">
-            <label class="lockable-label"><span>导演（逗号分隔） ${lockBtn('people')}</span><input type="text" id="em-directors" value="${escapeHtml(directors)}"></label>
-            <label class="lockable-label"><span>编剧（逗号分隔）</span><input type="text" id="em-writers" value="${escapeHtml(writers)}"></label>
-          </div>
-          <label>主演（每行一人，格式：姓名 | 饰演角色）
-            <textarea id="em-actors" rows="4" placeholder="张三 | 男主角">${escapeHtml(actors.map((a) => a.role ? `${a.name} | ${a.role}` : a.name).join('\n'))}</textarea>
-          </label>
-          <div class="field-block">
-            <div class="muted small" style="margin-bottom:6px">所属合集</div>
-            <div class="check-chips">${allCols.length ? allCols.map((c) => `
-              <label class="chip-check"><input type="checkbox" data-em-col="${escapeHtml(c.id)}" ${assignedCols.has(c.id) ? 'checked' : ''}><span>${escapeHtml(c.name)}</span></label>`).join('') : '<span class="muted small">暂无合集</span>'}</div>
-          </div>
-        </div>
-
-        <div class="edit-pane hidden" data-epane="poster">
-          <div class="art-pane-head">
-            <img class="art-preview poster" id="art-prev-primary" src="/Items/${encodeURIComponent(item.id)}/Images/Primary?t=${Date.now()}" onerror="this.style.visibility='hidden'">
-            <div class="art-controls">
-              <div class="inline-controls">
-                <label class="btn small primary">${icon('upload', 'sm')} 上传本地图片<input type="file" id="art-file-primary" accept="image/jpeg,image/png,image/webp" hidden></label>
-                <button type="button" class="btn danger small" id="art-del-primary">${icon('trash', 'sm')} 清除海报</button>
+        <div class="edit-pane-scroll">
+          <div class="edit-pane" data-epane="general">
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">基础信息</span>
               </div>
-              <div class="inline-controls" style="margin-top:10px">
-                <input type="url" id="art-url-primary" placeholder="输入图片 URL (https://...)" style="flex:1">
-                <button type="button" class="btn small" id="art-apply-url-primary">下载应用</button>
+              <div class="form-row-2">
+                <label class="lockable-label"><span>标题 ${lockBtn('title')}</span><input type="text" id="em-title" value="${escapeHtml(item.title)}" required></label>
+                <label class="lockable-label"><span>排序标题 ${lockBtn('sort_title')}</span><input type="text" id="em-sort" value="${escapeHtml(item.sort_title || '')}"></label>
               </div>
-              <label class="lockable-label" style="margin-top:8px"><span>海报锁定 ${lockBtn('poster')}</span></label>
+              <div class="form-row-2">
+                <label class="lockable-label"><span>原标题 ${lockBtn('original_title')}</span><input type="text" id="em-orig" value="${escapeHtml(item.original_title || '')}"></label>
+                <label class="lockable-label"><span>标语 (Tagline) ${lockBtn('tagline')}</span><input type="text" id="em-tagline" value="${escapeHtml(item.tagline || '')}"></label>
+              </div>
+              <div class="form-row-4">
+                <label class="lockable-label"><span>年份 ${lockBtn('year')}</span><input type="number" id="em-year" value="${item.year || ''}"></label>
+                <label class="lockable-label"><span>首映日期 ${lockBtn('premiere_date')}</span><input type="text" id="em-prem" value="${escapeHtml(item.premiere_date || '')}" placeholder="YYYY-MM-DD"></label>
+                <label class="lockable-label"><span>分级 ${lockBtn('content_rating')}</span><input type="text" id="em-cr" value="${escapeHtml(item.content_rating || '')}" placeholder="PG-13 / TV-MA"></label>
+                <label class="lockable-label"><span>评分 (0-10) ${lockBtn('rating')}</span><input type="number" step="0.1" min="0" max="10" id="em-rating" value="${item.rating ?? ''}"></label>
+              </div>
+            </div>
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">出品与简介</span>
+              </div>
+              <label class="lockable-label">
+                <span><span class="edit-field-title">制片厂 / 出品方 <span class="edit-field-hint">逗号分隔</span></span>${lockBtn('studios')}</span>
+                <input type="text" id="em-studios" value="${escapeHtml((item.studios || []).join(', '))}">
+              </label>
+              <label class="lockable-label">
+                <span>简介 ${lockBtn('overview')}</span>
+                <textarea id="em-overview" rows="4">${escapeHtml(item.overview || '')}</textarea>
+              </label>
             </div>
           </div>
-          <div class="muted small" style="margin:12px 0 6px">候选海报</div>
-          <div class="art-gallery" id="art-gal-primary"><span class="muted small">正在加载候选…</span></div>
-        </div>
 
-        <div class="edit-pane hidden" data-epane="backdrop">
-          <div class="art-pane-head">
-            <img class="art-preview backdrop" id="art-prev-backdrop" src="/Items/${encodeURIComponent(item.id)}/Images/Backdrop?t=${Date.now()}" onerror="this.style.visibility='hidden'">
-            <div class="art-controls">
-              <div class="inline-controls">
-                <label class="btn small primary">${icon('upload', 'sm')} 上传本地图片<input type="file" id="art-file-backdrop" accept="image/jpeg,image/png,image/webp" hidden></label>
-                <button type="button" class="btn danger small" id="art-del-backdrop">${icon('trash', 'sm')} 清除背景</button>
+          <div class="edit-pane hidden" data-epane="tags">
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">分类与标签</span>
               </div>
-              <div class="inline-controls" style="margin-top:10px">
-                <input type="url" id="art-url-backdrop" placeholder="输入背景图 URL (https://...)" style="flex:1">
-                <button type="button" class="btn small" id="art-apply-url-backdrop">下载应用</button>
+              <div class="form-row-2">
+                <label class="lockable-label">
+                  <span><span class="edit-field-title">类型 / 流派 <span class="edit-field-hint">逗号分隔</span></span>${lockBtn('genres')}</span>
+                  <input type="text" id="em-genres" value="${escapeHtml((item.genres || []).join(', '))}">
+                </label>
+                <label>
+                  <span class="edit-field-head"><span class="edit-field-title">共享 / 分类标签 <span class="edit-field-hint">Labels · 逗号分隔</span></span></span>
+                  <input type="text" id="em-labels" value="${escapeHtml((item.labels || []).join(', '))}" placeholder="例如：家庭必看, 4K收藏">
+                </label>
               </div>
-              <label class="lockable-label" style="margin-top:8px"><span>背景锁定 ${lockBtn('backdrop')}</span></label>
+            </div>
+
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">演职员</span>
+                <span class="edit-section-meta" style="display:inline-flex;align-items:center;gap:4px">锁定演职员 ${lockBtn('people')}</span>
+              </div>
+              <div class="form-row-2">
+                <label>
+                  <span class="edit-field-head"><span class="edit-field-title">导演 <span class="edit-field-hint">逗号分隔</span></span></span>
+                  <input type="text" id="em-directors" value="${escapeHtml(directors)}">
+                </label>
+                <label>
+                  <span class="edit-field-head"><span class="edit-field-title">编剧 <span class="edit-field-hint">逗号分隔</span></span></span>
+                  <input type="text" id="em-writers" value="${escapeHtml(writers)}">
+                </label>
+              </div>
+              <label>
+                <span class="edit-field-head"><span>主演</span><span class="edit-field-hint">每行一人，格式：姓名 | 饰演角色</span></span>
+                <textarea id="em-actors" class="edit-textarea-actors" rows="5" placeholder="张三 | 男主角">${escapeHtml(actors.map((a) => a.role ? `${a.name} | ${a.role}` : a.name).join('\n'))}</textarea>
+              </label>
+            </div>
+
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">所属合集 <span class="edit-section-meta" id="em-col-count">已选 ${assignedCols.size} / ${allCols.length}</span></span>
+                ${allCols.length > 6 ? `<div class="collection-picker-tools"><input type="search" id="em-col-filter" class="collection-filter-input" placeholder="筛选合集…"></div>` : ''}
+              </div>
+              <div class="collection-picker-body">
+                <div class="check-chips" id="em-col-list">${allCols.length ? allCols.map((c) => {
+                  const checked = assignedCols.has(c.id);
+                  return `<label class="chip-check ${checked ? 'is-checked' : ''}" data-col-name="${escapeHtml(String(c.name || '').toLowerCase())}"><input type="checkbox" data-em-col="${escapeHtml(c.id)}" ${checked ? 'checked' : ''}><span>${escapeHtml(c.name)}</span></label>`;
+                }).join('') : '<span class="muted small">暂无合集</span>'}</div>
+                <div class="muted small hidden" id="em-col-empty">未找到匹配的合集</div>
+              </div>
             </div>
           </div>
-          <div class="muted small" style="margin:12px 0 6px">候选背景图</div>
-          <div class="art-gallery backdrop-gal" id="art-gal-backdrop"><span class="muted small">正在加载候选…</span></div>
-        </div>
 
-        <div class="edit-pane hidden" data-epane="advanced">
-          <label class="checkbox-row"><input type="checkbox" id="em-lock-all" ${item.metadata_locked ? 'checked' : ''}> <span>全局锁定元数据（刷新与重新扫描不覆盖此条目）</span></label>
-          ${item.item_type === 'Series' ? `
-            <div class="form-row-2" style="margin-top:12px">
-              <label>剧集排序方式
-                <select id="em-pref-sort">${dict.optionsHtml('episode_sortings', prefs.episode_sorting === 'newest' ? 'newest' : 'oldest', { includeMissing: false })}</select>
-              </label>
-              <label>季显示偏好
-                <select id="em-pref-season">${dict.optionsHtml('season_displays', prefs.season_display === 'flat' ? 'flat' : 'default', { includeMissing: false })}</select>
-              </label>
-            </div>` : ''}
-          <div class="form-row-2" style="margin-top:12px">
-            <label>条目默认音轨语言偏好
-              <select id="em-pref-audio">${dict.optionsHtml('media_languages', prefs.preferred_audio_language || '', { emptyLabel: '跟随用户全局设置' })}</select>
-            </label>
-            <label>条目默认字幕语言偏好
-              <select id="em-pref-sub">${dict.optionsHtml('media_languages', prefs.preferred_subtitle_language || '', { emptyLabel: '跟随用户全局设置' })}</select>
-            </label>
-          </div>
-          <div class="form-row-2" style="margin-top:12px">
-            <label>条目刮削语言覆盖 (languageOverride)
-              <select id="em-pref-lang">${dict.optionsHtml('scrape_languages', prefs.languageOverride || prefs.language_override || '', { emptyLabel: '跟随媒体库' })}</select>
-            </label>
-            <label>使用原始片名 (useOriginalTitle)
-              <select id="em-pref-orig-title">${dict.optionsHtml('tri_state_bool', (prefs.useOriginalTitle === true || prefs.use_original_title === true) ? 'true' : (prefs.useOriginalTitle === false || prefs.use_original_title === false) ? 'false' : '', { emptyLabel: '跟随媒体库', includeMissing: false })}</select>
-            </label>
-          </div>
-          ${item.item_type === 'Series' ? `
-            <div class="form-row-2" style="margin-top:12px">
-              <label>刮削分集排序 (showOrdering)
-                <select id="em-pref-show-ordering">${dict.optionsHtml('show_orderings', prefs.showOrdering || prefs.show_ordering || '', { emptyLabel: '跟随媒体库' })}</select>
-              </label>
-              <label>TMDB 季分组 (Episode Group)
-                <div class="inline-controls">
-                  <input id="em-pref-tmdb-group" value="${escapeHtml(prefs.tmdbEpisodeGroupId || prefs.tmdb_episode_group_id || '')}" placeholder="可选，如 5ab53c6a..." list="em-tmdb-group-list">
-                  <button type="button" class="btn small" id="em-fetch-tmdb-groups">获取分组</button>
+          <div class="edit-pane hidden" data-epane="poster">
+            <div class="edit-section">
+              <div class="art-pane-head">
+                <img class="art-preview poster" id="art-prev-primary" src="/Items/${encodeURIComponent(item.id)}/Images/Primary?t=${Date.now()}" onerror="this.style.visibility='hidden'">
+                <div class="art-controls">
+                  <div class="inline-controls">
+                    <label class="btn small primary">${icon('upload', 'sm')} 上传本地图片<input type="file" id="art-file-primary" accept="image/jpeg,image/png,image/webp" hidden></label>
+                    <button type="button" class="btn danger small" id="art-del-primary">${icon('trash', 'sm')} 清除海报</button>
+                  </div>
+                  <div class="inline-controls" style="margin-top:10px">
+                    <input type="url" id="art-url-primary" placeholder="输入图片 URL (https://...)" style="flex:1">
+                    <button type="button" class="btn small" id="art-apply-url-primary">下载应用</button>
+                  </div>
+                  <div class="art-lock-row"><span>海报锁定</span> ${lockBtn('poster')}</div>
                 </div>
-                <datalist id="em-tmdb-group-list"></datalist>
-                <div id="em-tmdb-group-hint" class="muted small" style="margin-top:4px"></div>
-              </label>
-            </div>` : ''}
-          <div class="card" style="background:var(--bg);margin-top:12px">
-            <div class="small muted">外部标识</div>
-            <div class="small" style="margin-top:4px">Plex GUID：<code>${escapeHtml(item.plex_guid || '未匹配')}</code> · TMDB ID：<code>${escapeHtml(item.tmdb_id || '未匹配')}</code> · IMDb ID：<code>${escapeHtml(item.imdb_id || '未匹配')}</code></div>
-            <div class="small muted" style="margin-top:6px">当前已锁定字段：<span id="em-locked-summary">${lockedSet.size ? escapeHtml(Array.from(lockedSet).join(', ')) : '无'}</span></div>
+              </div>
+            </div>
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">候选海报</span>
+              </div>
+              <div class="art-gallery" id="art-gal-primary"><span class="muted small">正在加载候选…</span></div>
+            </div>
+          </div>
+
+          <div class="edit-pane hidden" data-epane="backdrop">
+            <div class="edit-section">
+              <div class="art-pane-head">
+                <img class="art-preview backdrop" id="art-prev-backdrop" src="/Items/${encodeURIComponent(item.id)}/Images/Backdrop?t=${Date.now()}" onerror="this.style.visibility='hidden'">
+                <div class="art-controls">
+                  <div class="inline-controls">
+                    <label class="btn small primary">${icon('upload', 'sm')} 上传本地图片<input type="file" id="art-file-backdrop" accept="image/jpeg,image/png,image/webp" hidden></label>
+                    <button type="button" class="btn danger small" id="art-del-backdrop">${icon('trash', 'sm')} 清除背景</button>
+                  </div>
+                  <div class="inline-controls" style="margin-top:10px">
+                    <input type="url" id="art-url-backdrop" placeholder="输入背景图 URL (https://...)" style="flex:1">
+                    <button type="button" class="btn small" id="art-apply-url-backdrop">下载应用</button>
+                  </div>
+                  <div class="art-lock-row"><span>背景锁定</span> ${lockBtn('backdrop')}</div>
+                </div>
+              </div>
+            </div>
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">候选背景图</span>
+              </div>
+              <div class="art-gallery backdrop-gal" id="art-gal-backdrop"><span class="muted small">正在加载候选…</span></div>
+            </div>
+          </div>
+
+          <div class="edit-pane hidden" data-epane="advanced">
+            <div class="edit-global-lock">
+              <label class="checkbox-row"><input type="checkbox" id="em-lock-all" ${item.metadata_locked ? 'checked' : ''}> <span>全局锁定元数据（刷新与重新扫描不覆盖此条目）</span></label>
+            </div>
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">播放偏好</span>
+              </div>
+              ${item.item_type === 'Series' ? `
+                <div class="form-row-2">
+                  <label>剧集排序方式
+                    <select id="em-pref-sort">${dict.optionsHtml('episode_sortings', prefs.episode_sorting === 'newest' ? 'newest' : 'oldest', { includeMissing: false })}</select>
+                  </label>
+                  <label>季显示偏好
+                    <select id="em-pref-season">${dict.optionsHtml('season_displays', prefs.season_display === 'flat' ? 'flat' : 'default', { includeMissing: false })}</select>
+                  </label>
+                </div>` : ''}
+              <div class="form-row-2">
+                <label>条目默认音轨语言偏好
+                  <select id="em-pref-audio">${dict.optionsHtml('media_languages', prefs.preferred_audio_language || '', { emptyLabel: '跟随用户全局设置' })}</select>
+                </label>
+                <label>条目默认字幕语言偏好
+                  <select id="em-pref-sub">${dict.optionsHtml('media_languages', prefs.preferred_subtitle_language || '', { emptyLabel: '跟随用户全局设置' })}</select>
+                </label>
+              </div>
+            </div>
+            <div class="edit-section">
+              <div class="edit-section-head">
+                <span class="edit-section-title">刮削覆盖</span>
+              </div>
+              <div class="form-row-2">
+                <label>条目刮削语言覆盖 (languageOverride)
+                  <select id="em-pref-lang">${dict.optionsHtml('scrape_languages', prefs.languageOverride || prefs.language_override || '', { emptyLabel: '跟随媒体库' })}</select>
+                </label>
+                <label>使用原始片名 (useOriginalTitle)
+                  <select id="em-pref-orig-title">${dict.optionsHtml('tri_state_bool', (prefs.useOriginalTitle === true || prefs.use_original_title === true) ? 'true' : (prefs.useOriginalTitle === false || prefs.use_original_title === false) ? 'false' : '', { emptyLabel: '跟随媒体库', includeMissing: false })}</select>
+                </label>
+              </div>
+              ${item.item_type === 'Series' ? `
+                <div class="form-row-2">
+                  <label>刮削分集排序 (showOrdering)
+                    <select id="em-pref-show-ordering">${dict.optionsHtml('show_orderings', prefs.showOrdering || prefs.show_ordering || '', { emptyLabel: '跟随媒体库' })}</select>
+                  </label>
+                  <label>TMDB 季分组 (Episode Group)
+                    <div class="inline-controls">
+                      <input id="em-pref-tmdb-group" value="${escapeHtml(prefs.tmdbEpisodeGroupId || prefs.tmdb_episode_group_id || '')}" placeholder="可选，如 5ab53c6a..." list="em-tmdb-group-list">
+                      <button type="button" class="btn small" id="em-fetch-tmdb-groups">获取分组</button>
+                    </div>
+                    <datalist id="em-tmdb-group-list"></datalist>
+                    <div id="em-tmdb-group-hint" class="muted small" style="margin-top:4px"></div>
+                  </label>
+                </div>` : ''}
+            </div>
+            <div class="edit-id-card">
+              <div class="small muted">外部标识</div>
+              <div class="small" style="margin-top:4px">Plex GUID：<code>${escapeHtml(item.plex_guid || '未匹配')}</code> · TMDB ID：<code>${escapeHtml(item.tmdb_id || '未匹配')}</code> · IMDb ID：<code>${escapeHtml(item.imdb_id || '未匹配')}</code></div>
+              <div class="small muted" style="margin-top:6px">当前已锁定字段：<span id="em-locked-summary">${lockedSet.size ? escapeHtml(Array.from(lockedSet).join(', ')) : '无'}</span></div>
+            </div>
           </div>
         </div>
 
-        <div class="actions end" style="margin-top:16px">
-          <button type="button" class="btn" id="em-cancel">取消</button>
-          <button type="submit" class="btn primary">保存更改</button>
+        <div class="edit-modal-footer">
+          <div class="edit-footer-status ${item.metadata_locked || lockedSet.size ? 'is-locked' : ''}" id="em-footer-lock-status">${renderFooterLockStatus(Boolean(item.metadata_locked))}</div>
+          <div class="edit-footer-actions">
+            <button type="button" class="btn" id="em-cancel">取消</button>
+            <button type="submit" class="btn primary">保存更改</button>
+          </div>
         </div>
-      </form>`, { size: 'large-modal' });
+      </form>`, { size: 'large-modal edit-meta-modal' });
+
+    const syncLockUI = () => {
+      const globalLocked = Boolean($('#em-lock-all', body)?.checked);
+      const sum = $('#em-locked-summary', body);
+      if (sum) sum.textContent = lockedSet.size ? Array.from(lockedSet).join(', ') : '无';
+      const footerStatus = $('#em-footer-lock-status', body);
+      if (footerStatus) {
+        footerStatus.classList.toggle('is-locked', globalLocked || lockedSet.size > 0);
+        footerStatus.innerHTML = renderFooterLockStatus(globalLocked);
+      }
+      body.querySelectorAll('[data-lock-field]').forEach((btn) => {
+        const isLocked = lockedSet.has(btn.dataset.lockField);
+        btn.classList.toggle('locked', isLocked);
+        btn.title = isLocked ? '已锁定（点击解锁）' : '点击锁定此字段';
+        btn.innerHTML = icon(isLocked ? 'lock' : 'unlock', 'sm');
+      });
+    };
+
+    const lockAllChk = $('#em-lock-all', body);
+    if (lockAllChk) lockAllChk.onchange = syncLockUI;
+
+    const colCountEl = $('#em-col-count', body);
+    const colEmptyEl = $('#em-col-empty', body);
+    const colChips = Array.from(body.querySelectorAll('#em-col-list .chip-check'));
+    const syncColCount = () => {
+      const checkedCount = body.querySelectorAll('[data-em-col]:checked').length;
+      if (colCountEl) colCountEl.textContent = `已选 ${checkedCount} / ${allCols.length}`;
+    };
+    colChips.forEach((chip) => {
+      const chk = chip.querySelector('input[data-em-col]');
+      if (!chk) return;
+      chk.onchange = () => {
+        chip.classList.toggle('is-checked', chk.checked);
+        syncColCount();
+      };
+    });
+    const colFilterInp = $('#em-col-filter', body);
+    if (colFilterInp) {
+      colFilterInp.oninput = () => {
+        const kw = colFilterInp.value.trim().toLowerCase();
+        let visible = 0;
+        colChips.forEach((chip) => {
+          const match = !kw || (chip.dataset.colName || '').includes(kw);
+          chip.classList.toggle('hidden', !match);
+          if (match) visible += 1;
+        });
+        if (colEmptyEl) colEmptyEl.classList.toggle('hidden', visible > 0 || !allCols.length);
+      };
+    }
 
     const fetchGrpBtn = $('#em-fetch-tmdb-groups', body);
     if (fetchGrpBtn) {
@@ -747,7 +881,7 @@
           }
           el.innerHTML = list.map((c) => `
             <div class="art-cand ${c.source === 'current' ? 'active' : ''}" data-apply-kind="${kind}" data-apply-url="${escapeHtml(c.apply_url || '')}">
-              <img src="${escapeHtml(c.url)}" loading="lazy" alt="">
+              <img src="${escapeHtml(proxyImageUrl(c.url))}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">
               <span>${escapeHtml(c.label)}</span>
             </div>`).join('');
           el.querySelectorAll('[data-apply-url]').forEach((card) => {
@@ -774,11 +908,13 @@
       }
     };
 
+    const scrollArea = $('.edit-pane-scroll', body);
     body.querySelectorAll('.edit-tab').forEach((tab) => {
       tab.onclick = () => {
         const key = tab.dataset.etab;
         body.querySelectorAll('.edit-tab').forEach((t) => t.classList.toggle('active', t === tab));
         body.querySelectorAll('.edit-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.epane !== key));
+        if (scrollArea) scrollArea.scrollTop = 0;
         if (key === 'poster' || key === 'backdrop') loadArtCandidates();
       };
     });
@@ -791,11 +927,7 @@
         const k = btn.dataset.lockField;
         if (lockedSet.has(k)) lockedSet.delete(k);
         else lockedSet.add(k);
-        const isLocked = lockedSet.has(k);
-        btn.classList.toggle('locked', isLocked);
-        btn.innerHTML = icon(isLocked ? 'lock' : 'unlock', 'sm');
-        const sum = $('#em-locked-summary', body);
-        if (sum) sum.textContent = lockedSet.size ? Array.from(lockedSet).join(', ') : '无';
+        syncLockUI();
       };
     });
 
@@ -821,6 +953,7 @@
           prev.style.visibility = 'visible';
           prev.src = `/Items/${encodeURIComponent(item.id)}/Images/${imgPathName}?t=${Date.now()}`;
           lockedSet.add(kind === 'backdrop' ? 'backdrop' : 'poster');
+          syncLockUI();
           triggerRefresh();
         } catch (e) { toast(e.message, false); }
       };

@@ -2598,3 +2598,217 @@ async fn jellyfin_persons_studios_similar_ancestors_and_extras() {
     let chunk = collect_bytes(stream_resp.into_body()).await;
     assert_eq!(&chunk[..], b"TRAILER");
 }
+
+#[tokio::test]
+async fn admin_metadata_image_proxy_fetches_valid_images_and_blocks_ssrf() {
+    use axum::{routing::get, Router};
+
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    let png_for_route = png_bytes.clone();
+
+    let mock_app = Router::new()
+        .route(
+            "/poster.png",
+            get(move || {
+                let b = png_for_route.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "image/png")],
+                        b,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/redirect.png",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/poster.png")],
+                    Body::empty(),
+                )
+            }),
+        )
+        .route(
+            "/not-image.html",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html")],
+                    "<html>not image</html>",
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let paths = Arc::new(AppPaths::from_data_dir(tmp.path().join("data")));
+    let cfg = Arc::new(paths.load_or_create_config().unwrap());
+    let db = Database::open(&paths.db_path).unwrap();
+    disable_online_scrapers(&db);
+    let state = AppState::new(cfg, paths, db.clone());
+    let app = build_app(state);
+
+    let (st, _, login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_token = login["token"].as_str().unwrap().to_string();
+
+    // 创建普通用户
+    let (st, _, _) = send_json(
+        &app,
+        Request::post("/api/admin/users")
+            .header("X-Emby-Token", &admin_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "guest", "password": "guestpassword", "is_admin": false, "library_ids": [] }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, guest_login) = send_json(
+        &app,
+        Request::post("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "guest", "password": "guestpassword" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let guest_token = guest_login["token"].as_str().unwrap().to_string();
+
+    let poster_url = format!("{mock_base}/poster.png");
+    let enc = |s: &str| urlencoding::encode(s).into_owned();
+
+    // 1) 未登录 401
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/admin/metadata/image-proxy?url={}", enc(&poster_url)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // 2) 非管理员 403
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/admin/metadata/image-proxy?url={}&api_key={guest_token}",
+                enc(&poster_url)
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // 3) SSRF 防护：未配置的本地地址、元数据地址、非 http(s) 协议一律 400
+    for blocked in [
+        poster_url.as_str(),
+        "http://169.254.169.254/latest/meta-data",
+        "file:///etc/passwd",
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/api/admin/metadata/image-proxy?url={}&api_key={admin_token}",
+                    enc(blocked)
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected blocked: {blocked}");
+    }
+
+    // 4) 配置 mock 为 plex_metadata_url 后：合法 PNG 返回 200，重定向可跟随，非图片被拒绝
+    let mut settings = db.get_settings().unwrap();
+    settings.plex_metadata_url = mock_base.clone();
+    db.save_settings(&settings).unwrap();
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/admin/metadata/image-proxy?url={}&api_key={admin_token}",
+                enc(&poster_url)
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        r.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(r
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("max-age=3600"));
+    assert_eq!(collect_bytes(r.into_body()).await, png_bytes);
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/admin/metadata/image-proxy?url={}&api_key={admin_token}",
+                enc(&format!("{mock_base}/redirect.png"))
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(collect_bytes(r.into_body()).await, png_bytes);
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/admin/metadata/image-proxy?url={}&api_key={admin_token}",
+                enc(&format!("{mock_base}/not-image.html"))
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+}

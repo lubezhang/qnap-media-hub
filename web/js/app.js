@@ -1,5 +1,5 @@
 (() => {
-  const { $, $$, escapeHtml, toast, formatTime, api, state, connectWs, disconnectWs, updateActivityIndicator, libTypeIcon, icon, dict, TOKEN_KEY } = window.QI;
+  const { $, $$, escapeHtml, toast, formatTime, api, proxyImageUrl, state, connectWs, disconnectWs, updateActivityIndicator, libTypeIcon, icon, dict, TOKEN_KEY } = window.QI;
 
   let currentHash = '#!/home';
   let libModalOnDone = null;
@@ -1033,7 +1033,7 @@
         if (!list.length) { box.innerHTML = '<div class="muted small">未找到匹配结果</div>'; return; }
         box.innerHTML = list.map((c) => `
           <div class="rematch-candidate">
-            <div class="rematch-poster">${c.poster_url ? `<img src="${escapeHtml(c.poster_url)}">` : '无图'}</div>
+            <div class="rematch-poster">${c.poster_url ? `<img src="${escapeHtml(proxyImageUrl(c.poster_url))}" loading="lazy" alt="" onerror="this.parentElement.textContent='无图'">` : '无图'}</div>
             <div style="min-width:0">
               <div><strong>${escapeHtml(c.title)}</strong>${c.year ? ` <span class="muted">(${c.year})</span>` : ''} <span class="badge">${escapeHtml(sourceLabel(c.source))}</span></div>
               <div class="rematch-overview">${escapeHtml(c.overview || '')}</div>
