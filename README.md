@@ -39,7 +39,7 @@ cargo build --release
 node --check web/player.js web/js/*.js
 ```
 
-> Default admin credentials: `admin` / `admin123` (please change the password under System Settings after first login).
+> First-boot initialization: no default admin password is pre-configured. On initial startup, a one-time pairing code is written to `${DATA_DIR}/pairing-code.txt` (`0600`), emitted to QTS System Notifications (`log_tool`), and printed to the local console. Open `/web` to verify the pairing code, set your admin account and password, and destroy the pairing code file automatically.
 
 ### Common Options & Environment Variables
 
@@ -69,7 +69,7 @@ Once installed, admins can check, download, verify (header, size, SHA-256, and Q
 
 ### Infuse (Jellyfin / Emby Protocol)
 1. In Infuse, go to **Add Files → Other → Add Jellyfin** (or Emby; the server serves root, `/emby`, and `/jellyfin` prefixes).
-2. Enter the server URL `http://<NAS-or-LAN-IP>:8620`, username `admin`, and password `admin123`.
+2. Enter the server URL `http://<NAS-or-LAN-IP>:8620`, together with the admin (or member) username and password configured during initial pairing.
 3. Keep **Direct Mode** enabled for zero-transcoding playback with real-time progress and watched-state sync.
 
 ### Plex-Compatible Clients (No Cloud Required)

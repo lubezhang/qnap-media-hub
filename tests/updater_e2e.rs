@@ -132,7 +132,7 @@ async fn login_admin(app: &Router) -> String {
     let req = Request::post("/api/admin/login")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({ "username": "admin", "password": "admin123" }).to_string(),
+            json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
         ))
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -178,6 +178,7 @@ async fn updater_check_download_verify_and_auth() {
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let state = AppState::new(Arc::new(AppConfig { port: 8620, ..cfg }), Arc::new(paths.clone()), db);
     state.updater.set_api_base_override(Some(mock_url));
     let app = build_app(state);
@@ -349,6 +350,7 @@ async fn updater_rejects_bad_sha256_and_cleans_part_file() {
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let state = AppState::new(Arc::new(AppConfig { port: 8620, ..cfg }), Arc::new(paths.clone()), db);
     state.updater.set_api_base_override(Some(mock_url));
     let app = build_app(state);
@@ -394,6 +396,7 @@ async fn updater_rejects_corrupted_qpkg_tail() {
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let state = AppState::new(Arc::new(AppConfig { port: 8620, ..cfg }), Arc::new(paths.clone()), db);
     state.updater.set_api_base_override(Some(mock_url));
     let app = build_app(state);
@@ -443,6 +446,7 @@ async fn updater_manual_upload_checks_version_and_integrity() {
     let paths = AppPaths::from_data_dir(tmp.path().join("data"));
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let state = AppState::new(Arc::new(AppConfig { port: 8620, ..cfg }), Arc::new(paths.clone()), db);
     let app = build_app(state);
 

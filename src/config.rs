@@ -33,6 +33,7 @@ pub struct AppPaths {
     pub logs_dir: PathBuf,
     pub tmp_dir: PathBuf,
     pub config_path: PathBuf,
+    pub pairing_code_path: PathBuf,
 }
 
 impl AppPaths {
@@ -44,6 +45,7 @@ impl AppPaths {
             logs_dir: data_dir.join("logs"),
             tmp_dir: data_dir.join("tmp"),
             config_path: data_dir.join("config.toml"),
+            pairing_code_path: data_dir.join("pairing-code.txt"),
             data_dir,
         }
     }

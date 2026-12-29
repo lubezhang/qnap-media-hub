@@ -16,6 +16,7 @@ use axum::Json;
 use serde_json::json;
 
 use crate::auth;
+use crate::auth::pairing::PairingManager;
 use crate::config::{AppConfig, AppPaths};
 use crate::core::events::{EventBus, SessionTracker};
 use crate::core::log_capture::LogBuffer;
@@ -105,6 +106,7 @@ pub struct AppState {
     pub subtitle_pack_cache: SubtitlePackCache,
     pub updater: UpdaterManager,
     pub login_limiter: LoginRateLimiter,
+    pub pairing: PairingManager,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -130,6 +132,7 @@ impl AppState {
         probe: ProbeManager,
         logs: LogBuffer,
     ) -> Self {
+        let pairing = PairingManager::init(&db, &paths);
         Self {
             config,
             paths,
@@ -145,6 +148,7 @@ impl AppState {
             subtitle_pack_cache: SubtitlePackCache::new(),
             updater: UpdaterManager::new(),
             login_limiter: LoginRateLimiter::default(),
+            pairing,
             started_at: chrono::Utc::now(),
         }
     }

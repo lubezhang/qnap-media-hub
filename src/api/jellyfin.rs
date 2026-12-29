@@ -691,7 +691,7 @@ pub async fn system_info_public(
         "ProductName": "Jellyfin Server",
         "OperatingSystem": "Linux",
         "Id": state.config.server_id,
-        "StartupWizardCompleted": true
+        "StartupWizardCompleted": !state.pairing.needs_setup(&state.db)
     }))
 }
 
@@ -710,7 +710,7 @@ pub async fn system_info(
         "ProductName": "Jellyfin Server",
         "OperatingSystem": "Linux",
         "Id": state.config.server_id,
-        "StartupWizardCompleted": true,
+        "StartupWizardCompleted": !state.pairing.needs_setup(&state.db),
         "SupportsLibraryMonitor": false,
         "CanSelfRestart": false,
         "HasUpdateAvailable": false
@@ -773,6 +773,12 @@ pub async fn authenticate_by_name(
     Query(query): Query<HashMap<String, String>>,
     Json(req): Json<AuthByNameReq>,
 ) -> Response {
+    if state.pairing.needs_setup(&state.db) {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "系统尚未初始化管理员账号，请先在 Web 管理控制台输入配对码设置管理员密码",
+        );
+    }
     let uname = req.username.trim();
     if state.login_limiter.is_blocked(uname) {
         return json_error(

@@ -100,7 +100,7 @@
     }
     try {
       const res = await fetch(path, fetchOpts);
-      if (res.status === 401 && !path.includes('/api/admin/login')) {
+      if (res.status === 401 && !path.includes('/api/admin/login') && !path.includes('/api/admin/bootstrap/')) {
         window.QnapApp?.logout?.();
         throw new Error('登录已过期，请重新登录');
       }

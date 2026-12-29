@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
-  <!-- 登录页 -->
+  <!-- 登录与首次配对初始化页 -->
   <div id="login-view" class="login-wrap hidden">
     <div class="login-card">
       <div class="brand">
@@ -17,21 +17,50 @@
           <img class="brand-svg" src="/assets/favicon.svg" width="40" height="40" alt="QnapMediaHub">
         </div>
         <div>
-          <h1>QnapMediaHub</h1>
+          <h1 id="auth-server-name">QnapMediaHub</h1>
           <p class="muted small">纯 Direct Play 零转码 · Jellyfin/Emby + Plex 双协议</p>
         </div>
       </div>
-      <form id="login-form">
-        <label>账号
-          <input type="text" id="login-user" value="admin" autocomplete="username" required>
-        </label>
-        <label>密码
-          <input type="password" id="login-pass" placeholder="默认 admin123" autocomplete="current-password" required>
-        </label>
-        <p id="login-error" class="error-text hidden"></p>
-        <button type="submit" class="btn primary full">登录工作台</button>
-      </form>
-      <p class="hint muted small">首次部署默认管理员：<code>admin</code> / <code>admin123</code>，登录后请及时修改。</p>
+
+      <!-- 首次启动配对码初始化面板 -->
+      <div id="setup-panel" class="hidden">
+        <div class="setup-banner">
+          <span class="badge accent">首次启动初始化</span>
+          <p class="muted small">当前尚未设置管理员账号，请输入服务端生成的一次性配对码以创建初始管理员。</p>
+        </div>
+        <form id="setup-form">
+          <label>初始化配对码
+            <input type="text" id="setup-pairing-code" class="pairing-code-input" placeholder="如 A7K9-M3P2" autocomplete="one-time-code" spellcheck="false" maxlength="16" required>
+          </label>
+          <label>管理员账号
+            <input type="text" id="setup-user" value="admin" maxlength="64" autocomplete="username" required>
+          </label>
+          <label>设置管理员密码（至少 6 位）
+            <input type="password" id="setup-pass" placeholder="请输入至少 6 位新密码" minlength="6" autocomplete="new-password" required>
+          </label>
+          <label>确认管理员密码
+            <input type="password" id="setup-pass-confirm" placeholder="请再次输入管理员密码" minlength="6" autocomplete="new-password" required>
+          </label>
+          <p id="setup-error" class="error-text hidden"></p>
+          <button type="submit" id="setup-submit-btn" class="btn primary full">验证配对码并设置密码</button>
+        </form>
+        <p class="hint muted small">配对码可在 QNAP QTS「系统通知 / QuLog 日志中心」、<code>${DATA_DIR}/pairing-code.txt</code> 或本地启动终端查看；若未完成初始化重启服务，配对码将自动刷新。</p>
+      </div>
+
+      <!-- 常规登录面板 -->
+      <div id="login-panel">
+        <form id="login-form">
+          <label>账号
+            <input type="text" id="login-user" value="admin" autocomplete="username" required>
+          </label>
+          <label>密码
+            <input type="password" id="login-pass" placeholder="请输入登录密码" autocomplete="current-password" required>
+          </label>
+          <p id="login-error" class="error-text hidden"></p>
+          <button type="submit" id="login-submit-btn" class="btn primary full">登录工作台</button>
+        </form>
+        <p class="hint muted small">请使用已初始化的管理员或成员账号登录；Infuse 与 Plex 客户端使用相同账号体系连接。</p>
+      </div>
     </div>
   </div>
 

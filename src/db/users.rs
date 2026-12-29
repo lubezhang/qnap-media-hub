@@ -4,7 +4,71 @@ use uuid::Uuid;
 use crate::auth;
 use crate::db::{now_iso, row_to_user, stable_id, Database, TokenRecord, UserRecord};
 
+#[derive(Debug)]
+pub enum InitialAdminCreateResult {
+    Created(UserRecord),
+    AlreadyInitialized,
+}
+
 impl Database {
+    pub fn has_admin_user(&self) -> Result<bool, String> {
+        let conn = self.read_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users WHERE is_admin != 0", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(count > 0)
+    }
+
+    /// 首次配对原子创建初始管理员：在单个写事务内校验当前尚无管理员，避免并发抢注。
+    pub fn create_initial_admin(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<InitialAdminCreateResult, String> {
+        let id = stable_id(&format!("user:{username}"));
+        let password_hash = auth::hash_password(password)?;
+        let created_at = now_iso();
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启初始化管理员事务失败: {e}"))?;
+        let admin_cnt: i64 = tx
+            .query_row("SELECT COUNT(*) FROM users WHERE is_admin != 0", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        if admin_cnt > 0 {
+            return Ok(InitialAdminCreateResult::AlreadyInitialized);
+        }
+        let dup_cnt: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE username = ?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if dup_cnt > 0 {
+            return Err("该用户名已存在，请更换管理员账号名".to_string());
+        }
+        tx.execute(
+            "INSERT INTO users (id, username, password_hash, is_admin, created_at)
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            params![id, username, password_hash, created_at],
+        )
+        .map_err(|e| format!("创建初始管理员失败: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("提交初始化管理员事务失败: {e}"))?;
+        Ok(InitialAdminCreateResult::Created(UserRecord {
+            id,
+            username: username.to_string(),
+            password_hash,
+            is_admin: true,
+            created_at,
+        }))
+    }
+
     pub fn create_user(
         &self,
         username: &str,

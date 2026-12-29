@@ -26,7 +26,14 @@ mod http_body_util_stub {
     }
 }
 
+fn seed_test_admin(db: &Database) {
+    if !db.has_admin_user().unwrap_or(false) {
+        db.create_user("admin", "test_admin_pw", true).unwrap();
+    }
+}
+
 fn disable_online_scrapers(db: &Database) {
+    seed_test_admin(db);
     let mut s = db.get_settings().unwrap_or_default();
     s.plex_metadata_enabled = false;
     s.enable_public_fallback = false;
@@ -128,7 +135,7 @@ async fn infuse_direct_mode_full_flow() {
     assert_eq!(pub_info["StartupWizardCompleted"], true);
 
     // 2. Infuse 登录获取 Token
-    let auth_body = json!({ "Username": "admin", "Pw": "admin123" }).to_string();
+    let auth_body = json!({ "Username": "admin", "Pw": "test_admin_pw" }).to_string();
     let (st, _, auth_res) = send_json(
         &app,
         Request::post("/Users/AuthenticateByName")
@@ -215,7 +222,7 @@ async fn infuse_direct_mode_full_flow() {
         &app,
         Request::post("/emby/Users/AuthenticateByName")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "Username": "admin", "Pw": "admin123" }).to_string()))
+            .body(Body::from(json!({ "Username": "admin", "Pw": "test_admin_pw" }).to_string()))
             .unwrap(),
     )
     .await;
@@ -786,7 +793,7 @@ async fn library_add_and_update_auto_scrape_reports_activity() {
         Request::post("/api/admin/login")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -941,7 +948,7 @@ async fn file_deletion_and_media_mutations_sync_library_and_emit_events() {
         Request::post("/api/admin/login")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -1199,7 +1206,7 @@ async fn scattered_folders_unify_series_and_movies_and_deduplicate_legacy_rows()
         Request::post("/api/admin/login")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -1477,7 +1484,7 @@ async fn seasons_are_named_and_ordered_in_chinese_with_specials_last() {
         Request::post("/api/admin/login")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -1584,7 +1591,7 @@ async fn job_pause_resume_and_stop_controls_preserve_unscanned_files() {
         Request::post("/api/admin/login")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -1811,7 +1818,7 @@ async fn tv_incremental_scan_skips_unchanged_episodes_and_deduplicates_concurren
         Request::post("/api/admin/login")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -2003,7 +2010,7 @@ async fn jellyfin_downloaded_external_subtitles_work_for_infuse_direct() {
         Request::post("/Users/AuthenticateByName")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "Username": "admin", "Pw": "admin123" }).to_string(),
+                json!({ "Username": "admin", "Pw": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -2446,7 +2453,7 @@ async fn jellyfin_persons_studios_similar_ancestors_and_extras() {
         &app,
         Request::post("/Users/AuthenticateByName")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "Username": "admin", "Pw": "admin123" }).to_string()))
+            .body(Body::from(json!({ "Username": "admin", "Pw": "test_admin_pw" }).to_string()))
             .unwrap(),
     )
     .await;
@@ -2664,7 +2671,7 @@ async fn admin_metadata_image_proxy_fetches_valid_images_and_blocks_ssrf() {
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -2846,7 +2853,7 @@ async fn plex_artwork_migration_full_lifecycle_e2e() {
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -3293,7 +3300,7 @@ async fn season_rules_naming_distinct_posters_and_manual_artwork_e2e() {
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -3662,7 +3669,7 @@ async fn plex_full_artwork_candidates_thumb_art_en_fallback_and_refresh_e2e() {
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -3838,4 +3845,253 @@ async fn plex_full_artwork_candidates_thumb_art_en_fallback_and_refresh_e2e() {
             && p["label"] == "Fanart"));
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn first_boot_pairing_code_setup_retry_refresh_and_no_default_password() {
+    use qnap_media_hub::auth::pairing::parse_pairing_code_file;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let paths = Arc::new(AppPaths::from_data_dir(&data_dir));
+    let cfg = Arc::new(paths.load_or_create_config().unwrap());
+    let db = Database::open(&paths.db_path).unwrap();
+
+    // 1. 全新数据库不得预置任何默认管理员
+    assert!(!db.has_admin_user().unwrap());
+    assert!(db.get_user_by_username("admin").unwrap().is_none());
+
+    let state1 = AppState::new(cfg.clone(), paths.clone(), db.clone());
+    let app1 = build_app(state1);
+
+    // 2. 启动后应生成 0600 权限的 pairing-code.txt，且公开状态标记为未完成初始化
+    assert!(paths.pairing_code_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&paths.pairing_code_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let code1 =
+        parse_pairing_code_file(&fs::read_to_string(&paths.pairing_code_path).unwrap()).unwrap();
+
+    let (st, _, boot_st) = send_json(
+        &app1,
+        Request::get("/api/admin/bootstrap/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot_st["needs_setup"], true);
+
+    let (st, _, pub_info) = send_json(
+        &app1,
+        Request::get("/System/Info/Public")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pub_info["StartupWizardCompleted"], false);
+
+    // 3. 旧默认密码 admin / admin123 在 Web / Infuse / Plex 三端登录必须全部拒绝
+    let (st, _, web_login_err) = send_json(
+        &app1,
+        Request::post("/api/admin/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(web_login_err["needs_setup"], true);
+
+    let (st, _, _) = send_json(
+        &app1,
+        Request::post("/Users/AuthenticateByName")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "Username": "admin", "Pw": "admin" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, _) = send_json(
+        &app1,
+        Request::post("/api/plex/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "admin", "password": "admin" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. 错误配对码连续失败 5 次触发 429 限流
+    for _ in 0..5 {
+        let (st, _, _) = send_json(
+            &app1,
+            Request::post("/api/admin/bootstrap/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "pairing_code": "WRNG-CODE",
+                        "username": "admin",
+                        "password": "MyStrongPassword1!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, _, _) = send_json(
+        &app1,
+        Request::post("/api/admin/bootstrap/setup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "pairing_code": code1,
+                    "username": "admin",
+                    "password": "MyStrongPassword1!"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // 5. 未完成配对时重启服务（重建 AppState），应自动刷新生成新配对码并重置尝试窗口
+    let state2 = AppState::new(cfg.clone(), paths.clone(), db.clone());
+    let app2 = build_app(state2);
+    let code2 =
+        parse_pairing_code_file(&fs::read_to_string(&paths.pairing_code_path).unwrap()).unwrap();
+    assert_ne!(code1, code2);
+
+    // 旧配对码应失效
+    let (st, _, _) = send_json(
+        &app2,
+        Request::post("/api/admin/bootstrap/setup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "pairing_code": code1,
+                    "username": "admin",
+                    "password": "MyStrongPassword1!"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 密码过短校验失败（400）不应销毁当前有效配对码，允许用户修正密码后立即重试
+    let (st, _, _) = send_json(
+        &app2,
+        Request::post("/api/admin/bootstrap/setup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "pairing_code": code2,
+                    "username": "nas_owner",
+                    "password": "123"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(paths.pairing_code_path.exists());
+
+    // 6. 使用小写无连字符的新配对码重试设置密码成功
+    let compact_lower = code2.replace('-', "").to_ascii_lowercase();
+    let (st, _, setup_ok) = send_json(
+        &app2,
+        Request::post("/api/admin/bootstrap/setup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "pairing_code": compact_lower,
+                    "username": "nas_owner",
+                    "password": "MyStrongPassword1!"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(setup_ok["user"]["username"], "nas_owner");
+    assert_eq!(setup_ok["user"]["is_admin"], true);
+    let web_tok = setup_ok["token"].as_str().unwrap().to_string();
+    assert!(!web_tok.is_empty());
+
+    // 7. 配对完成后 pairing-code.txt 必须立即销毁，重复配对返回 409，且 Infuse 可用新密码登录
+    assert!(!paths.pairing_code_path.exists());
+
+    let (st, _, boot_after) = send_json(
+        &app2,
+        Request::get("/api/admin/bootstrap/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot_after["needs_setup"], false);
+
+    let (st, _, pub_after) = send_json(
+        &app2,
+        Request::get("/System/Info/Public")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pub_after["StartupWizardCompleted"], true);
+
+    let (st, _, _) = send_json(
+        &app2,
+        Request::post("/api/admin/bootstrap/setup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "pairing_code": code2,
+                    "username": "hacker",
+                    "password": "AnotherPassword123"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, _, infuse_ok) = send_json(
+        &app2,
+        Request::post("/Users/AuthenticateByName")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "Username": "nas_owner", "Pw": "MyStrongPassword1!" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(infuse_ok["AccessToken"]
+        .as_str()
+        .is_some_and(|t| !t.is_empty()));
 }

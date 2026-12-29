@@ -24,7 +24,7 @@ fn schema_v7_migration_and_fts5_search() {
     let lib = db
         .create_library("Movies", "movies", &["/movies".to_string()], true)
         .expect("create lib");
-    let admin = db.get_user_by_username("admin").unwrap().unwrap();
+    let admin = db.create_user("admin", "test_admin_pw", true).unwrap();
 
     let now = now_iso();
     let movies = vec![
@@ -221,7 +221,7 @@ fn scale_10k_items_search_batch_and_incremental_touch() {
     let lib = db
         .create_library("BigMovies", "movies", &["/big".to_string()], true)
         .expect("create lib");
-    let admin = db.get_user_by_username("admin").unwrap().unwrap();
+    let admin = db.create_user("admin", "test_admin_pw", true).unwrap();
     let now = now_iso();
 
     let total_items: usize = 10_000;
@@ -403,7 +403,7 @@ fn wal_read_pool_not_blocked_by_writer() {
     let lib = db
         .create_library("Test", "movies", &["/test".to_string()], true)
         .expect("create lib");
-    let admin = db.get_user_by_username("admin").unwrap().unwrap();
+    let admin = db.create_user("admin", "test_admin_pw", true).unwrap();
     let now = now_iso();
     db.upsert_media_item(&MediaItemRecord {
         id: "w1".to_string(),
@@ -522,7 +522,7 @@ fn schema_v6_to_v7_upgrade_backfills_fts5() {
             .create_library("LegacyMovies", "movies", &["/legacy".to_string()], true)
             .expect("create lib");
         lib_id = lib.id;
-        admin_id = db.get_user_by_username("admin").unwrap().unwrap().id;
+        admin_id = db.create_user("admin", "test_admin_pw", true).unwrap().id;
         let now = now_iso();
         db.upsert_media_item(&MediaItemRecord {
             id: "leg-1".to_string(),

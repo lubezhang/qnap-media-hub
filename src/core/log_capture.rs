@@ -289,6 +289,7 @@ pub fn redact_secrets(msg: &str) -> String {
     let keys = [
         "password=",
         "pw=",
+        "pairing_code=",
         "token=",
         "x-plex-token=",
         "x-emby-token=",

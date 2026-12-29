@@ -195,7 +195,7 @@ async fn security_acl_idor_traversal_ssrf_and_auth_hardening() {
     .unwrap();
 
     // 管理员 & 受限普通用户
-    let admin = db.get_user_by_username("admin").unwrap().unwrap();
+    let admin = db.create_user("admin", "test_admin_pw", true).unwrap();
     let guest = db.create_user("guest", "guest123", false).unwrap();
     db.set_user_library_permissions(&guest.id, std::slice::from_ref(&lib_pub.id))
         .unwrap();
@@ -214,7 +214,7 @@ async fn security_acl_idor_traversal_ssrf_and_auth_hardening() {
         &app,
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "username": "admin", "password": "admin123" }).to_string()))
+            .body(Body::from(json!({ "username": "admin", "password": "test_admin_pw" }).to_string()))
             .unwrap(),
     )
     .await;

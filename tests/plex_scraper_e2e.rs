@@ -443,6 +443,7 @@ async fn plex_default_scraper_full_e2e_with_mock_provider() {
     let paths = AppPaths::from_data_dir(&data_dir);
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
     let state = AppState::with_probe(
         Arc::new(AppConfig { port: 8620, ..cfg }),
@@ -460,7 +461,7 @@ async fn plex_default_scraper_full_e2e_with_mock_provider() {
             .uri("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -1228,6 +1229,7 @@ async fn movie_scan_overwrites_filename_like_nfo_title_and_heals_on_rescan() {
     let paths = AppPaths::from_data_dir(&data_dir);
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
     let state = AppState::with_probe(
         Arc::new(AppConfig { port: 8621, ..cfg }),
@@ -1245,7 +1247,7 @@ async fn movie_scan_overwrites_filename_like_nfo_title_and_heals_on_rescan() {
             .uri("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -1518,6 +1520,7 @@ async fn anime_absolute_episode_and_season_year_fallback_e2e() {
     let paths = AppPaths::from_data_dir(&data_dir);
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
     let state = AppState::with_probe(
         Arc::new(AppConfig { port: 8622, ..cfg }),
@@ -1534,7 +1537,7 @@ async fn anime_absolute_episode_and_season_year_fallback_e2e() {
             .uri("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )

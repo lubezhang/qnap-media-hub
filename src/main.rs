@@ -109,6 +109,8 @@ async fn main() {
         ProbeManager::discover(),
         log_buffer,
     );
+    let startup_pairing_code = state.pairing.take_startup_notice();
+    let pairing_file_display = state.paths.pairing_code_path.display().to_string();
 
     // 统一优雅停机信号：按序停服 -> 停后台协程 -> 关只读池 -> WAL checkpoint -> flush 日志
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -151,6 +153,30 @@ async fn main() {
         env!("CARGO_PKG_VERSION"),
         addr
     );
+
+    if let Some(code) = startup_pairing_code {
+        tracing::info!(
+            pairing_file = %pairing_file_display,
+            "检测到全新安装尚未配置管理员，已生成一次性初始化配对码文件（0600 权限）"
+        );
+        if std::path::Path::new("/sbin/log_tool").exists() {
+            let qts_msg = format!(
+                "[QnapMediaHub] 首次启动管理员初始化配对码: {code} ，请打开 Web 管理控制台输入配对码设置管理员密码（完成后自动销毁）。"
+            );
+            let _ = std::process::Command::new("/sbin/log_tool")
+                .args(["-t", "0", "-a", &qts_msg])
+                .status();
+        }
+        if !disable_stdout {
+            eprintln!(
+                "\n======================================================================\n\
+                 [QnapMediaHub] 首次启动管理员初始化配对码: {code}\n\
+                 配对码文件 (0600): {pairing_file_display}\n\
+                 请打开 http://{addr}/web 输入配对码并设置初始管理员账号与密码。\n\
+                 ======================================================================\n"
+            );
+        }
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

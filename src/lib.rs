@@ -29,7 +29,14 @@ fn sanitize_query(raw_query: Option<&str>) -> String {
             let kl = k.to_ascii_lowercase();
             if matches!(
                 kl.as_str(),
-                "api_key" | "apikey" | "token" | "x-plex-token" | "x-emby-token" | "pw" | "password"
+                "api_key"
+                    | "apikey"
+                    | "token"
+                    | "x-plex-token"
+                    | "x-emby-token"
+                    | "pw"
+                    | "password"
+                    | "pairing_code"
             ) {
                 parts.push(format!("{k}=***"));
             } else {
@@ -436,6 +443,8 @@ pub fn build_app(state: AppState) -> Router {
             get(stream::stream_subtitle_vtt),
         )
         // Admin / Web API
+        .route("/api/admin/bootstrap/status", get(admin::bootstrap_status))
+        .route("/api/admin/bootstrap/setup", post(admin::bootstrap_setup))
         .route("/api/admin/login", post(admin::login))
         .route("/api/admin/status", get(admin::status))
         .route("/api/admin/home", get(admin::home))

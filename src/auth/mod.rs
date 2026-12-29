@@ -1,4 +1,5 @@
 pub mod acl;
+pub mod pairing;
 
 use std::collections::HashMap;
 

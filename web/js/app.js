@@ -223,10 +223,36 @@
     }
   }
 
+  function setAuthPanelMode(needsSetup, serverName) {
+    if (serverName) {
+      const titleEl = $('#auth-server-name');
+      if (titleEl) titleEl.textContent = serverName;
+    }
+    $('#setup-panel')?.classList.toggle('hidden', !needsSetup);
+    $('#login-panel')?.classList.toggle('hidden', Boolean(needsSetup));
+    if (needsSetup) {
+      $('#login-error')?.classList.add('hidden');
+    } else {
+      $('#setup-error')?.classList.add('hidden');
+    }
+  }
+
+  async function syncAuthBootstrapStatus() {
+    try {
+      const res = await fetch('/api/admin/bootstrap/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      setAuthPanelMode(Boolean(data?.needs_setup), data?.server_name);
+    } catch {
+      // 网络暂不可达时保持当前面板，允许用户提交时再次探测
+    }
+  }
+
   function showLogin() {
     $('#login-view').classList.remove('hidden');
     $('#app-view').classList.add('hidden');
     disconnectWs();
+    syncAuthBootstrapStatus();
   }
 
   function showApp() {
@@ -1095,6 +1121,74 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    $('#setup-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const errEl = $('#setup-error');
+      const btn = $('#setup-submit-btn');
+      errEl.classList.add('hidden');
+      const pairingCode = $('#setup-pairing-code').value.trim();
+      const username = $('#setup-user').value.trim();
+      const password = $('#setup-pass').value;
+      const confirmPw = $('#setup-pass-confirm').value;
+
+      if (!pairingCode) {
+        errEl.textContent = '请输入首次启动生成的初始化配对码';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (!username || /\s/.test(username)) {
+        errEl.textContent = '管理员账号名不能为空且不能包含空格';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (password.length < 6) {
+        errEl.textContent = '管理员密码至少需要 6 位';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (password !== confirmPw) {
+        errEl.textContent = '两次输入的管理员密码不一致，请重新确认';
+        errEl.classList.remove('hidden');
+        return;
+      }
+
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = '正在验证配对码…';
+      try {
+        const res = await fetch('/api/admin/bootstrap/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pairing_code: pairingCode, username, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409) {
+          setAuthPanelMode(false);
+          $('#login-user').value = username || 'admin';
+          toast('管理员账号已完成初始化，请直接登录');
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || '配对初始化失败，请核对配对码后重试');
+        }
+        $('#setup-pairing-code').value = '';
+        $('#setup-pass').value = '';
+        $('#setup-pass-confirm').value = '';
+        setAuthPanelMode(false);
+        state.token = data.token;
+        state.user = data.user;
+        localStorage.setItem(TOKEN_KEY, state.token);
+        await bootSession();
+        toast('管理员密码设置成功，一次性配对码已销毁');
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    };
+
     $('#login-form').onsubmit = async (e) => {
       e.preventDefault();
       $('#login-error').classList.add('hidden');
@@ -1104,7 +1198,13 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username: $('#login-user').value.trim(), password: $('#login-pass').value }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
+        if (data && data.needs_setup) {
+          setAuthPanelMode(true);
+          $('#setup-error').textContent = data.error || '请先输入配对码完成初始管理员设置';
+          $('#setup-error').classList.remove('hidden');
+          return;
+        }
         if (!res.ok) throw new Error(data.error || '登录失败');
         state.token = data.token;
         state.user = data.user;

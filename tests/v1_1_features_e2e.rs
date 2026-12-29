@@ -47,6 +47,9 @@ async fn send_json(
 }
 
 fn disable_scrapers(db: &Database) {
+    if !db.has_admin_user().unwrap_or(false) {
+        db.create_user("admin", "test_admin_pw", true).unwrap();
+    }
     let mut s = db.get_settings().unwrap_or_default();
     s.plex_metadata_enabled = false;
     s.enable_public_fallback = false;
@@ -80,7 +83,7 @@ async fn scan_path_api_and_other_zero_write_amplification() {
         &app,
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "username": "admin", "password": "admin123" }).to_string()))
+            .body(Body::from(json!({ "username": "admin", "password": "test_admin_pw" }).to_string()))
             .unwrap(),
     )
     .await;
@@ -236,7 +239,7 @@ async fn audit_center_and_nfo_export_work_end_to_end() {
         &app,
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "username": "admin", "password": "admin123" }).to_string()))
+            .body(Body::from(json!({ "username": "admin", "password": "test_admin_pw" }).to_string()))
             .unwrap(),
     )
     .await;
@@ -336,7 +339,7 @@ async fn db_restore_and_progress_migration_work() {
         &app,
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "username": "admin", "password": "admin123" }).to_string()))
+            .body(Body::from(json!({ "username": "admin", "password": "test_admin_pw" }).to_string()))
             .unwrap(),
     )
     .await;
@@ -540,6 +543,7 @@ async fn tmdb_episode_groups_absolute_mapping_works() {
 
     let paths = AppPaths::from_data_dir(data_dir);
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let mut s = db.get_settings().unwrap_or_default();
     s.plex_metadata_enabled = false;
     s.enable_public_fallback = false;
@@ -554,7 +558,7 @@ async fn tmdb_episode_groups_absolute_mapping_works() {
         &app,
         Request::post("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "username": "admin", "password": "admin123" }).to_string()))
+            .body(Body::from(json!({ "username": "admin", "password": "test_admin_pw" }).to_string()))
             .unwrap(),
     )
     .await;

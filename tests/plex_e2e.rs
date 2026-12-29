@@ -18,6 +18,9 @@ use qnap_media_hub::db::schema::INIT_SQL;
 use qnap_media_hub::db::Database;
 
 fn disable_online_scrapers(db: &Database) {
+    if !db.has_admin_user().unwrap_or(false) {
+        db.create_user("admin", "test_admin_pw", true).unwrap();
+    }
     let mut s = db.get_settings().unwrap_or_default();
     s.plex_metadata_enabled = false;
     s.enable_public_fallback = false;
@@ -171,7 +174,7 @@ async fn plex_interop_acl_collections_probe_and_web_flow() {
         &app,
         Request::post("/api/plex/login")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "username": "admin", "password": "admin123" }).to_string()))
+            .body(Body::from(json!({ "username": "admin", "password": "test_admin_pw" }).to_string()))
             .unwrap(),
     )
     .await;

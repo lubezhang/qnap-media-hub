@@ -24,6 +24,7 @@ pub use audit::*;
 pub use files::LibraryFileScanState;
 pub use media::normalize_dedup_title;
 pub use models::*;
+pub use users::InitialAdminCreateResult;
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -279,7 +280,6 @@ impl Database {
             genres_cache: Arc::new(RwLock::new(HashMap::new())),
             library_id_cache: Arc::new(RwLock::new(None)),
         };
-        db.ensure_default_admin()?;
         Ok(db)
     }
 
@@ -589,19 +589,6 @@ impl Database {
         }
         self.invalidate_all_caches();
         Ok(pre_name)
-    }
-
-    fn ensure_default_admin(&self) -> Result<(), String> {
-        let count: i64 = {
-            let conn = self.read_lock()?;
-            conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
-                .map_err(|e| e.to_string())?
-        };
-        if count == 0 {
-            self.create_user("admin", "admin123", true)?;
-            tracing::info!("已初始化默认管理员账号 admin，请登录后尽快修改默认密码");
-        }
-        Ok(())
     }
 }
 

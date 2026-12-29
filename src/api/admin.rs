@@ -10,13 +10,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{json_error, require_user, AppState, SERVER_VERSION};
+use crate::auth::pairing::PairingVerifyError;
 use crate::auth::{self, acl};
 use crate::core::events::ServerEvent;
 use crate::core::plex_agent::PlexAgentClient;
 use crate::core::public_meta::PublicMetadataClient;
 use crate::core::scanner;
 use crate::core::tmdb::TmdbClient;
-use crate::db::{AppSettings, ItemQuery, MediaItemRecord, UserRecord};
+use crate::db::{AppSettings, InitialAdminCreateResult, ItemQuery, MediaItemRecord, UserRecord};
 
 fn user_summary(u: &UserRecord, lib_ids: Vec<String>) -> Value {
     json!({
@@ -32,6 +33,114 @@ fn enrich_items_batch(state: &AppState, user_id: &str, items: &[MediaItemRecord]
     crate::api::admin_media::enrich_items_full_batch(state, user_id, items)
 }
 
+pub async fn bootstrap_status(State(state): State<AppState>) -> Response {
+    let needs_setup = state.pairing.needs_setup(&state.db);
+    Json(json!({
+        "needs_setup": needs_setup,
+        "server_name": state.effective_server_name(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct BootstrapSetupReq {
+    pub pairing_code: String,
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn bootstrap_setup(
+    State(state): State<AppState>,
+    Json(req): Json<BootstrapSetupReq>,
+) -> Response {
+    if !state.pairing.needs_setup(&state.db) {
+        return json_error(StatusCode::CONFLICT, "管理员账号已完成初始化，请直接登录");
+    }
+    if req.pairing_code.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "请输入首次启动生成的初始化配对码");
+    }
+
+    match state.pairing.verify_code(&req.pairing_code) {
+        Ok(()) => {}
+        Err(PairingVerifyError::AlreadyCompleted) => {
+            return json_error(StatusCode::CONFLICT, "管理员账号已完成初始化，请直接登录");
+        }
+        Err(PairingVerifyError::RateLimited) => {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "配对码连续失败次数过多，请 10 分钟后重试，或重启 QnapMediaHub 服务刷新配对码",
+            );
+        }
+        Err(PairingVerifyError::InvalidCode { remaining_attempts }) => {
+            let msg = if remaining_attempts == 0 {
+                "配对码错误，尝试次数已达上限，请 10 分钟后重试或重启服务刷新配对码".to_string()
+            } else {
+                format!("配对码错误，请核对后重试（当前剩余 {remaining_attempts} 次尝试机会）")
+            };
+            return json_error(StatusCode::UNAUTHORIZED, &msg);
+        }
+    }
+
+    let uname = req.username.trim().to_string();
+    if uname.is_empty()
+        || uname.chars().count() > 64
+        || uname.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "管理员账号名需为 1–64 个字符且不能包含空格或控制字符",
+        );
+    }
+    if req.password.len() < 6 || req.password.chars().count() < 6 {
+        return json_error(StatusCode::BAD_REQUEST, "管理员密码至少需要 6 位");
+    }
+
+    let db_c = state.db.clone();
+    let uname_c = uname.clone();
+    let pw_c = req.password.clone();
+    let create_res =
+        tokio::task::spawn_blocking(move || db_c.create_initial_admin(&uname_c, &pw_c)).await;
+
+    let user = match create_res {
+        Ok(Ok(InitialAdminCreateResult::Created(u))) => u,
+        Ok(Ok(InitialAdminCreateResult::AlreadyInitialized)) => {
+            state.pairing.mark_completed();
+            return json_error(StatusCode::CONFLICT, "管理员账号已完成初始化，请直接登录");
+        }
+        Ok(Err(e)) => return json_error(StatusCode::BAD_REQUEST, &e),
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("初始化管理员任务异常: {e}"),
+            )
+        }
+    };
+
+    state.pairing.mark_completed();
+    state.login_limiter.reset(&user.username);
+    tracing::info!(
+        username = %user.username,
+        "已通过配对码完成初始管理员设置并销毁一次性配对码"
+    );
+
+    let token = match state.db.create_token_with_protocol(
+        &user.id,
+        Some("admin-web"),
+        Some("Browser"),
+        Some("QnapMediaHub-Web"),
+        "web",
+    ) {
+        Ok(t) => t,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+
+    Json(json!({
+        "token": token,
+        "user": { "id": user.id, "username": user.username, "is_admin": user.is_admin }
+    }))
+    .into_response()
+}
+
 #[derive(Deserialize)]
 pub struct AdminLoginReq {
     pub username: String,
@@ -39,6 +148,16 @@ pub struct AdminLoginReq {
 }
 
 pub async fn login(State(state): State<AppState>, Json(req): Json<AdminLoginReq>) -> Response {
+    if state.pairing.needs_setup(&state.db) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "系统尚未初始化管理员账号，请先输入配对码设置管理员密码",
+                "needs_setup": true
+            })),
+        )
+            .into_response();
+    }
     let uname = req.username.trim();
     if state.login_limiter.is_blocked(uname) {
         return json_error(

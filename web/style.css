@@ -178,6 +178,20 @@ input[type="checkbox"], input[type="radio"] {
 }
 .login-card form { display: flex; flex-direction: column; gap: 14px; margin-top: 22px; }
 .login-card .hint { margin-top: 14px; line-height: 1.5; }
+.setup-banner {
+  margin-top: 18px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(229, 160, 13, 0.08);
+  border: 1px solid rgba(229, 160, 13, 0.25);
+}
+.setup-banner p { margin: 8px 0 0; line-height: 1.5; }
+.pairing-code-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  font-weight: 600;
+}
 .brand { display: flex; align-items: center; gap: 12px; }
 .brand h1 { margin: 0; font-size: 20px; }
 .logo-mark {

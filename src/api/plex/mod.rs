@@ -42,6 +42,12 @@ pub struct PlexLoginReq {
 
 /// 本地零云端 Plex Token 登录接口。
 pub async fn plex_login(State(state): State<AppState>, Json(req): Json<PlexLoginReq>) -> Response {
+    if state.pairing.needs_setup(&state.db) {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "系统尚未初始化管理员账号，请先在 Web 管理控制台输入配对码设置管理员密码",
+        );
+    }
     let uname = req.username.trim();
     if state.login_limiter.is_blocked(uname) {
         return json_error(

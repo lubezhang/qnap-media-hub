@@ -406,6 +406,7 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
     let paths = AppPaths::from_data_dir(&data_dir);
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let db_check = Database::open(&paths.db_path).unwrap();
     let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
     let state = AppState::with_probe(
@@ -424,7 +425,7 @@ async fn plex_scraper_full_pipeline_with_mock_tmdb() {
             .uri("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )
@@ -803,6 +804,7 @@ async fn tmdb_bilingual_search_e2e() {
     let paths = AppPaths::from_data_dir(&data_dir);
     let cfg = paths.load_or_create_config().unwrap();
     let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
     let db_check = Database::open(&paths.db_path).unwrap();
     let probe = ProbeManager::new(MediaTools { ffprobe_path: None });
     let app = build_app(AppState::with_probe(
@@ -819,7 +821,7 @@ async fn tmdb_bilingual_search_e2e() {
             .uri("/api/admin/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({ "username": "admin", "password": "admin123" }).to_string(),
+                json!({ "username": "admin", "password": "test_admin_pw" }).to_string(),
             ))
             .unwrap(),
     )

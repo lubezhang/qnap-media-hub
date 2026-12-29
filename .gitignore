@@ -9,3 +9,4 @@
 .ci-out/
 .ci-qpkg/
 release-dist/
+pairing-code.txt
