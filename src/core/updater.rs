@@ -1029,6 +1029,21 @@ impl UpdaterManager {
             }
         }
 
+        let cur = current_version();
+        let rel_ver = self
+            .runtime
+            .lock()
+            .ok()
+            .and_then(|g| g.latest_release.as_ref().map(|r| r.version.clone()))
+            .ok_or_else(|| {
+                self.busy.store(false, AtomicOrdering::SeqCst);
+                "当前未发现可下载的更新包".to_string()
+            })?;
+        if compare_versions(&rel_ver, &cur) != Ordering::Greater {
+            self.busy.store(false, AtomicOrdering::SeqCst);
+            return Err(format!("当前已是最新版本（v{cur}），无需升级"));
+        }
+
         self.update_runtime(|rt| {
             rt.phase = "downloading".to_string();
             rt.message = "正在准备下载更新包...".to_string();
@@ -1087,6 +1102,20 @@ impl UpdaterManager {
             {
                 return Err("已有更新任务正在进行中，请稍候".to_string());
             }
+        }
+        let cur = current_version();
+        let rel_ver = self
+            .runtime
+            .lock()
+            .ok()
+            .and_then(|g| g.latest_release.as_ref().map(|r| r.version.clone()))
+            .ok_or_else(|| {
+                self.busy.store(false, AtomicOrdering::SeqCst);
+                "当前未发现可下载的更新包".to_string()
+            })?;
+        if compare_versions(&rel_ver, &cur) != Ordering::Greater {
+            self.busy.store(false, AtomicOrdering::SeqCst);
+            return Err(format!("当前已是最新版本（v{cur}），无需升级"));
         }
         self.run_update_inner(db, paths, events, download_only).await
     }

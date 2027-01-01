@@ -1994,6 +1994,7 @@ pub async fn updater_install(
         .await
     {
         Ok(snap) => (StatusCode::ACCEPTED, Json(snap)).into_response(),
+        Err(e) if e.contains("无需升级") => json_error(StatusCode::BAD_REQUEST, &e),
         Err(e) => json_error(StatusCode::CONFLICT, &e),
     }
 }

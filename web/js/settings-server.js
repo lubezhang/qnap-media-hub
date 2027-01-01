@@ -615,9 +615,11 @@
             </div>
             <div class="inline-controls">
               <button type="button" class="btn small" id="btn-upd-check" ${isBusy || isInstalling ? 'disabled' : ''}>立即检查更新</button>
-              <button type="button" class="btn small primary" id="btn-upd-install" ${!rel || isBusy || isInstalling ? 'disabled' : ''}>
-                ${data.qts && data.qts.is_qts ? '一键下载并安装' : '下载并校验更新包'}
-              </button>
+              ${rel && data.update_available ? `
+                <button type="button" class="btn small primary" id="btn-upd-install" ${isBusy || isInstalling ? 'disabled' : ''}>
+                  ${data.qts && data.qts.is_qts ? '一键下载并安装' : '下载并校验更新包'}
+                </button>
+              ` : ''}
               ${hasFile ? `<button type="button" class="btn small" id="btn-upd-download">下载 .qpkg 文件</button>` : ''}
               <button type="button" class="btn small" id="btn-upd-log">${logOpen ? '收起执行日志' : '查看执行日志'}</button>
             </div>

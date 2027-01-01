@@ -801,3 +801,58 @@ async fn updater_downloads_through_mirror_prefix_with_sha256_verification() {
     mock_task.abort();
     mirror_task.abort();
 }
+
+#[tokio::test]
+async fn updater_rejects_install_when_already_on_latest_version() {
+    let cur = qnap_media_hub::core::updater::current_version();
+    let asset_name = format!("QnapMediaHub_{cur}_arm_64.qpkg");
+    let (qpkg_bytes, real_sha) = build_mock_qpkg(4096);
+    let sha_text = format!("{real_sha}  {asset_name}\n");
+    let (mock_base, mock_task) =
+        start_mock_github(&asset_name, qpkg_bytes.clone(), sha_text, qpkg_bytes.len() as u64).await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
+    let state = AppState::new(
+        Arc::new(AppConfig { port: 8620, ..cfg }),
+        Arc::new(paths.clone()),
+        db,
+    );
+    state.updater.set_api_base_override(Some(mock_base));
+    let app = build_app(state);
+    let admin_tok = login_admin(&app).await;
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/check")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let st: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    assert_eq!(st["update_available"], false);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/install")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(json!({ "download_only": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body_txt = String::from_utf8_lossy(&body_util::collect(resp.into_body()).await).to_string();
+    assert!(body_txt.contains("无需升级"), "expected no-upgrade rejection, got: {body_txt}");
+
+    mock_task.abort();
+}
