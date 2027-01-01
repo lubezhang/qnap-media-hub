@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -1763,17 +1763,7 @@ pub async fn test_agent(
         };
     }
 
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
-    if !settings.http_proxy.trim().is_empty() {
-        if let Ok(p) = reqwest::Proxy::all(settings.http_proxy.trim()) {
-            builder = builder.proxy(p);
-        }
-    }
-    let Ok(client) = builder.build() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "无法初始化 HTTP 客户端");
-    };
-
-    let (provider, test_url) = if target == "tmdb"
+    let (provider, test_url, allowed_bases): (&str, String, Vec<&str>) = if target == "tmdb"
         || (target.is_empty() && !settings.tmdb_api_key.trim().is_empty())
     {
         if settings.tmdb_api_key.trim().is_empty() {
@@ -1784,23 +1774,45 @@ pub async fn test_agent(
             }))
             .into_response();
         }
+        let base = settings.tmdb_api_base.trim().trim_end_matches('/');
         (
             "tmdb",
             format!(
-                "{}/configuration?api_key={}",
-                settings.tmdb_api_base.trim().trim_end_matches('/'),
+                "{base}/configuration?api_key={}",
                 urlencoding::encode(settings.tmdb_api_key.trim())
             ),
+            vec![base],
         )
     } else {
         (
             "public_meta",
             "https://api.tvmaze.com/search/shows?q=dune".to_string(),
+            vec![],
         )
     };
 
+    let has_proxy = !settings.http_proxy.trim().is_empty();
+    let client = match crate::core::net_guard::build_safe_http_client(
+        8,
+        settings.http_proxy.trim(),
+        None,
+        &allowed_bases,
+    ) {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+    };
+
     let started = Instant::now();
-    match client.get(&test_url).send().await {
+    match crate::core::net_guard::send_get_with_safe_redirects(
+        &client,
+        &test_url,
+        HeaderMap::new(),
+        3,
+        &allowed_bases,
+        has_proxy,
+    )
+    .await
+    {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let ms = started.elapsed().as_millis();
@@ -1818,7 +1830,7 @@ pub async fn test_agent(
             .into_response()
         }
         Err(e) => {
-            let safe_err = crate::core::log_capture::redact_secrets(&e.to_string());
+            let safe_err = crate::core::log_capture::redact_secrets(&e);
             Json(json!({
                 "ok": false,
                 "provider": provider,
@@ -1851,27 +1863,33 @@ pub async fn test_remote(
 
     let public_check = if !settings.public_url.trim().is_empty() {
         let target = format!("{}/healthz", settings.public_url.trim().trim_end_matches('/'));
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
-            .build()
-            .ok();
-        if let Some(c) = client {
-            let started = Instant::now();
-            match c.get(&target).send().await {
-                Ok(r) => json!({
-                    "reachable": r.status().is_success(),
-                    "status": r.status().as_u16(),
-                    "latency_ms": started.elapsed().as_millis(),
-                    "url": target
-                }),
-                Err(e) => json!({
-                    "reachable": false,
-                    "error": e.to_string(),
-                    "url": target
-                }),
+        match crate::core::net_guard::build_safe_http_client(6, "", None, &[]) {
+            Ok(c) => {
+                let started = Instant::now();
+                match crate::core::net_guard::send_get_with_safe_redirects(
+                    &c,
+                    &target,
+                    HeaderMap::new(),
+                    3,
+                    &[],
+                    false,
+                )
+                .await
+                {
+                    Ok(r) => json!({
+                        "reachable": r.status().is_success(),
+                        "status": r.status().as_u16(),
+                        "latency_ms": started.elapsed().as_millis(),
+                        "url": target
+                    }),
+                    Err(e) => json!({
+                        "reachable": false,
+                        "error": crate::core::log_capture::redact_secrets(&e),
+                        "url": target
+                    }),
+                }
             }
-        } else {
-            json!({ "reachable": false, "error": "客户端初始化失败" })
+            Err(e) => json!({ "reachable": false, "error": e }),
         }
     } else {
         json!({ "configured": false })
@@ -1980,17 +1998,84 @@ pub async fn updater_install(
     }
 }
 
-pub async fn updater_download(
+#[derive(Deserialize)]
+pub struct DownloadTicketRequest {
+    pub kind: String,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+}
+
+/// 签发短期（60s）、单资源作用域限定的流式下载票据，避免前端大文件 `fetch().blob()` OOM 或暴露会话 Token。
+pub async fn issue_download_ticket(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<DownloadTicketRequest>,
 ) -> Response {
     let user = match require_user(&state, &headers, &query) {
         Ok(u) => u,
         Err(r) => return r,
     };
-    if let Err(r) = acl::require_admin(&user) {
-        return r;
+    let scope = match req.kind.trim() {
+        "media_file" => {
+            let item_id = req.item_id.as_deref().unwrap_or("").trim();
+            let file_id = req.file_id.as_deref().unwrap_or("").trim();
+            if item_id.is_empty() || file_id.is_empty() {
+                return json_error(StatusCode::BAD_REQUEST, "缺少 item_id 或 file_id");
+            }
+            if !acl::can_access_item(&state.db, &user, item_id).unwrap_or(false) {
+                return json_error(StatusCode::FORBIDDEN, "无权下载该媒体文件");
+            }
+            let Some(file) = state.db.get_media_file_by_id(file_id).ok().flatten() else {
+                return json_error(StatusCode::NOT_FOUND, "媒体文件不存在");
+            };
+            if file.item_id != item_id {
+                return json_error(StatusCode::BAD_REQUEST, "文件不属于该条目");
+            }
+            format!("media_file:{item_id}:{file_id}")
+        }
+        "updater_package" => {
+            if let Err(r) = acl::require_admin(&user) {
+                return r;
+            }
+            if state.updater.get_downloaded_package_path(&state.paths).is_none() {
+                return json_error(StatusCode::NOT_FOUND, "暂无已校验完成的可下载更新包");
+            }
+            "updater_package".to_string()
+        }
+        _ => return json_error(StatusCode::BAD_REQUEST, "不支持的下载票据类型"),
+    };
+    let ticket = state.download_tickets.issue(scope);
+    Json(json!({
+        "ticket": ticket,
+        "expires_in": 60
+    }))
+    .into_response()
+}
+
+pub async fn updater_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let ticket_ok = if let Some(ticket) = query.get("ticket").filter(|s| !s.trim().is_empty()) {
+        if !state.download_tickets.consume(ticket, "updater_package") {
+            return json_error(StatusCode::UNAUTHORIZED, "下载票据无效或已过期，请重新点击下载");
+        }
+        true
+    } else {
+        false
+    };
+    if !ticket_ok {
+        let user = match require_user(&state, &headers, &query) {
+            Ok(u) => u,
+            Err(r) => return r,
+        };
+        if let Err(r) = acl::require_admin(&user) {
+            return r;
+        }
     }
     let Some((full_path, filename)) = state.updater.get_downloaded_package_path(&state.paths) else {
         return json_error(StatusCode::NOT_FOUND, "暂无已校验完成的可下载更新包");
@@ -2061,11 +2146,48 @@ pub async fn updater_upload(
         Err(e) => return json_error(StatusCode::CONFLICT, &e),
     };
 
+    // Cancel-safety 守卫：客户端中途断连导致 Future 被 Drop 时自动清理 .part 并释放 updater.busy 锁
+    struct ManualUploadGuard {
+        updater: crate::core::updater::UpdaterManager,
+        paths: std::sync::Arc<crate::config::AppPaths>,
+        part_path: std::path::PathBuf,
+        armed: bool,
+    }
+    impl ManualUploadGuard {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+        fn abort_with(&mut self, msg: &str) {
+            if self.armed {
+                self.armed = false;
+                self.updater
+                    .abort_manual_upload(&self.paths, &self.part_path, msg);
+            }
+        }
+    }
+    impl Drop for ManualUploadGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.updater.abort_manual_upload(
+                    &self.paths,
+                    &self.part_path,
+                    "客户端连接中断，已自动取消上传并释放更新锁",
+                );
+            }
+        }
+    }
+    let mut upload_guard = ManualUploadGuard {
+        updater: state.updater.clone(),
+        paths: state.paths.clone(),
+        part_path: part_path.clone(),
+        armed: true,
+    };
+
     let mut out_file = match tokio::fs::File::create(&part_path).await {
         Ok(f) => f,
         Err(e) => {
             let msg = format!("创建临时更新文件失败: {e}");
-            state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+            upload_guard.abort_with(&msg);
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg);
         }
     };
@@ -2078,7 +2200,7 @@ pub async fn updater_upload(
             Err(e) => {
                 drop(out_file);
                 let msg = format!("接收上传更新包流失败: {e}");
-                state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+                upload_guard.abort_with(&msg);
                 return json_error(StatusCode::BAD_REQUEST, &msg);
             }
         };
@@ -2089,30 +2211,32 @@ pub async fn updater_upload(
                 "更新包体积超过上限（最大 {} MB）",
                 crate::core::updater::MAX_UPLOAD_QPKG_BYTES / (1024 * 1024)
             );
-            state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+            upload_guard.abort_with(&msg);
             return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
         }
         if let Err(e) = out_file.write_all(&chunk).await {
             drop(out_file);
             let msg = format!("写入临时更新包失败: {e}");
-            state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+            upload_guard.abort_with(&msg);
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg);
         }
     }
     if let Err(e) = out_file.flush().await {
         drop(out_file);
         let msg = format!("刷新临时更新包失败: {e}");
-        state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+        upload_guard.abort_with(&msg);
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg);
     }
     drop(out_file);
 
     if total_written == 0 {
         let msg = "上传的更新包为空文件".to_string();
-        state.updater.abort_manual_upload(&state.paths, &part_path, &msg);
+        upload_guard.abort_with(&msg);
         return json_error(StatusCode::BAD_REQUEST, &msg);
     }
 
+    // finalize_manual_upload 接管 busy 锁生命周期（自带 BusyReset Drop 守卫）
+    upload_guard.disarm();
     match state.updater.finalize_manual_upload(
         &state.db,
         &state.paths,
@@ -2327,6 +2451,15 @@ pub async fn maintenance_restore_db(
     {
         return json_error(StatusCode::BAD_REQUEST, "无效的备份文件名");
     }
+    let _scan_guard = match crate::core::scanner::try_reserve_all_scan(&state.paths) {
+        Ok(g) => g,
+        Err(_) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "当前有媒体库正在扫描，请先等待或停止扫描后再执行数据库还原",
+            )
+        }
+    };
     let backup_dir = state
         .paths
         .db_path
@@ -2344,6 +2477,7 @@ pub async fn maintenance_restore_db(
     .unwrap_or_else(|e| Err(format!("数据库还原任务异常: {e}")));
     match res {
         Ok(pre_name) => {
+            let _ = state.watcher.reload(&state.db);
             state.events.emit_alert(
                 &state.db,
                 "warning",
@@ -2421,6 +2555,15 @@ pub async fn maintenance_restore_db_upload(
     }
     drop(file);
 
+    let _scan_guard = match crate::core::scanner::try_reserve_all_scan(&state.paths) {
+        Ok(g) => g,
+        Err(_) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "当前有媒体库正在扫描，请先等待或停止扫描后再执行数据库还原",
+            )
+        }
+    };
     let backup_dir = state
         .paths
         .db_path
@@ -2435,6 +2578,7 @@ pub async fn maintenance_restore_db_upload(
         .unwrap_or_else(|e| Err(format!("数据库还原任务异常: {e}")));
     match res {
         Ok(pre_name) => {
+            let _ = state.watcher.reload(&state.db);
             state.events.emit_alert(
                 &state.db,
                 "warning",

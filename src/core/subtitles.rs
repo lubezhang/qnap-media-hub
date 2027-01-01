@@ -371,15 +371,21 @@ fn infer_ext_from_str(raw: &str) -> Option<String> {
 }
 
 fn build_http_client(settings: &AppSettings, timeout_secs: u64) -> Result<Client, String> {
-    let mut builder = Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent(BROWSER_UA);
-    if !settings.http_proxy.trim().is_empty() {
-        if let Ok(p) = reqwest::Proxy::all(settings.http_proxy.trim()) {
-            builder = builder.proxy(p);
-        }
-    }
-    builder.build().map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+    crate::core::net_guard::build_http_client(
+        timeout_secs,
+        settings.http_proxy.trim(),
+        reqwest::redirect::Policy::limited(5),
+        Some(BROWSER_UA),
+    )
+}
+
+fn build_safe_download_client(settings: &AppSettings, timeout_secs: u64) -> Result<Client, String> {
+    crate::core::net_guard::build_safe_http_client(
+        timeout_secs,
+        settings.http_proxy.trim(),
+        Some(BROWSER_UA),
+        &[],
+    )
 }
 
 // ---------- Multi-Provider Concurrent Search ----------
@@ -654,18 +660,24 @@ pub async fn download_cached_subtitle(
         }
     };
 
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("无效的字幕下载协议".to_string());
-    }
-
-    let mut req = client.get(&url);
+    let dl_client = build_safe_download_client(settings, 20)?;
+    let has_proxy = !settings.http_proxy.trim().is_empty();
+    let mut dl_headers = reqwest::header::HeaderMap::new();
     if let Some(ref r) = referer {
-        req = req.header("Referer", r);
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(r) {
+            dl_headers.insert(reqwest::header::REFERER, v);
+        }
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("下载字幕失败: {e}"))?;
+    let resp = crate::core::net_guard::send_get_with_safe_redirects(
+        &dl_client,
+        &url,
+        dl_headers,
+        5,
+        &[],
+        has_proxy,
+    )
+    .await
+    .map_err(|e| format!("下载字幕失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("下载字幕失败: HTTP {}", resp.status().as_u16()));
     }
@@ -1710,7 +1722,20 @@ pub async fn search_assrt_season_pack(
         if !filename_hint.ends_with(".zip") && !url_lower.ends_with(".zip") {
             continue;
         }
-        let Ok(zr) = client.get(dl_url).send().await else {
+        let Ok(dl_client) = build_safe_download_client(settings, 20) else {
+            continue;
+        };
+        let has_proxy = !settings.http_proxy.trim().is_empty();
+        let Ok(zr) = crate::core::net_guard::send_get_with_safe_redirects(
+            &dl_client,
+            dl_url,
+            reqwest::header::HeaderMap::new(),
+            5,
+            &[],
+            has_proxy,
+        )
+        .await
+        else {
             continue;
         };
         if !zr.status().is_success() {

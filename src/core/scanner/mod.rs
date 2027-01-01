@@ -1373,17 +1373,60 @@ pub async fn scan_library_dirs_with_probe(
     let mut existing_in_dirs: Vec<String> = Vec::new();
 
     let settings = db.get_settings().unwrap_or_default();
-    let lib_roots: Vec<PathBuf> = lib
+    // 保留配置原始路径与规范化路径映射：用 canonicalize 做越权边界校验，再映射回配置前缀，
+    // 避免 QNAP /share/<Share> -> /share/CACHEDEV1_DATA/<Share> 软链导致局部扫描与全库扫描路径不一致。
+    let resolve_with_ancestor = |p: &Path| -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = p.to_path_buf();
+        while let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+            if !cur.pop() {
+                break;
+            }
+            if let Ok(mut base) = std::fs::canonicalize(&cur) {
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return base;
+            }
+        }
+        p.to_path_buf()
+    };
+    let lib_roots: Vec<(PathBuf, PathBuf)> = lib
         .paths
         .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok().or_else(|| Some(PathBuf::from(p))))
+        .map(|p| {
+            let orig = PathBuf::from(p);
+            let canon = std::fs::canonicalize(&orig).unwrap_or_else(|_| orig.clone());
+            (orig, canon)
+        })
         .collect();
     let valid_dirs: Vec<(PathBuf, PathBuf)> = target_dirs
         .iter()
         .filter_map(|d| {
-            let canon = std::fs::canonicalize(d).ok().unwrap_or_else(|| d.clone());
-            let root = lib_roots.iter().find(|r| canon.starts_with(r))?.clone();
-            Some((root, canon))
+            let canon = resolve_with_ancestor(d);
+            let (orig_root, canon_root) = lib_roots
+                .iter()
+                .find(|(orig, cr)| canon.starts_with(cr) || d.starts_with(orig))?;
+            let mapped_dir = if let Ok(rel) = canon.strip_prefix(canon_root) {
+                if rel.as_os_str().is_empty() {
+                    orig_root.clone()
+                } else {
+                    orig_root.join(rel)
+                }
+            } else if let Ok(rel) = d.strip_prefix(orig_root) {
+                if rel.as_os_str().is_empty() {
+                    orig_root.clone()
+                } else {
+                    orig_root.join(rel)
+                }
+            } else {
+                return None;
+            };
+            Some((orig_root.clone(), mapped_dir))
         })
         .collect();
 
@@ -1433,9 +1476,11 @@ pub async fn scan_library_dirs_with_probe(
         }
         let walk_dir = dir.clone();
         let walk_root = root.clone();
+        let lib_type = lib.collection_type.clone();
         let custom_pats = custom_ignores.clone();
         let found = tokio::task::spawn_blocking(move || {
             let root_ignore = PlexIgnoreRules::load_for_dir(&walk_root, &walk_root);
+            let mut walk_ignore_cache: HashMap<PathBuf, PlexIgnoreRules> = HashMap::new();
             let match_custom = |p: &Path| -> bool {
                 if custom_pats.is_empty() {
                     return false;
@@ -1468,10 +1513,31 @@ pub async fn scan_library_dirs_with_probe(
                 })
                 .filter_map(Result::ok)
                 .filter(|e| {
-                    e.file_type().is_file()
-                        && !root_ignore.is_file_ignored(e.path())
-                        && !match_custom(e.path())
-                        && parser::is_video_file(e.path())
+                    if !e.file_type().is_file()
+                        || match_custom(e.path())
+                        || !parser::is_video_file(e.path())
+                    {
+                        return false;
+                    }
+                    let fdir = e.path().parent().unwrap_or(&walk_root);
+                    let rules = walk_ignore_cache
+                        .entry(fdir.to_path_buf())
+                        .or_insert_with(|| PlexIgnoreRules::load_for_dir(&walk_root, fdir));
+                    if rules.is_file_ignored(e.path()) {
+                        return false;
+                    }
+                    if lib_type != "tvshows" && lib_type != "other" {
+                        let fname = e
+                            .path()
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if parser::looks_like_episode_filename(fname) {
+                            tracing::debug!(file = %e.path().display(), "局部扫描电影库跳过疑似剧集文件");
+                            return false;
+                        }
+                    }
+                    true
                 })
                 .map(|e| e.into_path())
                 .collect();
@@ -1574,6 +1640,7 @@ pub async fn scan_library_dirs_with_probe(
                         st,
                     );
                     if !needs_episode_reparse {
+                        let _ = db.touch_media_file_seen(&p_str, &now_iso());
                         processed += 1;
                         matched += 1;
                         continue;
@@ -1657,6 +1724,10 @@ pub async fn scan_library_dirs_with_probe(
                 tracing::warn!(file = %file_path.display(), error = %e, "局部扫描处理文件失败");
             }
         }
+    }
+
+    if !seen_in_dirs.is_empty() {
+        let _ = db.restore_trashed_items_in_library(&lib.id, &seen_in_dirs);
     }
 
     let stale_paths: Vec<String> = existing_in_dirs
@@ -1779,5 +1850,76 @@ pub(super) async fn build_streams_with_optional_probe(
         None,
         streams,
     )
+}
+
+#[cfg(all(test, unix))]
+mod symlink_scan_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn partial_scan_maps_canonical_symlink_back_to_library_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let real_movies = tmp.path().join("CACHEDEV1_DATA").join("Movies");
+        let film_dir = real_movies.join("Blade.Runner.2017");
+        fs::create_dir_all(&film_dir).unwrap();
+        let real_file = film_dir.join("Blade.Runner.2049.2017.mkv");
+        fs::write(&real_file, b"FAKE_MOVIE_BYTES").unwrap();
+
+        let share_movies = tmp.path().join("share_Movies");
+        symlink(&real_movies, &share_movies).unwrap();
+
+        let paths = AppPaths::from_data_dir(&data_dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open(&paths.db_path).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.plex_metadata_enabled = false;
+        settings.enable_public_fallback = false;
+        settings.enable_ffprobe = false;
+        settings.auto_empty_trash = false;
+        db.save_settings(&settings).unwrap();
+
+        let lib = db
+            .create_library(
+                "电影",
+                "movies",
+                &[share_movies.to_string_lossy().to_string()],
+                false,
+            )
+            .unwrap();
+
+        // 1. 全库扫描按配置软链前缀入库
+        let job1 = scan_library_with_probe(&db, &paths, &lib.id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(job1.status, "completed");
+        let states1 = db.list_library_file_scan_states(&lib.id).unwrap();
+        assert_eq!(states1.len(), 1);
+        let expected_path = share_movies
+            .join("Blade.Runner.2017")
+            .join("Blade.Runner.2049.2017.mkv")
+            .to_string_lossy()
+            .to_string();
+        assert!(states1.contains_key(&expected_path));
+
+        // 2. 模拟 Watcher 传入 canonicalize 后的真实物理目录路径执行局部扫描：不得重复入库
+        let job2 = scan_library_dirs_with_probe(&db, &paths, &lib.id, &[film_dir.clone()], None, None)
+            .await
+            .unwrap();
+        assert_eq!(job2.status, "completed");
+        let states2 = db.list_library_file_scan_states(&lib.id).unwrap();
+        assert_eq!(states2.len(), 1, "软链局部扫描不得产生重复 media_files");
+        assert!(states2.contains_key(&expected_path));
+
+        // 3. 删除物理文件后再次以规范路径触发局部扫描：须正确识别并移入回收站
+        fs::remove_file(&real_file).unwrap();
+        let job3 = scan_library_dirs_with_probe(&db, &paths, &lib.id, &[film_dir], None, None)
+            .await
+            .unwrap();
+        assert_eq!(job3.status, "completed");
+        let trashed_cnt = db.count_trashed_items(Some(&lib.id)).unwrap();
+        assert_eq!(trashed_cnt, 1, "软链目录下删除文件后局部扫描须正确标为回收站");
+    }
 }
 

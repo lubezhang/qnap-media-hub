@@ -90,6 +90,68 @@ impl LoginRateLimiter {
     }
 }
 
+struct DownloadTicket {
+    scope: String,
+    expires_at: Instant,
+    remaining_uses: u8,
+}
+
+/// 短期作用域限定下载票据池：用于浏览器原生流式下载大视频与更新包，
+/// 避免前端 `res.blob()` 造成 OOM，同时避免在 URL 中暴露长期会话 Token。
+#[derive(Clone, Default)]
+pub struct DownloadTicketStore {
+    inner: Arc<Mutex<HashMap<String, DownloadTicket>>>,
+}
+
+impl DownloadTicketStore {
+    const TTL: Duration = Duration::from_secs(60);
+    const MAX_USES: u8 = 4;
+
+    pub fn issue(&self, scope: String) -> String {
+        let token = auth::generate_token();
+        let now = Instant::now();
+        if let Ok(mut map) = self.inner.lock() {
+            if map.len() >= 256 {
+                map.retain(|_, v| v.expires_at > now && v.remaining_uses > 0);
+            }
+            map.insert(
+                token.clone(),
+                DownloadTicket {
+                    scope,
+                    expires_at: now + Self::TTL,
+                    remaining_uses: Self::MAX_USES,
+                },
+            );
+        }
+        token
+    }
+
+    pub fn consume(&self, ticket: &str, expected_scope: &str) -> bool {
+        let trimmed = ticket.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let Ok(mut map) = self.inner.lock() else {
+            return false;
+        };
+        let Some(entry) = map.get_mut(trimmed) else {
+            return false;
+        };
+        if entry.expires_at <= now || entry.remaining_uses == 0 || entry.scope != expected_scope {
+            if entry.expires_at <= now || entry.remaining_uses == 0 {
+                map.remove(trimmed);
+            }
+            return false;
+        }
+        entry.remaining_uses = entry.remaining_uses.saturating_sub(1);
+        if entry.remaining_uses == 0 {
+            map.remove(trimmed);
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
@@ -106,6 +168,7 @@ pub struct AppState {
     pub subtitle_pack_cache: SubtitlePackCache,
     pub updater: UpdaterManager,
     pub login_limiter: LoginRateLimiter,
+    pub download_tickets: DownloadTicketStore,
     pub pairing: PairingManager,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
@@ -148,6 +211,7 @@ impl AppState {
             subtitle_pack_cache: SubtitlePackCache::new(),
             updater: UpdaterManager::new(),
             login_limiter: LoginRateLimiter::default(),
+            download_tickets: DownloadTicketStore::default(),
             pairing,
             started_at: chrono::Utc::now(),
         }

@@ -462,4 +462,141 @@ async fn security_acl_idor_traversal_ssrf_and_auth_hardening() {
 
     // 11. 损坏 ZIP 解析明确报错
     assert!(parse_zip_entries_from_bytes(b"NOT_A_ZIP_ARCHIVE").is_err());
+
+    // 12. Pass-the-Hash 防护：直接将库内存储的 sha256:... 哈希作为 Token 提交必须返回 401
+    let stored_hash: String = {
+        let conn = rusqlite::Connection::open(db.db_path()).unwrap();
+        conn.query_row(
+            "SELECT token FROM access_tokens WHERE token LIKE 'sha256:%' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(stored_hash.starts_with("sha256:"));
+    let (st, _) = send_json(
+        &app,
+        Request::get("/api/admin/account")
+            .header("x-emby-token", &stored_hash)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 13. 短期下载票据：免长期 Token 流式下载原片、防跨资源重放与权限隔离
+    let (st, ticket_res) = send_json(
+        &app,
+        Request::post("/api/admin/download-ticket")
+            .header("x-emby-token", &guest_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "kind": "media_file",
+                    "item_id": "item-pub",
+                    "file_id": "file-pub"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket = ticket_res["ticket"].as_str().unwrap().to_string();
+    assert!(!ticket.is_empty());
+
+    // 仅凭票据（不带 X-Emby-Token）即可下载该文件
+    let (st, _, body) = send_bytes(
+        &app,
+        Request::get(format!(
+            "/api/admin/media/item-pub/files/file-pub/download?ticket={ticket}"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&body, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+
+    // 跨条目/跨端点复用票据必须返回 401
+    let (st, _) = send_json(
+        &app,
+        Request::get(format!(
+            "/api/admin/media/item-sec/files/file-sec/download?ticket={ticket}"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = send_json(
+        &app,
+        Request::get(format!("/api/admin/updater/download?ticket={ticket}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 普通用户申请无权访问的私密库文件或管理员更新包票据必须 403
+    let (st, _) = send_json(
+        &app,
+        Request::post("/api/admin/download-ticket")
+            .header("x-emby-token", &guest_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "kind": "media_file",
+                    "item_id": "item-sec",
+                    "file_id": "file-sec"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Request::post("/api/admin/download-ticket")
+            .header("x-emby-token", &guest_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "kind": "updater_package" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 14. save_settings 拒绝非法 URL 协议，且 test_remote 拦截内网回环 SSRF
+    let mut bad_settings = db.get_settings().unwrap();
+    bad_settings.public_url = "file:///etc/passwd".to_string();
+    let (st, _) = send_json(
+        &app,
+        Request::put("/api/admin/settings")
+            .header("x-emby-token", &admin_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&bad_settings).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let mut local_settings = db.get_settings().unwrap();
+    local_settings.public_url = "http://127.0.0.1:80".to_string();
+    db.save_settings(&local_settings).unwrap();
+    let (st, remote_res) = send_json(
+        &app,
+        Request::post("/api/admin/network/test-remote")
+            .header("x-emby-token", &admin_token)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(remote_res["public_check"]["reachable"], false);
+    assert!(remote_res["public_check"]["error"]
+        .as_str()
+        .is_some_and(|e| e.contains("禁止访问私网/回环地址")));
 }

@@ -217,7 +217,10 @@ impl Database {
         let changed = if let Some(raw) = keep_raw_token.filter(|s| !s.is_empty()) {
             let hashed = Self::hash_token(raw);
             conn.execute(
-                "DELETE FROM access_tokens WHERE user_id = ?1 AND token != ?2 AND token != ?3",
+                "DELETE FROM access_tokens
+                 WHERE user_id = ?1
+                   AND token != ?3
+                   AND NOT (token NOT LIKE 'sha256:%' AND token = ?2)",
                 params![user_id, raw, hashed],
             )
             .map_err(|e| e.to_string())?
@@ -337,7 +340,7 @@ impl Database {
                 "SELECT u.id, u.username, u.password_hash, u.is_admin, u.created_at
                  FROM access_tokens t
                  JOIN users u ON u.id = t.user_id
-                 WHERE t.token = ?1 OR t.token = ?2",
+                 WHERE t.token = ?1 OR (t.token NOT LIKE 'sha256:%' AND t.token = ?2)",
                 params![hashed, token],
                 row_to_user,
             )
@@ -368,7 +371,8 @@ impl Database {
             if should_touch {
                 if let Ok(conn) = self.write_conn.try_lock() {
                     let _ = conn.execute(
-                        "UPDATE access_tokens SET last_used_at = ?1 WHERE token = ?2 OR token = ?3",
+                        "UPDATE access_tokens SET last_used_at = ?1
+                         WHERE token = ?2 OR (token NOT LIKE 'sha256:%' AND token = ?3)",
                         params![now_iso(), hashed, token],
                     );
                 }

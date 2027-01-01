@@ -2953,12 +2953,23 @@ pub async fn download_media_file(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let user = match require_user(&state, &headers, &query) {
-        Ok(u) => u,
-        Err(r) => return r,
+    let ticket_ok = if let Some(ticket) = query.get("ticket").filter(|s| !s.trim().is_empty()) {
+        let scope = format!("media_file:{id}:{file_id}");
+        if !state.download_tickets.consume(ticket, &scope) {
+            return json_error(StatusCode::UNAUTHORIZED, "下载票据无效或已过期，请重新点击下载");
+        }
+        true
+    } else {
+        false
     };
-    if !acl::can_access_item(&state.db, &user, &id).unwrap_or(false) {
-        return json_error(StatusCode::FORBIDDEN, "无权下载该媒体文件");
+    if !ticket_ok {
+        let user = match require_user(&state, &headers, &query) {
+            Ok(u) => u,
+            Err(r) => return r,
+        };
+        if !acl::can_access_item(&state.db, &user, &id).unwrap_or(false) {
+            return json_error(StatusCode::FORBIDDEN, "无权下载该媒体文件");
+        }
     }
     let Some(file) = state.db.get_media_file_by_id(&file_id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "媒体文件不存在");

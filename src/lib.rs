@@ -752,6 +752,7 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route("/api/admin/network/test-agent", post(admin_ext::test_agent))
         .route("/api/admin/network/test-remote", post(admin_ext::test_remote))
+        .route("/api/admin/download-ticket", post(admin_ext::issue_download_ticket))
         // GitHub 自动更新
         .route("/api/admin/updater/status", get(admin_ext::updater_status))
         .route("/api/admin/updater/check", post(admin_ext::updater_check))

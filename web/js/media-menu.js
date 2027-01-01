@@ -266,16 +266,19 @@
 
   async function downloadPrimaryFile(itemId, fileId = null) {
     try {
-      let fid = fileId;
-      if (!fid) {
-        const d = await fetchDetail(itemId);
-        fid = d.files?.[0]?.id;
-      }
+      const d = await fetchDetail(itemId);
+      const targetFile = fileId
+        ? d.files?.find((f) => f.id === fileId)
+        : d.files?.[0];
+      const fid = targetFile?.id || fileId;
       if (!fid) return toast('无关联媒体文件', false);
       const url = `/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(fid)}/download`;
-      const fname = forcedFile?.path?.split('/').pop() || 'media-file';
-      await window.QI.downloadFile(url, fname);
-      window.open(url, '_blank');
+      const fname = targetFile?.path?.split(/[\\/]/).pop() || 'media-file';
+      await window.QI.streamDownload(
+        url,
+        { kind: 'media_file', item_id: itemId, file_id: fid },
+        fname
+      );
     } catch (e) { toast(e.message, false); }
   }
 
@@ -1628,7 +1631,11 @@
       b.onclick = () => {
         const fid = b.dataset.infoDl;
         const fname = b.dataset.infoName || 'media-file';
-        window.QI.downloadFile(`/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(fid)}/download`, fname).catch((e) => toast(e.message, false));
+        window.QI.streamDownload(
+          `/api/admin/media/${encodeURIComponent(itemId)}/files/${encodeURIComponent(fid)}/download`,
+          { kind: 'media_file', item_id: itemId, file_id: fid },
+          fname
+        ).catch((e) => toast(e.message, false));
       };
     });
     body.querySelectorAll('[data-del-ver]').forEach((b) => {

@@ -151,6 +151,8 @@ fn episode_group_type_label(t: i32) -> &'static str {
 
 pub struct TmdbClient {
     http: Client,
+    image_http: Client,
+    has_proxy: bool,
     api_base: String,
     api_key: String,
     image_base: String,
@@ -300,15 +302,25 @@ impl TmdbClient {
         let api_base = s.tmdb_api_base.trim().trim_end_matches('/').to_string();
         let image_base = s.tmdb_image_base.trim().trim_end_matches('/').to_string();
 
+        let proxy = s.http_proxy.trim();
         let http = crate::core::net_guard::build_http_client(
             15,
-            s.http_proxy.trim(),
+            proxy,
             reqwest::redirect::Policy::limited(5),
             None,
         )
         .ok()?;
+        let image_http = crate::core::net_guard::build_safe_http_client(
+            15,
+            proxy,
+            None,
+            &[image_base.as_str(), api_base.as_str()],
+        )
+        .ok()?;
         Some(Self {
             http,
+            image_http,
+            has_proxy: !proxy.is_empty(),
             api_base,
             api_key: key.to_string(),
             image_base,
@@ -1264,15 +1276,16 @@ impl TmdbClient {
             return true;
         }
         let url = self.image_url(size, remote_path);
-        let allowed_custom = crate::core::net_guard::url_matches_allowed_host(&url, &self.image_base);
-        if !allowed_custom
-            && crate::core::net_guard::validate_outbound_url_async(&url, false)
-                .await
-                .is_err()
-        {
-            return false;
-        }
-        let Ok(resp) = self.http.get(&url).send().await else {
+        let Ok(resp) = crate::core::net_guard::send_get_with_safe_redirects(
+            &self.image_http,
+            &url,
+            reqwest::header::HeaderMap::new(),
+            5,
+            &[self.image_base.as_str()],
+            self.has_proxy,
+        )
+        .await
+        else {
             return false;
         };
         if !resp.status().is_success() {
@@ -1322,16 +1335,16 @@ impl TmdbClient {
             if is_avatar_dead(&dl_url) {
                 return (idx, None);
             }
-            let allowed_custom =
-                crate::core::net_guard::url_matches_allowed_host(&dl_url, &self.image_base);
-            if !allowed_custom
-                && crate::core::net_guard::validate_outbound_url_async(&dl_url, false)
-                    .await
-                    .is_err()
-            {
-                return (idx, None);
-            }
-            let Ok(resp) = self.http.get(&dl_url).send().await else {
+            let Ok(resp) = crate::core::net_guard::send_get_with_safe_redirects(
+                &self.image_http,
+                &dl_url,
+                reqwest::header::HeaderMap::new(),
+                5,
+                &[self.image_base.as_str()],
+                self.has_proxy,
+            )
+            .await
+            else {
                 return (idx, None);
             };
             if !resp.status().is_success() {
@@ -1815,6 +1828,8 @@ mod tests {
 
         let client = TmdbClient {
             http: Client::new(),
+            image_http: Client::new(),
+            has_proxy: false,
             api_base: format!("http://{addr}"),
             api_key: "test-key".to_string(),
             image_base: format!("http://{addr}/img"),

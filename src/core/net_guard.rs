@@ -1,8 +1,13 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::HashSet;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{HeaderMap, HeaderName, AUTHORIZATION, COOKIE, LOCATION};
 use reqwest::redirect::Policy;
-use reqwest::{Client, Response, Url};
+use reqwest::{Client, Response, StatusCode, Url};
 
 /// 判断 IP 是否属于回环、内网私网、链路本地、保留或未指定地址（SSRF 防护）。
 pub fn is_forbidden_outbound_ip(ip: IpAddr) -> bool {
@@ -67,9 +72,11 @@ pub fn validate_outbound_url(raw: &str, allow_private: bool) -> Result<Url, Stri
         .ok_or_else(|| "URL 缺少主机名".to_string())?;
     if !allow_private {
         let bare = host_str.trim_start_matches('[').trim_end_matches(']');
-        if bare.eq_ignore_ascii_case("localhost")
-            || bare.to_ascii_lowercase().ends_with(".localhost")
-            || bare.to_ascii_lowercase().ends_with(".local")
+        let lower = bare.to_ascii_lowercase();
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal")
         {
             return Err("出于安全考虑，禁止访问本机或内网域名".to_string());
         }
@@ -80,6 +87,19 @@ pub fn validate_outbound_url(raw: &str, allow_private: bool) -> Result<Url, Stri
         }
     }
     Ok(parsed)
+}
+
+/// 综合校验出站 URL：在纯代理环境下避免本地 DNS 解析误杀合法公网域名，同时始终拦截字面私网/回环地址。
+pub async fn validate_outbound_url_checked(
+    raw: &str,
+    allow_private: bool,
+    proxy_configured: bool,
+) -> Result<Url, String> {
+    if proxy_configured || allow_private {
+        validate_outbound_url(raw, allow_private)
+    } else {
+        validate_outbound_url_async(raw, false).await
+    }
 }
 
 /// 异步校验出站 URL，并在 `allow_private == false` 时解析 DNS 拒绝内网/回环目标。
@@ -132,6 +152,171 @@ pub fn url_matches_allowed_host(target: &str, allowed_base: &str) -> bool {
         .map(|(th, bh)| th.eq_ignore_ascii_case(bh))
         .unwrap_or(false)
         && t.port_or_known_default() == b.port_or_known_default()
+}
+
+/// 防 DNS Rebinding 的自定义 DNS 解析器：在 reqwest 建立 TCP 连接前即时拦截解析到内网/回环的 IP，
+/// 同时放行用户显式配置的自定义镜像站与代理服务器主机名。
+struct SafeDnsResolver {
+    allowed_private_hosts: HashSet<String>,
+}
+
+impl SafeDnsResolver {
+    fn from_urls(allowed_bases: &[&str], proxy: &str) -> Self {
+        let mut set = HashSet::new();
+        for raw in allowed_bases.iter().copied().chain(std::iter::once(proxy)) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(u) = Url::parse(trimmed) {
+                if let Some(h) = u.host_str() {
+                    let bare = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+                    if !bare.is_empty() {
+                        set.insert(bare);
+                    }
+                }
+            }
+        }
+        Self {
+            allowed_private_hosts: set,
+        }
+    }
+}
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let bare = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let allow_private = self.allowed_private_hosts.contains(&bare);
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("目标主机 {host} 未解析出任何 IP 地址"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !allow_private {
+                for sa in &addrs {
+                    if is_forbidden_outbound_ip(sa.ip()) {
+                        return Err(Box::new(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "出于安全考虑，目标主机 {host} 解析至受限地址: {}",
+                                sa.ip()
+                            ),
+                        )) as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// 统一构建禁用自动重定向且内置防 DNS Rebinding 解析器的安全 `reqwest::Client`。
+pub fn build_safe_http_client(
+    timeout_secs: u64,
+    proxy: &str,
+    user_agent: Option<&str>,
+    allowed_private_bases: &[&str],
+) -> Result<Client, String> {
+    let resolver = Arc::new(SafeDnsResolver::from_urls(allowed_private_bases, proxy));
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
+        .connect_timeout(Duration::from_secs(timeout_secs.clamp(1, 10)))
+        .redirect(Policy::none())
+        .dns_resolver(resolver);
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    let trimmed = proxy.trim();
+    if !trimmed.is_empty() {
+        let p = reqwest::Proxy::all(trimmed).map_err(|e| {
+            tracing::warn!(proxy = trimmed, error = %e, "HTTP 代理配置无效");
+            format!("HTTP 代理配置无效: {e}")
+        })?;
+        builder = builder.proxy(p);
+    }
+    builder.build().map_err(|e| format!("构建安全 HTTP 客户端失败: {e}"))
+}
+
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .map(|(ah, bh)| ah.eq_ignore_ascii_case(bh))
+            .unwrap_or(false)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// 手工逐跳跟随重定向的安全 GET 请求：
+/// - 每一跳（含首跳）均通过 `validate_outbound_url_checked` 校验，阻断 302 跳转内网 SSRF；
+/// - 跨源重定向时自动剥离 `Authorization`、`Cookie` 与 `X-Plex-*` 敏感请求头。
+pub async fn send_get_with_safe_redirects(
+    http: &Client,
+    initial_url: &str,
+    mut headers: HeaderMap,
+    max_redirects: usize,
+    allowed_bases: &[&str],
+    proxy_configured: bool,
+) -> Result<Response, String> {
+    let mut current_url = initial_url.trim().to_string();
+    for hop in 0..=max_redirects {
+        let allow_private = allowed_bases
+            .iter()
+            .any(|base| !base.trim().is_empty() && url_matches_allowed_host(&current_url, base));
+        let parsed =
+            validate_outbound_url_checked(&current_url, allow_private, proxy_configured).await?;
+        let resp = http
+            .get(parsed.clone())
+            .headers(headers.clone())
+            .send()
+            .await
+            .map_err(|e| format!("HTTP 请求失败: {e}"))?;
+        let status = resp.status();
+        let is_redirect = matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        );
+        if !is_redirect || hop == max_redirects {
+            return Ok(resp);
+        }
+        let Some(loc_raw) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+            return Ok(resp);
+        };
+        let next_parsed = parsed
+            .join(loc_raw.trim())
+            .map_err(|e| format!("无效的重定向目标: {e}"))?;
+        if !matches!(next_parsed.scheme(), "http" | "https") {
+            return Err("已拦截非 HTTP/HTTPS 重定向协议".to_string());
+        }
+        if !is_same_origin(&parsed, &next_parsed) {
+            let to_remove: Vec<HeaderName> = headers
+                .keys()
+                .filter(|k| {
+                    let lower = k.as_str().to_ascii_lowercase();
+                    *k == AUTHORIZATION || *k == COOKIE || lower.starts_with("x-plex-")
+                })
+                .cloned()
+                .collect();
+            for name in to_remove {
+                headers.remove(name);
+            }
+        }
+        current_url = next_parsed.to_string();
+    }
+    Err("超过最大重定向次数".to_string())
 }
 
 /// 统一构建带超时、可选代理与重定向策略的 `reqwest::Client`。

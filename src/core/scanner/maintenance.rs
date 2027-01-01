@@ -1055,9 +1055,22 @@ pub async fn rematch_item_by_tmdb(
     let tmdb_opt = TmdbClient::from_settings(&settings);
     let use_public = plex_parsed.is_none() && (is_public_id(raw_id) || tmdb_opt.is_none());
 
-    let mut imgs = item.image_paths.clone();
-    imgs.primary = None;
-    imgs.backdrop = None;
+    let is_locked = |field: &str, rec: &MediaItemRecord| -> bool {
+        rec.locked_fields
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(field))
+    };
+    let prev_imgs = item.image_paths.clone();
+    let mut imgs = prev_imgs.clone();
+    if lock_metadata || !is_locked("poster", &item) {
+        imgs.primary = None;
+    }
+    if lock_metadata || !is_locked("backdrop", &item) {
+        imgs.backdrop = None;
+    }
+    if lock_metadata || !is_locked("logo", &item) {
+        imgs.logo = None;
+    }
 
     let (mut tm, public_client_used, plex_client_used) = if let Some((_kind, pkey)) = plex_parsed.clone() {
         let pa = plex_client_opt.as_ref().ok_or_else(|| {
@@ -1129,31 +1142,79 @@ pub async fn rematch_item_by_tmdb(
     };
     let _ = &mut tm;
 
-    item.title = tm.title;
-    item.sort_title = item.title.to_ascii_lowercase();
-    item.original_title = tm.original_title;
-    item.year = tm.year;
-    item.overview = tm.overview;
-    item.premiere_date = tm.premiere_date;
-    item.rating = tm.rating;
-    item.tagline = tm.tagline;
-    item.content_rating = tm.content_rating;
-    item.runtime_ticks = tm.runtime_minutes.map(|m| m * TICKS_PER_MINUTE);
+    // 定期/整库刷新（lock_metadata == false）严格遵守用户字段级锁；手动修正匹配（lock_metadata == true）强制覆写并锁定
+    let locked_fields_snapshot = item.locked_fields.clone();
+    let should_apply = |field: &str| {
+        lock_metadata
+            || !locked_fields_snapshot
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(field))
+    };
+
+    if should_apply("title") && !tm.title.is_empty() {
+        item.title = tm.title;
+        item.sort_title = item.title.to_ascii_lowercase();
+    }
+    if should_apply("original_title") && (lock_metadata || tm.original_title.is_some()) {
+        item.original_title = tm.original_title;
+    }
+    if should_apply("year") && (lock_metadata || tm.year.is_some()) {
+        item.year = tm.year;
+    }
+    if should_apply("overview") && (lock_metadata || tm.overview.is_some()) {
+        item.overview = tm.overview;
+    }
+    if should_apply("premiere_date") && (lock_metadata || tm.premiere_date.is_some()) {
+        item.premiere_date = tm.premiere_date;
+    }
+    if should_apply("rating") && (lock_metadata || tm.rating.is_some()) {
+        item.rating = tm.rating;
+    }
+    if should_apply("tagline") && (lock_metadata || tm.tagline.is_some()) {
+        item.tagline = tm.tagline;
+    }
+    if should_apply("content_rating") && (lock_metadata || tm.content_rating.is_some()) {
+        item.content_rating = tm.content_rating;
+    }
+    if lock_metadata || item.runtime_ticks.is_none() {
+        if let Some(m) = tm.runtime_minutes {
+            item.runtime_ticks = Some(m * TICKS_PER_MINUTE);
+        }
+    }
     if tm.plex_guid.is_some() {
         item.plex_guid = tm.plex_guid.clone();
     }
     if !tm.tmdb_id.starts_with("imdb:") {
         item.tmdb_id = Some(tm.tmdb_id.clone());
     }
-    item.imdb_id = tm.imdb_id;
-    item.genres = tm.genres;
-    item.studios = tm.studios;
-    item.people = tm.people;
+    if lock_metadata || tm.imdb_id.is_some() {
+        item.imdb_id = tm.imdb_id;
+    }
+    if should_apply("genres") && (lock_metadata || !tm.genres.is_empty()) {
+        item.genres = tm.genres;
+    }
+    if should_apply("studios") && (lock_metadata || !tm.studios.is_empty()) {
+        item.studios = tm.studios;
+    }
+    if should_apply("people") && (lock_metadata || !tm.people.is_empty()) {
+        item.people = tm.people;
+    }
+    if !should_apply("poster") || imgs.primary.is_none() {
+        imgs.primary = prev_imgs.primary;
+    }
+    if !should_apply("backdrop") || imgs.backdrop.is_none() {
+        imgs.backdrop = prev_imgs.backdrop;
+    }
+    if !should_apply("logo") || imgs.logo.is_none() {
+        imgs.logo = prev_imgs.logo;
+    }
     item.image_paths = imgs;
     if lock_metadata {
         item.metadata_locked = true;
+        db.force_update_metadata(&item)?;
+    } else {
+        db.update_item_metadata_preserve_lock(&item)?;
     }
-    db.force_update_metadata(&item)?;
 
     // 若重新绑定电影且含合集，自动更新合集归属
     if !is_series {

@@ -4095,3 +4095,128 @@ async fn first_boot_pairing_code_setup_retry_refresh_and_no_default_password() {
         .as_str()
         .is_some_and(|t| !t.is_empty()));
 }
+
+#[tokio::test]
+async fn periodic_rematch_preserves_unlocked_state_and_locked_fields() {
+    use axum::routing::get;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let media_dir = tmp.path().join("movies");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::write(media_dir.join("Inception.2010.mkv"), b"FAKE_VIDEO_DATA").unwrap();
+
+    // 启动本地 Mock TMDB 服务
+    let mock_router = axum::Router::new().route(
+        "/movie/27205",
+        get(|| async {
+            axum::Json(json!({
+                "id": 27205,
+                "title": "盗梦空间（在线新标题）",
+                "original_title": "Inception",
+                "overview": "来自在线刷新的最新简介",
+                "release_date": "2010-07-16",
+                "vote_average": 8.4,
+                "runtime": 148,
+                "tagline": "Your mind is the scene of the crime.",
+                "genres": [{ "id": 28, "name": "动作" }],
+                "production_companies": [{ "id": 1, "name": "Warner Bros." }],
+                "credits": { "cast": [], "crew": [] },
+                "external_ids": { "imdb_id": "tt1375666" }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let paths_raw = AppPaths::from_data_dir(&data_dir);
+    paths_raw.ensure_dirs().unwrap();
+    let paths = Arc::new(paths_raw);
+    let db = Database::open(&paths.db_path).unwrap();
+    let mut settings = db.get_settings().unwrap();
+    settings.tmdb_api_key = "mock-key".to_string();
+    settings.tmdb_api_base = format!("http://{addr}");
+    settings.tmdb_image_base = format!("http://{addr}/img");
+    settings.plex_metadata_enabled = false;
+    db.save_settings(&settings).unwrap();
+
+    let lib = db
+        .create_library("电影", "movies", &[media_dir.to_string_lossy().to_string()], false)
+        .unwrap();
+    let now = qnap_media_hub::db::now_iso();
+    let item_id = "m_inception_lock_test";
+    db.upsert_media_item(&qnap_media_hub::db::MediaItemRecord {
+        id: item_id.to_string(),
+        library_id: lib.id.clone(),
+        parent_id: None,
+        series_id: None,
+        item_type: "Movie".to_string(),
+        title: "用户手工锁定标题".to_string(),
+        original_title: None,
+        sort_title: "用户手工锁定标题".to_string(),
+        year: Some(2010),
+        overview: Some("旧简介".to_string()),
+        premiere_date: None,
+        runtime_ticks: Some(88_812_340_000), // ffprobe 精准时长
+        rating: None,
+        season_number: None,
+        episode_number: None,
+        tmdb_id: Some("27205".to_string()),
+        imdb_id: None,
+        plex_guid: None,
+        metadata_locked: false,
+        genres: vec![],
+        people: vec![],
+        studios: vec![],
+        image_paths: Default::default(),
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec!["title".to_string()],
+        labels: vec![],
+        item_prefs: json!({}),
+        date_added: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+
+    // 1. 模拟整库/Butler 定期刷新（lock_metadata = false）：
+    //    必须保留 metadata_locked = false、尊重 locked_fields=["title"]、保留 ffprobe 精准时长，并更新未锁定的 overview
+    let updated = qnap_media_hub::core::scanner::rematch_item_by_tmdb(
+        &db,
+        &paths,
+        item_id,
+        "27205",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!updated.metadata_locked, "定期刷新不得误锁 metadata_locked");
+    assert_eq!(updated.title, "用户手工锁定标题", "已锁定的 title 字段不得被覆写");
+    assert_eq!(
+        updated.overview.as_deref(),
+        Some("来自在线刷新的最新简介"),
+        "未锁定字段应正常刷新"
+    );
+    assert_eq!(
+        updated.runtime_ticks,
+        Some(88_812_340_000),
+        "定期刷新不得覆写已有的 ffprobe 精准时长"
+    );
+
+    // 2. 模拟用户手工修正匹配（lock_metadata = true）：强制覆写并锁定
+    let forced = qnap_media_hub::core::scanner::rematch_item_by_tmdb(
+        &db,
+        &paths,
+        item_id,
+        "27205",
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(forced.metadata_locked, "手动修正匹配应置 metadata_locked = true");
+    assert_eq!(forced.title, "盗梦空间（在线新标题）");
+}

@@ -32,6 +32,7 @@ struct ReadPoolState {
     idle: VecDeque<Connection>,
     checked_out: usize,
     draining: bool,
+    closed: bool,
 }
 
 struct ReadPool {
@@ -59,7 +60,7 @@ impl Drop for ReadConnGuard<'_> {
         if let Some(conn) = self.conn.take() {
             if let Ok(mut st) = self.pool.state.lock() {
                 st.checked_out = st.checked_out.saturating_sub(1);
-                if st.draining {
+                if st.draining || st.closed {
                     drop(conn);
                 } else {
                     st.idle.push_back(conn);
@@ -112,17 +113,23 @@ impl ReadPool {
                 idle: conns,
                 checked_out: 0,
                 draining: false,
+                closed: false,
             }),
             cvar: Condvar::new(),
         })
     }
 
     fn acquire(&self) -> Result<ReadConnGuard<'_>, String> {
+        const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
         let mut st = self
             .state
             .lock()
             .map_err(|_| "只读数据库锁异常".to_string())?;
+        let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         loop {
+            if st.closed {
+                return Err("数据库连接池已关闭".to_string());
+            }
             if !st.draining {
                 if let Some(conn) = st.idle.pop_front() {
                     st.checked_out += 1;
@@ -132,10 +139,15 @@ impl ReadPool {
                     });
                 }
             }
-            st = self
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("获取只读数据库连接超时，请稍后重试".to_string());
+            }
+            let (guard, _) = self
                 .cvar
-                .wait(st)
+                .wait_timeout(st, deadline.saturating_duration_since(now))
                 .map_err(|_| "只读数据库条件变量异常".to_string())?;
+            st = guard;
         }
     }
 
@@ -184,6 +196,7 @@ impl ReadPool {
 
     fn close_all(&self) {
         if let Ok(mut st) = self.state.lock() {
+            st.closed = true;
             st.draining = true;
             st.idle.clear();
             self.cvar.notify_all();
@@ -535,8 +548,15 @@ impl Database {
 
         // 3) 刷写 WAL 并关闭旧写句柄
         let _ = write_guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let placeholder = Connection::open_in_memory()
-            .map_err(|e| format!("创建临时内存连接失败: {e}"))?;
+        let placeholder = match Connection::open_in_memory() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(ref pool) = self.read_pool {
+                    pool.refill_and_resume();
+                }
+                return Err(format!("创建临时内存连接失败: {e}"));
+            }
+        };
         let old_conn = std::mem::replace(&mut *write_guard, placeholder);
         drop(old_conn);
 
@@ -545,50 +565,75 @@ impl Database {
         let _ = std::fs::remove_file(&wal_path);
         let _ = std::fs::remove_file(&shm_path);
 
-        // 4) 原子复制覆盖目标数据库文件
         let staging = self.db_path.with_extension("db.restore.tmp");
+
+        // 统一恢复回滚闭包：任何后续步骤失败时优先从 pre_path 原子回滚，并确保写句柄与 ReadPool 恢复可用
+        let rollback_to_pre = |write_guard: &mut MutexGuard<'_, Connection>, overwrite_from_pre: bool| {
+            let _ = std::fs::remove_file(&staging);
+            let _ = std::fs::remove_file(&wal_path);
+            let _ = std::fs::remove_file(&shm_path);
+            if overwrite_from_pre {
+                if std::fs::copy(&pre_path, &staging)
+                    .and_then(|_| std::fs::rename(&staging, self.db_path.as_path()))
+                    .is_err()
+                {
+                    let _ = std::fs::remove_file(&staging);
+                }
+            }
+            if let Ok(reopened) = Connection::open(self.db_path.as_path()) {
+                let _ = reopened.execute_batch(WRITE_PRAGMAS);
+                **write_guard = reopened;
+            }
+            if let Some(ref pool) = self.read_pool {
+                pool.refill_and_resume();
+            }
+            self.invalidate_all_caches();
+        };
+
+        // 4) 原子复制覆盖目标数据库文件
         let copy_res = std::fs::copy(candidate_path, &staging)
             .and_then(|_| std::fs::rename(&staging, self.db_path.as_path()));
         if let Err(e) = copy_res {
-            let _ = std::fs::remove_file(&staging);
-            // 尽力重开原数据库避免服务处于悬空状态
-            if let Ok(reopened) = Connection::open(self.db_path.as_path()) {
-                let _ = reopened.execute_batch(WRITE_PRAGMAS);
-                *write_guard = reopened;
-            }
-            if let Some(ref pool) = self.read_pool {
-                pool.refill_and_resume();
-            }
+            rollback_to_pre(&mut write_guard, false);
             return Err(format!("替换数据库文件失败: {e}"));
         }
 
-        // 5) 以生产 PRAGMA 重开并自动升级至最新 Schema
-        let mut new_conn = Connection::open(self.db_path.as_path())
-            .map_err(|e| format!("还原后重开数据库失败: {e}"))?;
-        if let Err(e) = new_conn
-            .execute_batch(WRITE_PRAGMAS)
-            .map_err(|e| format!("设置 PRAGMA 失败: {e}"))
-            .and_then(|_| {
-                new_conn
-                    .execute_batch(schema::INIT_SQL)
-                    .map_err(|e| format!("检查 schema 失败: {e}"))
-            })
-            .and_then(|_| migrations::run_migrations(&mut new_conn))
-        {
-            *write_guard = new_conn;
-            if let Some(ref pool) = self.read_pool {
-                pool.refill_and_resume();
+        // 5) 以生产 PRAGMA 重开、自动升级至最新 Schema 并补齐历史版本季规范化
+        let open_and_migrate = (|| -> Result<Connection, String> {
+            let mut new_conn = Connection::open(self.db_path.as_path())
+                .map_err(|e| format!("还原后重开数据库失败: {e}"))?;
+            new_conn
+                .execute_batch(WRITE_PRAGMAS)
+                .map_err(|e| format!("设置 PRAGMA 失败: {e}"))?;
+            new_conn
+                .execute_batch(schema::INIT_SQL)
+                .map_err(|e| format!("检查 schema 失败: {e}"))?;
+            let prev_ver = migrations::current_version(&new_conn);
+            migrations::run_migrations(&mut new_conn)?;
+            if prev_ver < 8 {
+                normalize_existing_season_items(&new_conn)?;
             }
-            return Err(e);
-        }
-        *write_guard = new_conn;
-        drop(write_guard);
+            if prev_ver < 11 {
+                normalize_existing_season_items_v11(&new_conn)?;
+            }
+            Ok(new_conn)
+        })();
 
-        if let Some(ref pool) = self.read_pool {
-            pool.refill_and_resume();
+        match open_and_migrate {
+            Ok(new_conn) => {
+                *write_guard = new_conn;
+                drop(write_guard);
+                if let Some(ref pool) = self.read_pool {
+                    pool.refill_and_resume();
+                }
+                self.invalidate_all_caches();
+                Ok(pre_name)
+            }
+            Err(e) => {
+                rollback_to_pre(&mut write_guard, true);
+                Err(format!("{e}（已自动回滚至还原前快照 {pre_name}）"))
+            }
         }
-        self.invalidate_all_caches();
-        Ok(pre_name)
     }
 }
 
@@ -1122,5 +1167,25 @@ mod season_normalize_tests {
         let s4 = reopened.get_media_item("s4_plock").unwrap().unwrap();
         assert_eq!(s4.title, "番外季");
         assert!(s4.metadata_locked);
+    }
+
+    #[test]
+    fn read_pool_close_fast_fails_instead_of_deadlocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("close_fast_fail.db");
+        let db = Database::open(&db_path).unwrap();
+        assert!(db.list_libraries().is_ok());
+
+        db.close_read_pool();
+        let started = Instant::now();
+        let err = db.read_lock().err().expect("expected error after close");
+        assert!(
+            err.contains("已关闭"),
+            "expected closed pool error, got: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "closing read pool must fast-fail without blocking"
+        );
     }
 }

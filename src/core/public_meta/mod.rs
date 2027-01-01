@@ -36,6 +36,8 @@ const DEFAULT_TVMAZE_BASE: &str = "https://api.tvmaze.com";
 #[derive(Clone)]
 pub struct PublicMetadataClient {
     pub(super) http: Client,
+    pub(super) image_http: Client,
+    pub(super) has_proxy: bool,
     pub(super) language: String,
     pub(super) imdb_suggest_base: String,
     pub(super) wikidata_base: String,
@@ -48,11 +50,13 @@ pub struct PublicMetadataClient {
 
 impl PublicMetadataClient {
     pub fn from_settings(s: &AppSettings) -> Self {
+        let proxy = s.http_proxy.trim();
+        let ua = Some("QnapMediaHub/1.0 (https://github.com/qnap-media-hub)");
         let http = crate::core::net_guard::build_http_client(
             12,
-            s.http_proxy.trim(),
+            proxy,
             reqwest::redirect::Policy::limited(5),
-            Some("QnapMediaHub/1.0 (https://github.com/qnap-media-hub)"),
+            ua,
         )
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "公开元数据客户端代理无效，回退至直连（保留 12s 超时）");
@@ -62,6 +66,11 @@ impl PublicMetadataClient {
                 .build()
                 .unwrap_or_else(|_| Client::new())
         });
+        let image_http = crate::core::net_guard::build_safe_http_client(12, proxy, ua, &[])
+            .unwrap_or_else(|_| {
+                crate::core::net_guard::build_safe_http_client(12, "", ua, &[])
+                    .unwrap_or_else(|_| Client::new())
+            });
         let language = if s.language.trim().is_empty() {
             "zh-CN".to_string()
         } else {
@@ -69,6 +78,8 @@ impl PublicMetadataClient {
         };
         Self {
             http,
+            image_http,
+            has_proxy: !proxy.is_empty(),
             language,
             imdb_suggest_base: DEFAULT_IMDB_SUGGEST_BASE.to_string(),
             wikidata_base: DEFAULT_WIKIDATA_BASE.to_string(),
@@ -95,21 +106,49 @@ impl PublicMetadataClient {
             .build()
             .unwrap_or_else(|_| Client::new());
         let wikidata_clean = wikidata_base.trim_end_matches('/').to_string();
+        let imdb_clean = imdb_suggest_base.trim_end_matches('/').to_string();
+        let zhwiki_clean = zhwiki_base.trim_end_matches('/').to_string();
+        let enwiki_clean = enwiki_base.trim_end_matches('/').to_string();
+        let tvmaze_clean = tvmaze_base.trim_end_matches('/').to_string();
+        let image_http = crate::core::net_guard::build_safe_http_client(
+            12,
+            "",
+            Some("QnapMediaHub/1.0 (test)"),
+            &[
+                &imdb_clean,
+                &wikidata_clean,
+                &zhwiki_clean,
+                &enwiki_clean,
+                &tvmaze_clean,
+            ],
+        )
+        .unwrap_or_else(|_| Client::new());
         Self {
             http,
+            image_http,
+            has_proxy: false,
             language: language.to_string(),
-            imdb_suggest_base: imdb_suggest_base.trim_end_matches('/').to_string(),
+            imdb_suggest_base: imdb_clean,
             commons_base: wikidata_clean.clone(),
             wikidata_base: wikidata_clean,
-            zhwiki_base: zhwiki_base.trim_end_matches('/').to_string(),
-            enwiki_base: enwiki_base.trim_end_matches('/').to_string(),
+            zhwiki_base: zhwiki_clean,
+            enwiki_base: enwiki_clean,
             bangumi_base: String::new(),
-            tvmaze_base: tvmaze_base.trim_end_matches('/').to_string(),
+            tvmaze_base: tvmaze_clean,
         }
     }
 
     pub fn with_bangumi_base(mut self, bangumi_base: &str) -> Self {
         self.bangumi_base = bangumi_base.trim_end_matches('/').to_string();
+        let allowed = self.allowed_bases();
+        if let Ok(c) = crate::core::net_guard::build_safe_http_client(
+            12,
+            "",
+            Some("QnapMediaHub/1.0 (test)"),
+            &allowed,
+        ) {
+            self.image_http = c;
+        }
         self
     }
 
@@ -915,24 +954,16 @@ impl PublicMetadataClient {
         }
     }
 
-    async fn is_allowed_image_url(&self, url: &str) -> bool {
-        let configured_match = [
-            &self.imdb_suggest_base,
-            &self.wikidata_base,
-            &self.zhwiki_base,
-            &self.enwiki_base,
-            &self.commons_base,
-            &self.bangumi_base,
-            &self.tvmaze_base,
+    fn allowed_bases(&self) -> [&str; 7] {
+        [
+            self.imdb_suggest_base.as_str(),
+            self.wikidata_base.as_str(),
+            self.zhwiki_base.as_str(),
+            self.enwiki_base.as_str(),
+            self.commons_base.as_str(),
+            self.bangumi_base.as_str(),
+            self.tvmaze_base.as_str(),
         ]
-        .into_iter()
-        .any(|b| crate::core::net_guard::url_matches_allowed_host(url, b));
-        if configured_match {
-            return true;
-        }
-        crate::core::net_guard::validate_outbound_url_async(url, false)
-            .await
-            .is_ok()
     }
 
     pub async fn cache_people_avatars(&self, images_dir: &Path, people: &mut [PersonEntry]) {
@@ -965,10 +996,17 @@ impl PublicMetadataClient {
                 {
                     return (idx, Some(cached_url));
                 }
-                if !self.is_allowed_image_url(&url).await {
-                    return (idx, None);
-                }
-                let Ok(resp) = self.http.get(&url).send().await else {
+                let allowed = self.allowed_bases();
+                let Ok(resp) = crate::core::net_guard::send_get_with_safe_redirects(
+                    &self.image_http,
+                    &url,
+                    reqwest::header::HeaderMap::new(),
+                    5,
+                    &allowed,
+                    self.has_proxy,
+                )
+                .await
+                else {
                     return (idx, None);
                 };
                 if !resp.status().is_success() {
@@ -997,13 +1035,17 @@ impl PublicMetadataClient {
         if !overwrite && dst.exists() {
             return true;
         }
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return false;
-        }
-        if !self.is_allowed_image_url(url).await {
-            return false;
-        }
-        let Ok(resp) = self.http.get(url).send().await else {
+        let allowed = self.allowed_bases();
+        let Ok(resp) = crate::core::net_guard::send_get_with_safe_redirects(
+            &self.image_http,
+            url,
+            reqwest::header::HeaderMap::new(),
+            5,
+            &allowed,
+            self.has_proxy,
+        )
+        .await
+        else {
             return false;
         };
         if !resp.status().is_success() {

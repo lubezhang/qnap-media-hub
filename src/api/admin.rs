@@ -1699,6 +1699,24 @@ pub async fn save_settings(
     if let Err(r) = acl::require_admin(&user) {
         return r;
     }
+    for (label, raw) in [
+        ("外网访问地址", s.public_url.as_str()),
+        ("TMDB API 地址", s.tmdb_api_base.as_str()),
+        ("TMDB 图片地址", s.tmdb_image_base.as_str()),
+        ("Plex 元数据地址", s.plex_metadata_url.as_str()),
+    ] {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Err(e) = crate::core::net_guard::validate_outbound_url(trimmed, true) {
+                return json_error(StatusCode::BAD_REQUEST, &format!("{label} 无效: {e}"));
+            }
+        }
+    }
+    if !s.http_proxy.trim().is_empty() {
+        if let Err(e) = reqwest::Proxy::all(s.http_proxy.trim()) {
+            return json_error(StatusCode::BAD_REQUEST, &format!("HTTP 代理地址无效: {e}"));
+        }
+    }
     let norm_lang = crate::core::dict::normalize_scrape_language(&s.language);
     s.language = if norm_lang.is_empty() {
         crate::core::dict::DEFAULT_SCRAPE_LANGUAGE.to_string()

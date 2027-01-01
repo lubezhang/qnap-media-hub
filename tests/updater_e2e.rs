@@ -595,4 +595,79 @@ async fn updater_manual_upload_checks_version_and_integrity() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert!(!paths.tmp_dir.join("updates").join("QnapMediaHub_9.9.9_arm_64.qpkg.part").exists());
+
+    // 9. 客户端上传中途断连（Future 被 Drop）必须自动释放 busy 锁并清理 .part，不能永久 409
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+    tx.send(Ok(axum::body::Bytes::from_static(b"partial-chunk")))
+        .await
+        .unwrap();
+    let hanging_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|v| (v, rx))
+    });
+    let upload_fut = app.clone().oneshot(
+        Request::post(
+            "/api/admin/updater/upload?filename=QnapMediaHub_8.8.8_arm_64.qpkg&download_only=true",
+        )
+        .header("X-Emby-Token", &admin_tok)
+        .body(Body::from_stream(hanging_stream))
+        .unwrap(),
+    );
+    // 50ms 后主动取消 Future 模拟浏览器中途关闭/断网
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), upload_fut)
+            .await
+            .is_err()
+    );
+    drop(tx);
+    assert!(!paths
+        .tmp_dir
+        .join("updates")
+        .join("QnapMediaHub_8.8.8_arm_64.qpkg.part")
+        .exists());
+
+    // 取消后立即再次上传合法包必须正常成功 (200)，不能被永久锁死为 409
+    let pkg_after_cancel = build_mock_qpkg_with_meta(1024, "QnapMediaHub", "2.1.0");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(
+                "/api/admin/updater/upload?filename=QnapMediaHub_2.1.0_arm_64.qpkg&download_only=true",
+            )
+            .header("X-Emby-Token", &admin_tok)
+            .body(Body::from(pkg_after_cancel))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 10. 使用短期下载票据下载已校验更新包（无需 X-Emby-Token）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/download-ticket")
+                .header("X-Emby-Token", &admin_tok)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "kind": "updater_package" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ticket_val: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+    let ticket = ticket_val["ticket"].as_str().unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/admin/updater/download?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!body_util::collect(resp.into_body()).await.is_empty());
 }

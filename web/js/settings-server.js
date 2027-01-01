@@ -867,19 +867,11 @@
       if (btnDl) {
         btnDl.onclick = async () => {
           try {
-            const resp = await fetch('/api/admin/updater/download', {
-              headers: { 'X-Emby-Token': state.token },
-            });
-            if (!resp.ok) throw new Error(`下载失败 (HTTP ${resp.status})`);
-            const blob = await resp.blob();
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = st.downloaded_file || 'QnapMediaHub.qpkg';
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 5000);
+            await window.QI.streamDownload(
+              '/api/admin/updater/download',
+              { kind: 'updater_package' },
+              st.downloaded_file || 'QnapMediaHub.qpkg'
+            );
           } catch (e) {
             toast(e.message, false);
           }

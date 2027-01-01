@@ -196,26 +196,27 @@ impl PlexRuntimeController {
         }
     }
 
-    fn get_or_build_http_client(&self, proxy: &str) -> Option<Client> {
-        let key = proxy.trim().to_string();
+    fn get_or_build_http_client(&self, proxy: &str, base_url: &str) -> Option<Client> {
+        let proxy_trim = proxy.trim();
+        let base_host = extract_host(base_url).unwrap_or_default();
+        let key = format!("{proxy_trim}|{base_host}");
         if let Ok(map) = self.http_clients.lock() {
             if let Some(c) = map.get(&key) {
                 return Some(c.clone());
             }
         }
-        let mut builder = Client::builder()
-            .connect_timeout(PLEX_CONNECT_TIMEOUT)
-            .timeout(PLEX_REQUEST_TIMEOUT)
-            .pool_max_idle_per_host(PLEX_HTTP_POOL_IDLE_PER_HOST)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("QnapMediaHub/{}", env!("CARGO_PKG_VERSION")));
-        if !key.is_empty() {
-            if let Ok(p) = reqwest::Proxy::all(&key) {
-                builder = builder.proxy(p);
-            }
-        }
-        let client = builder.build().ok()?;
+        let ua = format!("QnapMediaHub/{}", env!("CARGO_PKG_VERSION"));
+        let client = crate::core::net_guard::build_safe_http_client(
+            PLEX_REQUEST_TIMEOUT.as_secs(),
+            proxy_trim,
+            Some(&ua),
+            &[base_url],
+        )
+        .ok()?;
         if let Ok(mut map) = self.http_clients.lock() {
+            if map.len() > 32 {
+                map.clear();
+            }
             let entry = map.entry(key).or_insert_with(|| client.clone());
             return Some(entry.clone());
         }
@@ -537,6 +538,7 @@ async fn send_with_safe_redirects(
     initial_url: &str,
     mut headers: HeaderMap,
     json_body: Option<&Value>,
+    proxy_configured: bool,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let mut method = initial_method;
     let mut current_url = initial_url.to_string();
@@ -580,9 +582,13 @@ async fn send_with_safe_redirects(
             crate::core::net_guard::validate_outbound_url(initial_url, false).is_ok();
         if initial_is_public
             && !is_same_origin(&base_parsed, &next_parsed)
-            && crate::core::net_guard::validate_outbound_url_async(next_parsed.as_str(), false)
-                .await
-                .is_err()
+            && crate::core::net_guard::validate_outbound_url_checked(
+                next_parsed.as_str(),
+                false,
+                proxy_configured,
+            )
+            .await
+            .is_err()
         {
             tracing::warn!(
                 target = %next_parsed,
@@ -813,52 +819,24 @@ fn extract_host(url: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
-fn is_safe_image_url(url: &str, allowed_base_host: Option<&str>) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
-        return false;
-    };
-    match parsed.scheme() {
-        "http" | "https" => {}
-        _ => return false,
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host_lower = host.to_ascii_lowercase();
-    // 放行与配置的 base_url 同 host（支持自建兼容代理或本地 Mock E2E 测试）
-    if let Some(allowed) = allowed_base_host {
-        if host_lower == allowed {
-            return true;
-        }
-    }
-    if host_lower == "localhost"
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".internal")
-    {
-        return false;
-    }
-    if let Ok(ip) = host_lower.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return !is_non_public_ip(ip);
-    }
-    true
+fn clean_image_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(ACCEPT, HeaderValue::from_static("image/*, */*;q=0.8"));
+    h
 }
 
-fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
+/// 同步校验图片 URL 的基础安全性（复用 `net_guard`，仅放行显式配置的同源 base_url）。
+fn is_safe_image_url(url: &str, allowed_base_url: Option<&str>) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(base) = allowed_base_url {
+        if crate::core::net_guard::url_matches_allowed_host(trimmed, base) {
+            return crate::core::net_guard::validate_outbound_url(trimmed, true).is_ok();
         }
     }
+    crate::core::net_guard::validate_outbound_url(trimmed, false).is_ok()
 }
 
 /// 解析媒体库 `agent` 对应的有效刮削策略标识
@@ -875,9 +853,9 @@ pub fn normalized_library_agent(lib: &LibraryRecord) -> &str {
 pub struct PlexAgentClient {
     http: Client,
     base_url: String,
-    base_host: Option<String>,
     token: Option<String>,
     client_id: String,
+    proxy_configured: bool,
     pub prefs: EffectivePlexPrefs,
 }
 
@@ -911,8 +889,7 @@ impl PlexAgentClient {
         }
 
         let proxy = settings.http_proxy.trim();
-        let http = plex_runtime().get_or_build_http_client(proxy)?;
-        let base_host = extract_host(&base_url);
+        let http = plex_runtime().get_or_build_http_client(proxy, &base_url)?;
         let prefs = EffectivePlexPrefs::resolve(settings, lib, item_prefs);
         let cid = if client_id.trim().is_empty() {
             "qnap-media-hub".to_string()
@@ -923,9 +900,9 @@ impl PlexAgentClient {
         Some(Self {
             http,
             base_url,
-            base_host,
             token,
             client_id: cid,
+            proxy_configured: !proxy.is_empty(),
             prefs,
         })
     }
@@ -1035,7 +1012,14 @@ impl PlexAgentClient {
         };
 
         let headers = self.build_headers(json_body.is_some());
-        let resp = match send_with_safe_redirects(&self.http, method, &final_url, headers, json_body)
+        let resp = match send_with_safe_redirects(
+            &self.http,
+            method,
+            &final_url,
+            headers,
+            json_body,
+            self.proxy_configured,
+        )
             .await
         {
             Ok(r) => r,
@@ -2158,7 +2142,7 @@ impl PlexAgentClient {
                 if raw.starts_with("/Images/People/") || raw.is_empty() {
                     return None;
                 }
-                if !is_safe_image_url(raw, self.base_host.as_deref()) {
+                if !is_safe_image_url(raw, Some(&self.base_url)) {
                     return None;
                 }
                 Some((idx, raw.to_string(), person_avatar_key(raw)))
@@ -2174,15 +2158,27 @@ impl PlexAgentClient {
         let results: Vec<(usize, Option<String>)> = stream::iter(targets)
             .map(|(idx, url, stem)| {
                 let http = self.http.clone();
-                let headers = self.build_headers(false);
+                let plex_headers = self.build_headers(false);
                 let dir = images_dir.to_path_buf();
                 let base_url = self.base_url.clone();
-                let base_host = self.base_host.clone();
+                let proxy_configured = self.proxy_configured;
                 async move {
                     if let Some((_, api_url)) = find_cached_person_avatar(&dir, &stem) {
                         return (idx, Some(api_url));
                     }
-                    let same_host = base_host.is_some() && extract_host(&url) == base_host;
+                    let same_host =
+                        crate::core::net_guard::url_matches_allowed_host(&url, &base_url);
+                    if !same_host
+                        && crate::core::net_guard::validate_outbound_url_checked(
+                            &url,
+                            false,
+                            proxy_configured,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return (idx, None);
+                    }
                     let rt = plex_runtime();
                     if same_host && rt.is_in_cooldown(&base_url) {
                         return (idx, None);
@@ -2193,8 +2189,21 @@ impl PlexAgentClient {
                     if same_host && rt.is_in_cooldown(&base_url) {
                         return (idx, None);
                     }
-                    let Ok(resp) =
-                        send_with_safe_redirects(&http, Method::GET, &url, headers, None).await
+                    // 非同源第三方图床绝不发送 X-Plex-Token / X-Plex-* 请求头
+                    let req_headers = if same_host {
+                        plex_headers
+                    } else {
+                        clean_image_headers()
+                    };
+                    let Ok(resp) = send_with_safe_redirects(
+                        &http,
+                        Method::GET,
+                        &url,
+                        req_headers,
+                        None,
+                        proxy_configured,
+                    )
+                    .await
                     else {
                         return (idx, None);
                     };
@@ -2255,10 +2264,21 @@ impl PlexAgentClient {
 
     async fn download_image_to(&self, images_dir: &Path, stem: &str, url: &str) -> Option<String> {
         let trimmed = url.trim();
-        if trimmed.is_empty() || !is_safe_image_url(trimmed, self.base_host.as_deref()) {
+        if trimmed.is_empty() {
             return None;
         }
-        let same_host = self.base_host.is_some() && extract_host(trimmed) == self.base_host;
+        let same_host = crate::core::net_guard::url_matches_allowed_host(trimmed, &self.base_url);
+        if !same_host
+            && crate::core::net_guard::validate_outbound_url_checked(
+                trimmed,
+                false,
+                self.proxy_configured,
+            )
+            .await
+            .is_err()
+        {
+            return None;
+        }
         let rt = plex_runtime();
         if same_host && rt.is_in_cooldown(&self.base_url) {
             return None;
@@ -2267,12 +2287,19 @@ impl PlexAgentClient {
         if same_host && rt.is_in_cooldown(&self.base_url) {
             return None;
         }
+        // 非同源第三方图床绝不发送 X-Plex-Token / X-Plex-* 请求头
+        let req_headers = if same_host {
+            self.build_headers(false)
+        } else {
+            clean_image_headers()
+        };
         let resp = send_with_safe_redirects(
             &self.http,
             Method::GET,
             trimmed,
-            self.build_headers(false),
+            req_headers,
             None,
+            self.proxy_configured,
         )
         .await
         .ok()?;
@@ -3501,10 +3528,30 @@ mod tests {
 
     #[test]
     fn enforces_ssrf_guard_for_image_urls() {
-        assert!(is_safe_image_url("https://metadata-static.plex.tv/a.jpg", Some("metadata.provider.plex.tv")));
-        assert!(is_safe_image_url("http://127.0.0.1:9999/img/a.jpg", Some("127.0.0.1")));
-        assert!(!is_safe_image_url("http://127.0.0.1:9999/img/a.jpg", Some("metadata.provider.plex.tv")));
-        assert!(!is_safe_image_url("http://169.254.169.254/latest/meta-data", Some("metadata.provider.plex.tv")));
+        assert!(is_safe_image_url(
+            "https://metadata-static.plex.tv/a.jpg",
+            Some("https://metadata.provider.plex.tv")
+        ));
+        assert!(is_safe_image_url(
+            "http://127.0.0.1:9999/img/a.jpg",
+            Some("http://127.0.0.1:9999")
+        ));
+        assert!(!is_safe_image_url(
+            "http://127.0.0.1:9999/img/a.jpg",
+            Some("https://metadata.provider.plex.tv")
+        ));
+        assert!(!is_safe_image_url(
+            "http://169.254.169.254/latest/meta-data",
+            Some("https://metadata.provider.plex.tv")
+        ));
+        assert!(!is_safe_image_url(
+            "http://100.64.0.1/a.jpg",
+            Some("https://metadata.provider.plex.tv")
+        ));
+        assert!(!is_safe_image_url(
+            "http://[::ffff:127.0.0.1]/a.jpg",
+            Some("https://metadata.provider.plex.tv")
+        ));
         assert!(!is_safe_image_url("file:///etc/passwd", None));
     }
 

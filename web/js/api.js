@@ -147,6 +147,22 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  async function streamDownload(path, ticketPayload, filename) {
+    const res = await api('/api/admin/download-ticket', {
+      method: 'POST',
+      body: JSON.stringify(ticketPayload),
+    });
+    const sep = path.includes('?') ? '&' : '?';
+    const dlUrl = `${path}${sep}ticket=${encodeURIComponent(res.ticket)}`;
+    const a = document.createElement('a');
+    a.href = dlUrl;
+    if (filename) a.download = filename;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
   let modalCloseCallbacks = [];
 
   function onModalClose(fn) {
@@ -415,6 +431,7 @@
     setWebPrefs,
     api,
     downloadFile,
+    streamDownload,
     proxyImageUrl,
     openModal,
     closeModal,
