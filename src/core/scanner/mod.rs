@@ -1904,9 +1904,16 @@ mod symlink_scan_tests {
         assert!(states1.contains_key(&expected_path));
 
         // 2. 模拟 Watcher 传入 canonicalize 后的真实物理目录路径执行局部扫描：不得重复入库
-        let job2 = scan_library_dirs_with_probe(&db, &paths, &lib.id, &[film_dir.clone()], None, None)
-            .await
-            .unwrap();
+        let job2 = scan_library_dirs_with_probe(
+            &db,
+            &paths,
+            &lib.id,
+            std::slice::from_ref(&film_dir),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(job2.status, "completed");
         let states2 = db.list_library_file_scan_states(&lib.id).unwrap();
         assert_eq!(states2.len(), 1, "软链局部扫描不得产生重复 media_files");

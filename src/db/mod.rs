@@ -572,13 +572,12 @@ impl Database {
             let _ = std::fs::remove_file(&staging);
             let _ = std::fs::remove_file(&wal_path);
             let _ = std::fs::remove_file(&shm_path);
-            if overwrite_from_pre {
-                if std::fs::copy(&pre_path, &staging)
+            if overwrite_from_pre
+                && std::fs::copy(&pre_path, &staging)
                     .and_then(|_| std::fs::rename(&staging, self.db_path.as_path()))
                     .is_err()
-                {
-                    let _ = std::fs::remove_file(&staging);
-                }
+            {
+                let _ = std::fs::remove_file(&staging);
             }
             if let Ok(reopened) = Connection::open(self.db_path.as_path()) {
                 let _ = reopened.execute_batch(WRITE_PRAGMAS);
