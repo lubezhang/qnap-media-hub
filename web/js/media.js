@@ -250,12 +250,12 @@
       const grid = $('#b-grid', root);
       if (!grid || !grid.isConnected) return;
       grid.className = densityClass();
-      if (appended && appended.length && grid.querySelector('[data-id]')) {
+      if (appended && appended.length && grid.querySelector('[data-item-id]')) {
         const frag = document.createElement('div');
         frag.innerHTML = appended.map((i) => renderPosterCard(i)).join('');
+        bindPosterClicks(frag, appended);
         const newNodes = Array.from(frag.children);
         newNodes.forEach((n) => grid.appendChild(n));
-        bindPosterClicks(grid, appended);
       } else {
         grid.innerHTML = items.length ? items.map((i) => renderPosterCard(i)).join('') : '<div class="muted">未找到匹配媒体</div>';
         bindPosterClicks(grid, items);

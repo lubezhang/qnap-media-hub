@@ -42,8 +42,17 @@ async fn handle_admin_ws(
     mut event_rx: tokio::sync::broadcast::Receiver<crate::core::events::ServerEvent>,
     mut log_rx: tokio::sync::broadcast::Receiver<crate::core::log_capture::LogEntry>,
 ) {
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(35));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                // 发送轻量应用层心跳帧以刷新前端 120s 看门狗，避免空闲页面周期性断连重连
+                if socket.send(Message::Text(r#"{"channel":"ping"}"#.into())).await.is_err() {
+                    break;
+                }
+            }
             ev = event_rx.recv() => {
                 match ev {
                     Ok(event) => {

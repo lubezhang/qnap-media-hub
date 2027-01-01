@@ -29,6 +29,13 @@ pub struct LibraryNfoExportSummary {
 fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
+        // 剔除 XML 1.0 禁止的控制字符（保留 \t \n \r），防止导出的 .nfo 被 Kodi/Infuse 拒绝解析
+        if (ch < '\u{20}' && !matches!(ch, '\t' | '\n' | '\r'))
+            || ch == '\u{FFFE}'
+            || ch == '\u{FFFF}'
+        {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -76,23 +83,38 @@ fn push_people_xml(out: &mut String, item: &MediaItemRecord) {
 }
 
 fn push_unique_ids(out: &mut String, item: &MediaItemRecord) {
-    if let Some(ref tmdb) = item.tmdb_id {
-        if !tmdb.trim().is_empty() {
-            out.push_str(&format!(
-                "  <uniqueid type=\"tmdb\" default=\"true\">{}</uniqueid>\n",
-                xml_escape(tmdb.trim())
-            ));
-            push_tag(out, "  ", "tmdbid", tmdb.trim());
+    let mut wrote_default = false;
+    if let Some(ref raw) = item.tmdb_id {
+        let t = raw.trim();
+        if !t.is_empty() {
+            if t.bytes().all(|b| b.is_ascii_digit()) {
+                out.push_str(&format!(
+                    "  <uniqueid type=\"tmdb\" default=\"true\">{}</uniqueid>\n",
+                    xml_escape(t)
+                ));
+                push_tag(out, "  ", "tmdbid", t);
+                wrote_default = true;
+            } else if let Some(tvm) = t.strip_prefix("tvmaze:") {
+                let id_clean = tvm.trim();
+                if !id_clean.is_empty() {
+                    out.push_str(&format!(
+                        "  <uniqueid type=\"tvmaze\" default=\"true\">{}</uniqueid>\n",
+                        xml_escape(id_clean)
+                    ));
+                    wrote_default = true;
+                }
+            }
         }
     }
     if let Some(ref imdb) = item.imdb_id {
-        if !imdb.trim().is_empty() {
-            let def = if item.tmdb_id.is_none() { "true" } else { "false" };
+        let id_clean = imdb.trim();
+        if !id_clean.is_empty() {
+            let def = if wrote_default { "false" } else { "true" };
             out.push_str(&format!(
                 "  <uniqueid type=\"imdb\" default=\"{def}\">{}</uniqueid>\n",
-                xml_escape(imdb.trim())
+                xml_escape(id_clean)
             ));
-            push_tag(out, "  ", "imdbid", imdb.trim());
+            push_tag(out, "  ", "imdbid", id_clean);
         }
     }
 }
@@ -301,12 +323,9 @@ fn copy_artwork_if_needed(
 fn infer_series_dir(ep_path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let canon = fs::canonicalize(ep_path).unwrap_or_else(|_| ep_path.to_path_buf());
     for root in roots {
-        if let Ok(rel) = canon.strip_prefix(root) {
-            if let Some(first) = rel.components().next() {
-                let candidate = root.join(first.as_os_str());
-                if candidate.is_dir() {
-                    return Some(candidate);
-                }
+        if let Some(dir) = crate::core::parser::infer_series_dir(root, &canon) {
+            if dir.is_dir() {
+                return Some(dir);
             }
         }
     }
@@ -540,4 +559,55 @@ pub fn export_library_nfo(
         }
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{ImagePaths, MediaItemRecord};
+
+    #[test]
+    fn nfo_strips_illegal_xml_control_chars_and_classifies_non_tmdb_ids() {
+        let item = MediaItemRecord {
+            id: "s1".to_string(),
+            library_id: "l1".to_string(),
+            parent_id: None,
+            series_id: None,
+            item_type: "Series".to_string(),
+            title: "测试\x00剧集\x07".to_string(),
+            original_title: None,
+            sort_title: "测试剧集".to_string(),
+            year: Some(2024),
+            overview: Some("第一行\n第二行\x0B非法控制符".to_string()),
+            premiere_date: None,
+            runtime_ticks: None,
+            rating: None,
+            season_number: None,
+            episode_number: None,
+            tmdb_id: Some("tvmaze:12345".to_string()),
+            imdb_id: Some("tt9999999".to_string()),
+            plex_guid: None,
+            metadata_locked: false,
+            genres: vec![],
+            people: vec![],
+            studios: vec![],
+            image_paths: ImagePaths::default(),
+            trashed_at: None,
+            tagline: None,
+            content_rating: None,
+            locked_fields: vec![],
+            labels: vec![],
+            item_prefs: serde_json::json!({}),
+            date_added: String::new(),
+            updated_at: String::new(),
+        };
+        let xml = render_tvshow_nfo(&item);
+        assert!(!xml.contains('\x00'));
+        assert!(!xml.contains('\x07'));
+        assert!(!xml.contains('\x0B'));
+        assert!(xml.contains("<title>测试剧集</title>"));
+        assert!(xml.contains("<uniqueid type=\"tvmaze\" default=\"true\">12345</uniqueid>"));
+        assert!(!xml.contains("<tmdbid>"));
+        assert!(xml.contains("<uniqueid type=\"imdb\" default=\"false\">tt9999999</uniqueid>"));
+    }
 }

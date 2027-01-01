@@ -7,7 +7,6 @@ use axum::response::{IntoResponse, Response};
 
 use crate::api::plex::require_plex_user;
 use crate::api::plex::xml::{media_container, respond, PlexNode};
-use crate::api::stream::serve_file_with_range;
 use crate::api::{json_error, AppState, SERVER_VERSION};
 use crate::auth::acl;
 use crate::core::scanner;
@@ -613,14 +612,19 @@ pub async fn library_part_file(
     }
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let etag = format!("\"{}-{}\"", file.size, file.mtime_ms);
-    let (resp, bytes_sent) =
-        serve_file_with_range(path, &method, &headers, mime.as_ref(), etag, None).await;
-    if bytes_sent > 0 {
-        state
-            .sessions
-            .add_bytes_sent(&state.db, &user.id, &file.item_id, bytes_sent as i64);
-    }
-    resp
+    crate::api::stream::serve_file_with_range_tracked(
+        path,
+        &method,
+        &headers,
+        mime.as_ref(),
+        etag,
+        None,
+        state.sessions.clone(),
+        state.db.clone(),
+        user.id,
+        file.item_id,
+    )
+    .await
 }
 
 // ---------- Photo Transcode (Local image resize with cache, pure Rust) ----------
@@ -654,10 +658,22 @@ pub async fn photo_transcode(
         return json_error(StatusCode::BAD_REQUEST, "不支持的图片路径");
     }
     let item_id = parts[2];
-    if !acl::can_access_item(&state.db, &user, item_id).unwrap_or(false) {
+    let can_access = acl::can_access_item(&state.db, &user, item_id).unwrap_or(false)
+        || state
+            .db
+            .get_collection(item_id)
+            .ok()
+            .flatten()
+            .is_some_and(|c| {
+                c.library_id
+                    .as_deref()
+                    .map(|lid| acl::can_access_library(&state.db, &user, lid).unwrap_or(false))
+                    .unwrap_or(true)
+            });
+    if !can_access {
         return json_error(StatusCode::FORBIDDEN, "无权访问该图片");
     }
-    let img_kind = parts[3];
+    let img_kind = parts[3].split('?').next().unwrap_or(parts[3]);
     let Some(src_path) = resolve_local_image_path(&state, item_id, img_kind) else {
         return StatusCode::NOT_FOUND.into_response();
     };

@@ -4,6 +4,7 @@
   let activeItem = null;
   let activeToken = '';
   let activeVideo = null;
+  let stoppedReported = false;
 
   const $ = (sel) => document.querySelector(sel);
 
@@ -36,7 +37,7 @@
     return `/api/stream/subtitles/${encodeURIComponent(itemId)}/${encodeURIComponent(fileId)}/${subIndex}.vtt?${q.toString()}`;
   }
 
-  function reportState(endpoint, positionTicks, { keepalive = false } = {}) {
+  function reportState(endpoint, positionTicks, { keepalive = false, isPaused = false } = {}) {
     if (!activeItem || !activeToken) return;
     try {
       fetch(endpoint, {
@@ -49,6 +50,7 @@
         body: JSON.stringify({
           ItemId: activeItem.id,
           PositionTicks: Math.max(0, Math.round(positionTicks)),
+          IsPaused: Boolean(isPaused),
         }),
       }).then((res) => {
         if (res.status === 401) window.QnapApp?.logout?.();
@@ -67,7 +69,9 @@
     }
   }
 
-  function closePlayer() {
+  function closePlayer({ skipCallback = false } = {}) {
+    const modal = $('#player-modal');
+    const wasOpen = Boolean(activeItem || activeVideo || (modal && !modal.classList.contains('hidden')));
     stopReporting();
     if (activeVideo) {
       const prevItem = activeItem;
@@ -77,8 +81,10 @@
       activeVideo.onloadedmetadata = null;
       activeVideo.onended = null;
       activeVideo.onpause = null;
+      activeVideo.onplay = null;
       activeVideo.onseeked = null;
-      if (prevItem) {
+      if (prevItem && !stoppedReported) {
+        stoppedReported = true;
         reportState('/Sessions/Playing/Stopped', posTicks, { keepalive: true });
       }
       activeVideo.pause();
@@ -87,17 +93,20 @@
       activeVideo.load();
     }
     activeTrackEls = [];
-    const modal = $('#player-modal');
     if (modal) modal.classList.add('hidden');
     activeItem = null;
     activeVideo = null;
-    if (typeof window.__onPlayerClosed === 'function') {
-      window.__onPlayerClosed();
+    stoppedReported = false;
+    const cb = window.__onPlayerClosed;
+    window.__onPlayerClosed = null;
+    if (wasOpen && !skipCallback && typeof cb === 'function') {
+      cb();
     }
   }
 
   function openPlayer({ item, file, startTicks = 0, selectedSubtitleKey = null, token, onClose }) {
-    if (activeItem && activeVideo) {
+    if (activeItem && activeVideo && !stoppedReported) {
+      stoppedReported = true;
       reportState('/Sessions/Playing/Stopped', (activeVideo.currentTime || 0) * TICKS_PER_SEC, { keepalive: true });
       stopReporting();
     }
@@ -105,6 +114,7 @@
     window.__onPlayerClosed = onClose;
     activeItem = item;
     activeToken = token;
+    stoppedReported = false;
 
     const wp = getWebPrefs();
     const modal = $('#player-modal');
@@ -191,14 +201,20 @@
     };
 
     video.onpause = () => {
-      if (activeItem && !video.ended) {
-        reportState('/Sessions/Playing/Progress', (video.currentTime || 0) * TICKS_PER_SEC);
+      if (activeItem && !video.ended && !stoppedReported) {
+        reportState('/Sessions/Playing/Progress', (video.currentTime || 0) * TICKS_PER_SEC, { isPaused: true });
+      }
+    };
+
+    video.onplay = () => {
+      if (activeItem && !stoppedReported) {
+        reportState('/Sessions/Playing/Progress', (video.currentTime || 0) * TICKS_PER_SEC, { isPaused: false });
       }
     };
 
     video.onseeked = () => {
-      if (activeItem) {
-        reportState('/Sessions/Playing/Progress', (video.currentTime || 0) * TICKS_PER_SEC);
+      if (activeItem && !stoppedReported) {
+        reportState('/Sessions/Playing/Progress', (video.currentTime || 0) * TICKS_PER_SEC, { isPaused: Boolean(video.paused) });
       }
     };
 
@@ -209,8 +225,11 @@
     };
 
     video.onended = () => {
-      const durTicks = (video.duration || 0) * TICKS_PER_SEC;
-      reportState('/Sessions/Playing/Stopped', durTicks);
+      if (!stoppedReported) {
+        stoppedReported = true;
+        const durTicks = (video.duration || 0) * TICKS_PER_SEC;
+        reportState('/Sessions/Playing/Stopped', durTicks);
+      }
       stopReporting();
     };
 
@@ -226,14 +245,15 @@
 
   document.addEventListener('DOMContentLoaded', () => {
     const closeBtn = $('#player-close');
-    if (closeBtn) closeBtn.onclick = closePlayer;
+    if (closeBtn) closeBtn.onclick = () => closePlayer();
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !$('#player-modal').classList.contains('hidden')) {
         closePlayer();
       }
     });
     window.addEventListener('pagehide', () => {
-      if (activeItem && activeVideo) {
+      if (activeItem && activeVideo && !stoppedReported) {
+        stoppedReported = true;
         reportState('/Sessions/Playing/Stopped', (activeVideo.currentTime || 0) * TICKS_PER_SEC, { keepalive: true });
       }
     });

@@ -32,6 +32,7 @@ pub const AGENT_PUBLIC: &str = "public";
 // Webhook 事件常量
 pub const WEBHOOK_EVENT_PLAY: &str = "media.play";
 pub const WEBHOOK_EVENT_PAUSE: &str = "media.pause";
+pub const WEBHOOK_EVENT_RESUME: &str = "media.resume";
 pub const WEBHOOK_EVENT_STOP: &str = "media.stop";
 pub const WEBHOOK_EVENT_SCROBBLE: &str = "media.scrobble";
 pub const WEBHOOK_EVENT_LIBRARY_NEW: &str = "library.new";
@@ -505,6 +506,7 @@ fn build_catalog() -> DictionaryCatalog {
         webhook_events: vec![
             DictOption::basic(WEBHOOK_EVENT_PLAY, "开始播放"),
             DictOption::basic(WEBHOOK_EVENT_PAUSE, "暂停播放"),
+            DictOption::basic(WEBHOOK_EVENT_RESUME, "恢复播放"),
             DictOption::basic(WEBHOOK_EVENT_STOP, "停止播放"),
             DictOption::basic(WEBHOOK_EVENT_SCROBBLE, "自动已看"),
             DictOption::basic(WEBHOOK_EVENT_LIBRARY_NEW, "媒体库更新"),
@@ -997,6 +999,7 @@ pub fn webhook_event_for_playback_state(state: &str) -> Option<&'static str> {
     match state {
         "playing" => Some(WEBHOOK_EVENT_PLAY),
         "paused" => Some(WEBHOOK_EVENT_PAUSE),
+        "resumed" | "resume" => Some(WEBHOOK_EVENT_RESUME),
         "stopped" => Some(WEBHOOK_EVENT_STOP),
         "scrobble" => Some(WEBHOOK_EVENT_SCROBBLE),
         _ => None,

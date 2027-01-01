@@ -55,15 +55,28 @@ pub(crate) async fn serve_resized_image_cached(
 
     let cache_dir = paths.images_dir.join("thumbs");
     let cache_key = crate::db::stable_id(&format!("{src_path}:{src_size}:{src_mtime_ms}:{w}x{h}"));
-    let cache_file = cache_dir.join(format!("{cache_key}.jpg"));
+    let cache_jpg = cache_dir.join(format!("{cache_key}.jpg"));
+    let cache_png = cache_dir.join(format!("{cache_key}.png"));
     let etag = format!("\"{cache_key}\"");
 
-    if tokio::fs::try_exists(&cache_file).await.unwrap_or(false) {
+    if tokio::fs::try_exists(&cache_jpg).await.unwrap_or(false) {
         return serve_file_with_range(
-            &cache_file,
+            &cache_jpg,
             method,
             headers,
             "image/jpeg",
+            etag,
+            Some("public, max-age=604800"),
+        )
+        .await
+        .0;
+    }
+    if tokio::fs::try_exists(&cache_png).await.unwrap_or(false) {
+        return serve_file_with_range(
+            &cache_png,
+            method,
+            headers,
+            "image/png",
             etag,
             Some("public, max-age=604800"),
         )
@@ -90,12 +103,24 @@ pub(crate) async fn serve_resized_image_cached(
     };
 
     // Double-Checked Locking：避免并发请求重复解码同一图片
-    if tokio::fs::try_exists(&cache_file).await.unwrap_or(false) {
+    if tokio::fs::try_exists(&cache_jpg).await.unwrap_or(false) {
         return serve_file_with_range(
-            &cache_file,
+            &cache_jpg,
             method,
             headers,
             "image/jpeg",
+            etag,
+            Some("public, max-age=604800"),
+        )
+        .await
+        .0;
+    }
+    if tokio::fs::try_exists(&cache_png).await.unwrap_or(false) {
+        return serve_file_with_range(
+            &cache_png,
+            method,
+            headers,
+            "image/png",
             etag,
             Some("public, max-age=604800"),
         )
@@ -108,24 +133,36 @@ pub(crate) async fn serve_resized_image_cached(
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    let resized = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+    let resized = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), String> {
         let img = image::load_from_memory(&raw_bytes).map_err(|e| e.to_string())?;
         let thumb = img.resize(w, h, image::imageops::FilterType::Triangle);
         let mut buf = std::io::Cursor::new(Vec::new());
-        thumb
-            .write_to(&mut buf, image::ImageFormat::Jpeg)
-            .map_err(|e| e.to_string())?;
-        Ok(buf.into_inner())
+        if thumb.color().has_alpha() {
+            thumb
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            Ok((buf.into_inner(), true))
+        } else {
+            image::DynamicImage::ImageRgb8(thumb.to_rgb8())
+                .write_to(&mut buf, image::ImageFormat::Jpeg)
+                .map_err(|e| e.to_string())?;
+            Ok((buf.into_inner(), false))
+        }
     })
     .await;
 
     match resized {
-        Ok(Ok(jpg_bytes)) => {
+        Ok(Ok((out_bytes, is_png))) => {
             let _ = tokio::fs::create_dir_all(&cache_dir).await;
+            let (cache_file, content_type) = if is_png {
+                (&cache_png, "image/png")
+            } else {
+                (&cache_jpg, "image/jpeg")
+            };
             let tmp_file =
                 cache_dir.join(format!(".{cache_key}.{}.tmp", uuid::Uuid::new_v4().simple()));
-            if tokio::fs::write(&tmp_file, &jpg_bytes).await.is_ok()
-                && tokio::fs::rename(&tmp_file, &cache_file).await.is_err()
+            if tokio::fs::write(&tmp_file, &out_bytes).await.is_ok()
+                && tokio::fs::rename(&tmp_file, cache_file).await.is_err()
             {
                 let _ = tokio::fs::remove_file(&tmp_file).await;
             }
@@ -138,15 +175,15 @@ pub(crate) async fn serve_resized_image_cached(
                         .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
                 }
             }
-            let len = jpg_bytes.len();
+            let len = out_bytes.len();
             let body = if method == Method::HEAD {
                 Body::empty()
             } else {
-                Body::from(jpg_bytes)
+                Body::from(out_bytes)
             };
             Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"))
+                .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
                 .header(header::CONTENT_LENGTH, len.to_string())
                 .header(header::ETAG, etag)
                 .header(
@@ -390,6 +427,163 @@ pub async fn serve_file_with_range(
     }
 }
 
+struct StreamByteFlusher {
+    sessions: crate::core::events::SessionTracker,
+    db: crate::db::Database,
+    user_id: String,
+    item_id: String,
+    pending: u64,
+}
+
+impl StreamByteFlusher {
+    const FLUSH_THRESHOLD: u64 = 512 * 1024;
+
+    fn record(&mut self, n: u64) {
+        self.pending = self.pending.saturating_add(n);
+        if self.pending >= Self::FLUSH_THRESHOLD {
+            let chunk = self.pending;
+            self.pending = 0;
+            self.sessions
+                .add_bytes_sent(&self.db, &self.user_id, &self.item_id, chunk as i64);
+        }
+    }
+}
+
+impl Drop for StreamByteFlusher {
+    fn drop(&mut self) {
+        if self.pending > 0 {
+            let chunk = self.pending;
+            self.pending = 0;
+            self.sessions
+                .add_bytes_sent(&self.db, &self.user_id, &self.item_id, chunk as i64);
+        }
+    }
+}
+
+fn wrap_counted_stream<S>(
+    stream: S,
+    sessions: crate::core::events::SessionTracker,
+    db: crate::db::Database,
+    user_id: String,
+    item_id: String,
+) -> Body
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let mut flusher = StreamByteFlusher {
+        sessions,
+        db,
+        user_id,
+        item_id,
+        pending: 0,
+    };
+    let counted = stream.inspect(move |res| {
+        if let Ok(buf) = res {
+            flusher.record(buf.len() as u64);
+        }
+    });
+    Body::from_stream(counted)
+}
+
+/// 附带真实流式字节计数的 Range 文件下发：按实际发送给客户端的 chunk 累计 `bytes_sent`，
+/// 避免建立流瞬间就计入整个 `body_len` 导致 Seek/中断时流量统计严重虚高。
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_file_with_range_tracked(
+    path: &Path,
+    method: &Method,
+    headers: &HeaderMap,
+    content_type: &str,
+    etag: String,
+    cache_control: Option<&str>,
+    sessions: crate::core::events::SessionTracker,
+    db: crate::db::Database,
+    user_id: String,
+    item_id: String,
+) -> Response {
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(m) if m.is_file() => m,
+        _ => return json_error(StatusCode::NOT_FOUND, "媒体文件不存在或不可读"),
+    };
+    let total_len = meta.len();
+
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        if inm.trim() == etag {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+        }
+    }
+
+    let range_opt = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        Some(raw) => match parse_single_range(raw, total_len) {
+            Some(Ok(r)) => Some(r),
+            Some(Err(())) => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+            }
+            None => None,
+        },
+        None => None,
+    };
+
+    let (status, body_len) = match range_opt {
+        Some(r) => (StatusCode::PARTIAL_CONTENT, r.end - r.start + 1),
+        None => (StatusCode::OK, total_len),
+    };
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, body_len.to_string())
+        .header(header::ETAG, etag);
+    if let Some(cc) = cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cc);
+    }
+    if let Some(r) = range_opt {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", r.start, r.end, total_len),
+        );
+    }
+
+    if *method == Method::HEAD {
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let mut file = match File::open(path).await {
+        Ok(f) => f,
+        Err(_) => return json_error(StatusCode::NOT_FOUND, "打开媒体文件失败"),
+    };
+
+    if let Some(r) = range_opt {
+        if file.seek(SeekFrom::Start(r.start)).await.is_err() {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "定位文件偏移失败");
+        }
+        let limited = file.take(body_len);
+        let stream = ReaderStream::with_capacity(limited, STREAM_CHUNK_SIZE);
+        builder
+            .body(wrap_counted_stream(stream, sessions, db, user_id, item_id))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        let stream = ReaderStream::with_capacity(file, STREAM_CHUNK_SIZE);
+        builder
+            .body(wrap_counted_stream(stream, sessions, db, user_id, item_id))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+}
+
 pub async fn stream_video(
     State(state): State<AppState>,
     AxumPath(item_id): AxumPath<String>,
@@ -411,13 +605,19 @@ pub async fn stream_video(
         let path = Path::new(&ex.path);
         let ct = video_content_type(path);
         let etag = format!("\"{}-{}\"", ex.size, ex.mtime_ms);
-        let (resp, bytes_sent) = serve_file_with_range(path, &method, &headers, ct, etag, None).await;
-        if bytes_sent > 0 {
-            state
-                .sessions
-                .add_bytes_sent(&state.db, &user.id, &ex.item_id, bytes_sent as i64);
-        }
-        return resp;
+        return serve_file_with_range_tracked(
+            path,
+            &method,
+            &headers,
+            ct,
+            etag,
+            None,
+            state.sessions.clone(),
+            state.db.clone(),
+            user.id,
+            ex.item_id,
+        )
+        .await;
     }
     if !acl::can_access_item(&state.db, &user, &item_id).unwrap_or(false) {
         return json_error(StatusCode::FORBIDDEN, "无权访问该媒体条目");
@@ -450,13 +650,27 @@ pub async fn stream_video(
     let path = Path::new(&file.path);
     let ct = video_content_type(path);
     let etag = format!("\"{}-{}\"", file.size, file.mtime_ms);
-    let (resp, bytes_sent) = serve_file_with_range(path, &method, &headers, ct, etag, None).await;
-    if bytes_sent > 0 {
-        state
-            .sessions
-            .add_bytes_sent(&state.db, &user.id, &item_id, bytes_sent as i64);
+    serve_file_with_range_tracked(
+        path,
+        &method,
+        &headers,
+        ct,
+        etag,
+        None,
+        state.sessions.clone(),
+        state.db.clone(),
+        user.id,
+        item_id,
+    )
+    .await
+}
+
+fn decode_subtitle_to_utf8(bytes: &[u8], fmt: &str, lang_hint: Option<&str>) -> String {
+    match crate::core::subtitle_pack::normalize_subtitle_bytes_with_hint(bytes, fmt, lang_hint) {
+        Ok(utf8) => String::from_utf8(utf8)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
-    resp
 }
 
 pub async fn stream_subtitle(
@@ -592,9 +806,9 @@ pub async fn stream_subtitle(
             Ok(b) => b,
             Err(_) => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
         };
-        let text = String::from_utf8_lossy(&bytes);
+        let text = decode_subtitle_to_utf8(&bytes, &src_fmt, sub.language.as_deref());
         let mut body_str = if matches!(src_fmt.as_str(), "vtt" | "webvtt") {
-            text.into_owned()
+            text
         } else if src_fmt == "srt" {
             probe::srt_to_webvtt(&text)
         } else {
@@ -642,7 +856,7 @@ pub async fn stream_subtitle(
             Ok(b) => b,
             Err(_) => return json_error(StatusCode::NOT_FOUND, "读取字幕文件失败"),
         };
-        let text = String::from_utf8_lossy(&bytes);
+        let text = decode_subtitle_to_utf8(&bytes, &src_fmt, sub.language.as_deref());
         let body_bytes = probe::ass_to_srt(&text).into_bytes();
         let len = body_bytes.len();
         let builder = Response::builder()
@@ -669,6 +883,49 @@ pub async fn stream_subtitle(
             c
         }
     };
+    if matches!(src_fmt.as_str(), "srt" | "ass" | "ssa" | "vtt" | "webvtt")
+        && headers.get(header::RANGE).is_none()
+    {
+        if let Ok(meta) = tokio::fs::metadata(path).await {
+            if meta.is_file() && meta.len() <= MAX_SUBTITLE_CONVERT_BYTES {
+                if let Ok(bytes) = tokio::fs::read(path).await {
+                    let needs_transcode = std::str::from_utf8(&bytes).is_err()
+                        || bytes.starts_with(&[0xFF, 0xFE])
+                        || bytes.starts_with(&[0xFE, 0xFF]);
+                    if needs_transcode {
+                        if let Some(inm) =
+                            headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                        {
+                            if inm.trim() == etag {
+                                return Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .header(header::ETAG, etag)
+                                    .body(Body::empty())
+                                    .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+                            }
+                        }
+                        let body_bytes =
+                            decode_subtitle_to_utf8(&bytes, &src_fmt, sub.language.as_deref())
+                                .into_bytes();
+                        let len = body_bytes.len();
+                        let body = if method == Method::HEAD {
+                            Body::empty()
+                        } else {
+                            Body::from(body_bytes)
+                        };
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, ct)
+                            .header(header::CONTENT_LENGTH, len.to_string())
+                            .header(header::ETAG, etag)
+                            .header(header::CACHE_CONTROL, "public, max-age=3600")
+                            .body(body)
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
+                }
+            }
+        }
+    }
     serve_file_with_range(path, &method, &headers, ct, etag, Some("public, max-age=3600"))
         .await
         .0
@@ -746,12 +1003,12 @@ pub async fn stream_subtitle_vtt(
     };
     let fmt = sub.format.to_ascii_lowercase();
     let vtt_body = if fmt == "vtt" {
-        String::from_utf8_lossy(&bytes).into_owned()
+        decode_subtitle_to_utf8(&bytes, &fmt, sub.language.as_deref())
     } else if fmt == "srt" {
-        let text = String::from_utf8_lossy(&bytes);
+        let text = decode_subtitle_to_utf8(&bytes, &fmt, sub.language.as_deref());
         probe::srt_to_webvtt(&text)
     } else if fmt == "ass" || fmt == "ssa" {
-        let text = String::from_utf8_lossy(&bytes);
+        let text = decode_subtitle_to_utf8(&bytes, &fmt, sub.language.as_deref());
         probe::ass_to_webvtt(&text)
     } else {
         return json_error(

@@ -127,8 +127,9 @@
         addItem('activity', '分析媒体', () => analyzeSingleItem(item.id));
       }
       if (t === 'Movie' || t === 'Series') {
-        addItem('sparkles', item.tmdb_id || item.imdb_id ? '修复匹配…' : '匹配元数据…', () => openFixMatchModal(item));
-        if (item.tmdb_id || item.imdb_id) {
+        const hasMatchId = Boolean(item.tmdb_id || item.imdb_id || item.plex_guid);
+        addItem('sparkles', hasMatchId ? '修复匹配…' : '匹配元数据…', () => openFixMatchModal(item));
+        if (hasMatchId) {
           addItem('unlock', '取消匹配', () => unmatchItem(item.id));
         }
       }
@@ -1867,6 +1868,7 @@
 
   async function openBatchSubtitleModal(itemId) {
     const body = openModal('批量下载中文字幕', '<div class="loading-box muted">正在分析字幕覆盖情况…</div>', { size: 'large-modal' });
+    const myModalSeq = window.QI.getModalSeq?.();
     let pollTimer = null;
     let currentJobId = null;
     const stopPoll = () => {
@@ -1880,10 +1882,12 @@
     try {
       summary = await api(`/api/admin/media/${encodeURIComponent(itemId)}/subtitles/summary`);
     } catch (e) {
+      if (myModalSeq !== undefined && window.QI.getModalSeq?.() !== myModalSeq) return;
       body.innerHTML = `<div class="error-text">${escapeHtml(e.message)}</div><div class="actions"><button type="button" class="btn" id="bs-close">关闭</button></div>`;
       $('#bs-close', body).onclick = closeModal;
       return;
     }
+    if (myModalSeq !== undefined && window.QI.getModalSeq?.() !== myModalSeq) return;
 
     const isSeriesLike = summary.item_type === 'Series' || summary.item_type === 'Season';
     const prov = summary.providers || {};

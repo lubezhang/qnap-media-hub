@@ -328,17 +328,26 @@ impl SubtitleBatchManager {
 
         {
             let mut list = self.inner.lock().map_err(|_| "字幕任务管理器锁异常".to_string())?;
+            // 单次持锁二次复查，彻底消除并发 start_batch_job 的 TOCTOU 双任务竞态
+            if let Some(existing) = list.iter().find(|e| {
+                e.snapshot.target_item_id == target_item_id
+                    && matches!(e.snapshot.status.as_str(), "running" | "paused")
+            }) {
+                return Ok(existing.snapshot.clone());
+            }
             list.push(JobEntry {
                 snapshot: snapshot.clone(),
                 cancelled: cancelled.clone(),
                 control,
             });
-            if list.len() > MAX_JOB_HISTORY {
+            while list.len() > MAX_JOB_HISTORY {
                 if let Some(pos) = list
                     .iter()
                     .position(|e| !matches!(e.snapshot.status.as_str(), "running" | "paused"))
                 {
                     list.remove(pos);
+                } else {
+                    break;
                 }
             }
         }

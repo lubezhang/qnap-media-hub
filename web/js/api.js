@@ -164,6 +164,11 @@
   }
 
   let modalCloseCallbacks = [];
+  let modalSeq = 0;
+
+  function getModalSeq() {
+    return modalSeq;
+  }
 
   function onModalClose(fn) {
     if (typeof fn === 'function') modalCloseCallbacks.push(fn);
@@ -178,6 +183,7 @@
   }
 
   function openModal(title, bodyHtml, { size = '' } = {}) {
+    modalSeq += 1;
     runModalCloseCallbacks();
     const card = $('#generic-modal-card');
     card.className = `modal-card ${size}`;
@@ -188,6 +194,7 @@
   }
 
   function closeModal() {
+    modalSeq += 1;
     $('#generic-modal').classList.add('hidden');
     runModalCloseCallbacks();
   }
@@ -435,6 +442,7 @@
     proxyImageUrl,
     openModal,
     closeModal,
+    getModalSeq,
     onModalClose,
     confirmDialog,
     connectWs,

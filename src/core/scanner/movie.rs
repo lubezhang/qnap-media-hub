@@ -53,7 +53,11 @@ pub(super) async fn process_movie(
         None
     };
 
-    let mut image_paths = nfo::discover_movie_images(video_path);
+    let mut image_paths = if allow_local_assets {
+        nfo::discover_movie_images(video_path)
+    } else {
+        crate::db::ImagePaths::default()
+    };
 
     let raw_nfo_title = nfo_meta
         .as_ref()
@@ -461,21 +465,46 @@ pub(super) async fn process_movie(
         .ok()
         .flatten()
         .map(|it| it.image_paths);
-    let already_has_primary = image_paths.primary.is_some()
-        || existing_item_imgs
+    let need_primary = image_paths.primary.is_none()
+        && existing_item_imgs
             .as_ref()
             .and_then(|im| im.primary.as_ref())
-            .is_some();
-    if !already_has_primary {
+            .is_none();
+    let need_backdrop = image_paths.backdrop.is_none()
+        && existing_item_imgs
+            .as_ref()
+            .and_then(|im| im.backdrop.as_ref())
+            .is_none();
+    let need_logo = image_paths.logo.is_none()
+        && existing_item_imgs
+            .as_ref()
+            .and_then(|im| im.logo.as_ref())
+            .is_none();
+    if need_primary || need_backdrop || need_logo {
+        let p_arg = if need_primary {
+            pending_poster.as_deref()
+        } else {
+            None
+        };
+        let b_arg = if need_backdrop {
+            pending_backdrop.as_deref()
+        } else {
+            None
+        };
+        let l_arg = if need_logo {
+            pending_logo.as_deref()
+        } else {
+            None
+        };
         match pending_art_source {
             Some("plex") => {
                 if let Some(pa) = plex_agent {
                     pa.cache_images(
                         &paths.images_dir,
                         &item_id,
-                        pending_poster.as_deref(),
-                        pending_backdrop.as_deref(),
-                        pending_logo.as_deref(),
+                        p_arg,
+                        b_arg,
+                        l_arg,
                         &mut image_paths,
                     )
                     .await;
@@ -487,8 +516,8 @@ pub(super) async fn process_movie(
                         .cache_images(
                             &paths.images_dir,
                             &item_id,
-                            pending_poster.as_deref(),
-                            pending_backdrop.as_deref(),
+                            p_arg,
+                            b_arg,
                             &mut image_paths,
                         )
                         .await;
@@ -500,8 +529,8 @@ pub(super) async fn process_movie(
                         .cache_images(
                             &paths.images_dir,
                             &item_id,
-                            pending_poster.as_deref(),
-                            pending_backdrop.as_deref(),
+                            p_arg,
+                            b_arg,
                             &mut image_paths,
                         )
                         .await;

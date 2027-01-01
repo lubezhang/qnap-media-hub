@@ -4220,3 +4220,267 @@ async fn periodic_rematch_preserves_unlocked_state_and_locked_fields() {
     assert!(forced.metadata_locked, "手动修正匹配应置 metadata_locked = true");
     assert_eq!(forced.title, "盗梦空间（在线新标题）");
 }
+
+#[tokio::test]
+async fn batch2_gbk_subtitle_rgba_thumb_pause_webhook_and_ipv6_cors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let media_dir = tmp.path().join("movies");
+    fs::create_dir_all(&media_dir).unwrap();
+    let video_path = media_dir.join("Demo.2025.mkv");
+    fs::write(&video_path, b"0123456789ABCDEF").unwrap();
+
+    // 1) 创建真实 GBK 编码中文字幕
+    let srt_utf8 = "1\r\n00:00:01,000 --> 00:00:03,000\r\n你好世界，这是中文字幕\r\n";
+    let (gbk_bytes, _, _) = encoding_rs::GBK.encode(srt_utf8);
+    let sub_path = media_dir.join("Demo.2025.zh.srt");
+    fs::write(&sub_path, gbk_bytes.as_ref()).unwrap();
+
+    // 2) 创建真实 RGBA 透明 PNG 封面（测试透明缩略图不再 JPEG 编码失败）
+    let png_path = media_dir.join("poster.png");
+    let mut rgba_img = image::RgbaImage::new(32, 32);
+    for px in rgba_img.pixels_mut() {
+        *px = image::Rgba([255, 128, 0, 128]);
+    }
+    rgba_img.save(&png_path).unwrap();
+
+    let paths = AppPaths::from_data_dir(&data_dir);
+    paths.ensure_dirs().unwrap();
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let admin = db.create_user("admin", "admin123", true).unwrap();
+    let lib = db
+        .create_library("电影", "movies", &[media_dir.to_string_lossy().to_string()], false)
+        .unwrap();
+    let now = qnap_media_hub::db::now_iso();
+    let item_id = "m_batch2_demo";
+    let file_id = "f_batch2_demo";
+    db.upsert_media_item(&qnap_media_hub::db::MediaItemRecord {
+        id: item_id.to_string(),
+        library_id: lib.id.clone(),
+        parent_id: None,
+        series_id: None,
+        item_type: "Movie".to_string(),
+        title: "演示影片".to_string(),
+        original_title: None,
+        sort_title: "演示影片".to_string(),
+        year: Some(2025),
+        overview: None,
+        premiere_date: None,
+        runtime_ticks: Some(60_000_000_000),
+        rating: None,
+        season_number: None,
+        episode_number: None,
+        tmdb_id: None,
+        imdb_id: None,
+        plex_guid: None,
+        metadata_locked: false,
+        genres: vec![],
+        people: vec![],
+        studios: vec![],
+        image_paths: qnap_media_hub::db::ImagePaths {
+            primary: Some(png_path.to_string_lossy().to_string()),
+            backdrop: None,
+            logo: None,
+            thumb: None,
+        },
+        trashed_at: None,
+        tagline: None,
+        content_rating: None,
+        locked_fields: vec![],
+        labels: vec![],
+        item_prefs: json!({}),
+        date_added: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    db.upsert_media_file(&qnap_media_hub::db::MediaFileRecord {
+        id: file_id.to_string(),
+        item_id: item_id.to_string(),
+        path: video_path.to_string_lossy().to_string(),
+        size: 16,
+        mtime_ms: 1000,
+        container: "mkv".to_string(),
+        version_label: None,
+        fingerprint: "16:1000".to_string(),
+        probe_status: "light".to_string(),
+        duration_ms: Some(6_000_000),
+        bitrate: None,
+        video_codec: Some("h264".to_string()),
+        audio_codec: Some("aac".to_string()),
+        width: Some(1920),
+        height: Some(1080),
+        chapters_json: "[]".to_string(),
+        probed_at: None,
+        last_seen_at: now,
+    })
+    .unwrap();
+    db.insert_external_subtitle(
+        file_id,
+        &qnap_media_hub::db::ExternalSubtitleRecord {
+            sub_index: 100,
+            path: sub_path.to_string_lossy().to_string(),
+            format: "srt".to_string(),
+            language: Some("zh-CN".to_string()),
+            title: Some("简体中文".to_string()),
+            is_forced: false,
+            is_default: true,
+            size: gbk_bytes.len() as i64,
+            mtime_ms: 1000,
+        },
+    )
+    .unwrap();
+
+    let state = AppState::new(Arc::new(cfg), Arc::new(paths), db.clone());
+    let mut ev_rx = state.events.subscribe();
+    let token = db.create_token(&admin.id, Some("dev1"), Some("Infuse"), Some("Infuse")).unwrap();
+    let app = build_app(state.clone());
+
+    // A. GBK 字幕转 WebVTT 与原格式 .srt 直通均须输出合法 UTF-8 中文（无替换符 \u{FFFD}）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Videos/{item_id}/{file_id}/Subtitles/100/Stream.vtt"))
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let vtt_body = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(vtt_body.contains("你好世界，这是中文字幕"), "VTT 乱码: {vtt_body}");
+    assert!(!vtt_body.contains('\u{FFFD}'));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Videos/{item_id}/{file_id}/Subtitles/100/Stream.srt"))
+                .header("x-emby-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let srt_body = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(srt_body.contains("你好世界，这是中文字幕"), "SRT 乱码: {srt_body}");
+    assert!(!srt_body.contains('\u{FFFD}'));
+
+    // B. 透明 PNG 缩略图须以 image/png 返回并成功落盘缓存
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/Items/{item_id}/Images/Primary?maxWidth=16&maxHeight=16"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+
+    // C. Jellyfin IsPaused 与 Webhook 状态跃迁去重
+    for pos in [10_000_000i64, 20_000_000, 30_000_000] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/Sessions/Playing/Progress")
+                    .header("x-emby-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "ItemId": item_id, "PositionTicks": pos, "IsPaused": false })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/Sessions/Playing/Progress")
+                .header("x-emby-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "ItemId": item_id, "PositionTicks": 40_000_000, "IsPaused": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(state.sessions.list_active()[0].state, "paused");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/Sessions/Playing/Progress")
+                .header("x-emby-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "ItemId": item_id, "PositionTicks": 50_000_000, "IsPaused": false })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let mut transitions: Vec<Option<String>> = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let qnap_media_hub::core::events::ServerEvent::PlaybackState { transition, .. } = ev {
+            transitions.push(transition);
+        }
+    }
+    assert_eq!(
+        transitions,
+        vec![
+            Some("playing".to_string()),
+            None,
+            None,
+            Some("paused".to_string()),
+            Some("resumed".to_string()),
+        ]
+    );
+
+    // D. IPv6 本地 Origin CORS 放行
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/healthz")
+                .header(header::ORIGIN, "http://[::1]:8620")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("http://[::1]:8620")
+    );
+}

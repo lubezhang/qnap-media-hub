@@ -420,35 +420,35 @@ pub fn list_database_backups(paths: &AppPaths) -> Vec<BackupFileInfo> {
     if !backup_dir.is_dir() {
         return Vec::new();
     }
-    let mut items = Vec::new();
-    if let Ok(entries) = fs::read_dir(&backup_dir) {
-        for e in entries.flatten() {
+    let mut items_with_mtime: Vec<(std::time::SystemTime, BackupFileInfo)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&backup_dir) {
+        for e in rd.flatten() {
             let p = e.path();
-            if !p.is_file() {
+            if !p.is_file() || p.extension().and_then(|s| s.to_str()) != Some("db") {
                 continue;
             }
-            let Some(name) = p.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            let Some(name) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
                 continue;
             };
-            if !name.ends_with(".db") {
-                continue;
-            }
             if let Ok(meta) = e.metadata() {
-                let modified_at = meta
-                    .modified()
-                    .ok()
-                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                    .unwrap_or_default();
-                items.push(BackupFileInfo {
-                    name,
-                    size: meta.len(),
-                    modified_at,
-                });
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                let modified_at = chrono::DateTime::<chrono::Utc>::from(mtime)
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                items_with_mtime.push((
+                    mtime,
+                    BackupFileInfo {
+                        name,
+                        size: meta.len(),
+                        modified_at,
+                    },
+                ));
             }
         }
     }
-    items.sort_by(|a, b| b.name.cmp(&a.name));
-    items
+    // 按真实修改时间倒序，避免 pre-restore-*.db 按字典序沉底
+    items_with_mtime.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.name.cmp(&a.1.name)));
+    items_with_mtime.into_iter().map(|(_, it)| it).collect()
 }
 
 fn prune_old_backups(dir: &Path, keep: usize) -> usize {
@@ -456,17 +456,25 @@ fn prune_old_backups(dir: &Path, keep: usize) -> usize {
         Ok(rd) => rd
             .flatten()
             .filter(|e| e.path().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("db"))
+            .map(|e| {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (mtime, e.file_name(), e.path())
+            })
             .collect(),
         Err(_) => return 0,
     };
-    files.sort_by_key(|e| e.file_name());
+    // 按修改时间升序删除最旧备份，防止 'p' < 'q' 字典序优先误删最新 pre-restore-*.db 快照
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     if files.len() <= keep {
         return 0;
     }
     let to_remove = files.len() - keep;
     let mut removed = 0usize;
-    for e in files.into_iter().take(to_remove) {
-        if fs::remove_file(e.path()).is_ok() {
+    for (_, _, path) in files.into_iter().take(to_remove) {
+        if fs::remove_file(path).is_ok() {
             removed += 1;
         }
     }
@@ -598,4 +606,37 @@ pub fn enforce_dir_size_limit(dir: &Path, max_bytes: u64) -> (usize, u64) {
         }
     }
     (removed, freed)
+}
+
+#[cfg(test)]
+mod backup_order_tests {
+    use super::*;
+
+    #[test]
+    fn prune_and_list_backups_sort_by_mtime_protecting_newest_pre_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_regular = dir.path().join("qnap-media-hub-20250101-020000.db");
+        fs::write(&old_regular, b"old").unwrap();
+        // 停顿确保文件系统修改时间戳可区分
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let new_pre_restore = dir.path().join("pre-restore-20260101-120000.db");
+        fs::write(&new_pre_restore, b"new").unwrap();
+
+        let paths = AppPaths::from_data_dir(dir.path());
+        // list_backups 读取 db_path.parent()/backups，单独构造验证目录
+        let backups_dir = paths.db_path.parent().unwrap().join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+        fs::write(backups_dir.join("qnap-media-hub-20250101-020000.db"), b"old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(backups_dir.join("pre-restore-20260101-120000.db"), b"new").unwrap();
+
+        let listed = list_database_backups(&paths);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "pre-restore-20260101-120000.db");
+
+        let removed = prune_old_backups(&backups_dir, 1);
+        assert_eq!(removed, 1);
+        assert!(backups_dir.join("pre-restore-20260101-120000.db").exists());
+        assert!(!backups_dir.join("qnap-media-hub-20250101-020000.db").exists());
+    }
 }

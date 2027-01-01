@@ -42,14 +42,11 @@ impl PlexIgnoreRules {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            let owned;
             if let Some(rest) = line.strip_prefix(r"\#") {
-                line = rest;
-                // 还原字面 `#`
-                let owned = format!("#{line}");
-                if let Some(re) = glob_to_regex(&owned) {
-                    self.file_patterns.push(re);
-                }
-                continue;
+                // 还原字面 `#`，并统一走无斜杠/相对路径分类逻辑
+                owned = format!("#{rest}");
+                line = &owned;
             }
             let normalized = line.replace('\\', "/");
             if !normalized.contains('/') {
@@ -84,6 +81,12 @@ impl PlexIgnoreRules {
     pub fn is_dir_ignored(&self, path: &Path) -> bool {
         if self.is_empty() {
             return false;
+        }
+        // 无斜杠规则（如 Extras、SpecialSubs）同时匹配目录名
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            if self.file_patterns.iter().any(|re| re.is_match(name)) {
+                return true;
+            }
         }
         self.matches_rel_pattern(path)
     }
@@ -163,6 +166,10 @@ mod tests {
         assert!(rules.is_file_ignored(&root.join("Private").join("secret.mkv")));
         assert!(!rules.is_file_ignored(&root.join("Public").join("movie.mkv")));
         assert!(rules.is_file_ignored(&root.join("SpecialSubs")));
+        assert!(
+            rules.is_dir_ignored(&root.join("SpecialSubs")),
+            "无斜杠规则应同时匹配目录名"
+        );
     }
 
     #[test]

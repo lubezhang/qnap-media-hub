@@ -163,13 +163,16 @@ pub async fn status_history(
     let nodes: Vec<PlexNode> = hist
         .iter()
         .map(|h| {
+            let viewed_at = chrono::DateTime::parse_from_rfc3339(&h.started_at)
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0);
             PlexNode::new("Video")
                 .int("historyKey", h.id)
                 .str("ratingKey", &h.item_id)
                 .opt_str("title", h.item_title.as_deref())
                 .str("accountID", &h.user_id)
                 .str("protocol", &h.protocol)
-                .int("viewedAt", 0)
+                .int("viewedAt", viewed_at)
         })
         .collect();
     respond(media_container(nodes.len() as i64).children(nodes), &headers, &query)
@@ -207,6 +210,9 @@ fn event_visible_to_user(
     match ev {
         ServerEvent::Alert { .. } => false,
         ServerEvent::PlaybackState { user_id: ev_uid, .. } => ev_uid == user_id,
+        ServerEvent::SessionTerminated { session_key, .. } => {
+            session_key.starts_with(&format!("{user_id}:"))
+        }
         ServerEvent::ScanProgress { library_id, .. }
         | ServerEvent::LibraryUpdated { library_id, .. }
         | ServerEvent::MediaChanged { library_id, .. }
@@ -215,7 +221,6 @@ fn event_visible_to_user(
             (Some(_), None) => false,
             (Some(libs), Some(lid)) => libs.iter().any(|l| l == lid),
         },
-        _ => true,
     }
 }
 

@@ -138,14 +138,42 @@ impl Database {
         Ok(())
     }
 
-    pub fn update_user_role(&self, user_id: &str, is_admin: bool) -> Result<(), String> {
-        let conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute(
+    /// 在写事务内原子变更用户角色，防止多名管理员并发互相降权导致系统变为 0 管理员。
+    /// 返回目标用户变更前是否为管理员。
+    pub fn update_user_role(&self, user_id: &str, is_admin: bool) -> Result<bool, String> {
+        let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启角色更新事务失败: {e}"))?;
+        let prev_is_admin: Option<i64> = tx
+            .query_row(
+                "SELECT is_admin FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(prev_flag) = prev_is_admin else {
+            return Err("用户不存在".to_string());
+        };
+        let was_admin = prev_flag != 0;
+        if was_admin && !is_admin {
+            let admin_cnt: i64 = tx
+                .query_row("SELECT COUNT(*) FROM users WHERE is_admin != 0", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+            if admin_cnt <= 1 {
+                return Err("不能降权系统最后一位管理员".to_string());
+            }
+        }
+        tx.execute(
             "UPDATE users SET is_admin = ?1 WHERE id = ?2",
             params![is_admin as i32, user_id],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(was_admin)
     }
 
     pub fn delete_user(&self, user_id: &str) -> Result<(), String> {

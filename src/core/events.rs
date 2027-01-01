@@ -209,6 +209,8 @@ pub enum ServerEvent {
         item_id: String,
         item_title: String,
         state: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transition: Option<String>,
         position_ms: i64,
         duration_ms: i64,
         protocol: String,
@@ -819,15 +821,20 @@ pub struct ActiveSession {
     pub last_history_flush: Instant,
 }
 
+type PendingBytesMap = HashMap<(String, String), (i64, Instant)>;
+
 #[derive(Clone, Default)]
 pub struct SessionTracker {
     sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
+    /// 客户端在发送 `/Sessions/Playing` 之前先拉取视频流时产生的早期流量暂存缓冲（60s TTL）。
+    pending_bytes: Arc<Mutex<PendingBytesMap>>,
 }
 
 impl SessionTracker {
     const MAX_ACTIVE_SESSIONS: usize = 512;
     const HISTORY_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
     const BYTES_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+    const PENDING_BYTES_TTL: Duration = Duration::from_secs(60);
 
     pub fn new() -> Self {
         Self::default()
@@ -858,6 +865,7 @@ impl SessionTracker {
         // 绝不在持有 sessions 内存锁时访问 SQLite 写锁，避免级联阻塞
         let mut flush_update: Option<(i64, i64, i64, Option<String>)> = None;
         let mut need_insert_history = false;
+        let transition: Option<String>;
 
         {
             let mut map = match self.sessions.lock() {
@@ -871,9 +879,23 @@ impl SessionTracker {
                     if let Some(hid) = s.history_id {
                         flush_update = Some((hid, s.bytes_sent, watched, Some(now.clone())));
                     }
+                    transition = Some("stopped".to_string());
+                } else {
+                    transition = None;
                 }
             } else if let Some(s) = map.get_mut(&session_key) {
-                s.state = state.to_string();
+                let prev_state = s.state.clone();
+                let next_state = state.to_string();
+                transition = if prev_state.eq_ignore_ascii_case("paused")
+                    && next_state.eq_ignore_ascii_case("playing")
+                {
+                    Some("resumed".to_string())
+                } else if !prev_state.eq_ignore_ascii_case(&next_state) {
+                    Some(next_state.clone())
+                } else {
+                    None
+                };
+                s.state = next_state;
                 s.position_ms = position_ms.max(0);
                 if duration_ms > 0 {
                     s.duration_ms = duration_ms;
@@ -903,7 +925,18 @@ impl SessionTracker {
                         map.remove(&oldest_key);
                     }
                 }
+                let early_bytes = self
+                    .pending_bytes
+                    .lock()
+                    .ok()
+                    .and_then(|mut pb| {
+                        pb.remove(&(user_id.to_string(), item_id.to_string()))
+                            .filter(|(_, ts)| now_inst.duration_since(*ts) <= Self::PENDING_BYTES_TTL)
+                            .map(|(b, _)| b)
+                    })
+                    .unwrap_or(0);
                 need_insert_history = true;
+                transition = Some(state.to_string());
                 map.insert(
                     session_key.clone(),
                     ActiveSession {
@@ -921,7 +954,7 @@ impl SessionTracker {
                         state: state.to_string(),
                         position_ms: position_ms.max(0),
                         duration_ms: duration_ms.max(0),
-                        bytes_sent: 0,
+                        bytes_sent: early_bytes,
                         started_at: now.clone(),
                         updated_at: now,
                         started_instant: now_inst,
@@ -943,12 +976,17 @@ impl SessionTracker {
                 protocol,
                 "DirectPlay",
             ) {
+                let mut initial_bytes = 0i64;
                 if let Ok(mut map) = self.sessions.lock() {
                     if let Some(s) = map.get_mut(&session_key) {
                         if s.history_id.is_none() {
                             s.history_id = Some(hid);
+                            initial_bytes = s.bytes_sent;
                         }
                     }
+                }
+                if initial_bytes > 0 {
+                    let _ = db.update_playback_history(hid, initial_bytes, 0, None);
                 }
             }
         }
@@ -964,6 +1002,7 @@ impl SessionTracker {
             } else {
                 state.to_string()
             },
+            transition,
             position_ms,
             duration_ms,
             protocol: protocol.to_string(),
@@ -977,9 +1016,11 @@ impl SessionTracker {
         }
         let now_inst = Instant::now();
         let mut updated_hist: Option<(i64, i64, i64)> = None;
+        let mut matched_session = false;
         if let Ok(mut map) = self.sessions.lock() {
             for s in map.values_mut() {
                 if s.user_id == user_id && s.item_id == item_id {
+                    matched_session = true;
                     s.bytes_sent = s.bytes_sent.saturating_add(bytes);
                     s.last_touch = now_inst;
                     if let Some(hid) = s.history_id {
@@ -996,6 +1037,18 @@ impl SessionTracker {
                     }
                     break;
                 }
+            }
+        }
+        if !matched_session {
+            if let Ok(mut pb) = self.pending_bytes.lock() {
+                if pb.len() >= Self::MAX_ACTIVE_SESSIONS {
+                    pb.retain(|_, (_, ts)| now_inst.duration_since(*ts) <= Self::PENDING_BYTES_TTL);
+                }
+                let entry = pb
+                    .entry((user_id.to_string(), item_id.to_string()))
+                    .or_insert((0, now_inst));
+                entry.0 = entry.0.saturating_add(bytes);
+                entry.1 = now_inst;
             }
         }
         if let Some((hid, total_bytes, watched)) = updated_hist {

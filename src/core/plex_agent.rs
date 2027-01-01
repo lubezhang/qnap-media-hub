@@ -1123,8 +1123,13 @@ impl PlexAgentClient {
                 if plex_runtime().is_in_cooldown(&self.base_url) {
                     Err(e)
                 } else {
-                    tracing::debug!(error = %e, "Plex 提供端自描述发现失败，回退默认 Feature 路径");
-                    Ok(DiscoveredFeatures::default())
+                    tracing::debug!(error = %e, "Plex 提供端自描述发现失败，回退并缓存默认 Feature 路径");
+                    let fallback = DiscoveredFeatures {
+                        fetched_at: Some(Instant::now()),
+                        ..Default::default()
+                    };
+                    plex_runtime().set_cached_features(&self.base_url, fallback.clone());
+                    Ok(fallback)
                 }
             }
         }
@@ -1155,8 +1160,11 @@ impl PlexAgentClient {
         let mut last_err: Option<String> = None;
 
         for (vi, qv) in query_list.iter().enumerate() {
-            if vi > 0 && !best_by_key.is_empty() {
-                break;
+            if vi > 0 {
+                let top_score = best_by_key.values().map(|c| c.score).max().unwrap_or(0);
+                if top_score >= 75 {
+                    break;
+                }
             }
             let body = build_movie_match_body(
                 qv,
@@ -1213,6 +1221,64 @@ impl PlexAgentClient {
                     Some(prev) if prev.score >= cand.score => {}
                     _ => {
                         best_by_key.insert(cand.tmdb_id.clone(), cand);
+                    }
+                }
+            }
+        }
+
+        // 若传入年份导致完全无候选，去掉年份对前 2 个变体兜底重试（与 search_tv 对齐）
+        if best_by_key.is_empty() && year.is_some() && guid.is_none() {
+            for (vi, qv) in query_list.iter().take(2).enumerate() {
+                let body = build_movie_match_body(
+                    qv,
+                    None,
+                    None,
+                    if vi == 0 { filename } else { None },
+                    if vi == 0 { file_hash } else { None },
+                    manual,
+                    self.prefs.include_adult,
+                );
+                let cache_key = (!manual).then(|| {
+                    format!(
+                        "match:movie:{}:0::{}:{}:{}",
+                        qv.to_lowercase(),
+                        self.prefs.language,
+                        self.prefs.country,
+                        self.prefs.include_adult
+                    )
+                });
+                let json_val = match self
+                    .execute_metadata_json(
+                        Method::POST,
+                        &url,
+                        &[],
+                        Some(&body),
+                        cache_key,
+                        MATCH_CACHE_TTL,
+                        false,
+                        manual,
+                        "Plex 电影无年份兜底匹配",
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(MetadataCallError::Abort(e)) => return Err(e),
+                    Err(MetadataCallError::Retryable(e)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let items = extract_metadata_array(&json_val);
+                let q_lower = qv.to_lowercase();
+                for (rank, m) in items.iter().enumerate() {
+                    let Some(cand) = parse_search_candidate(m, "movie", &q_lower, None, rank) else {
+                        continue;
+                    };
+                    match best_by_key.get(&cand.tmdb_id) {
+                        Some(prev) if prev.score >= cand.score => {}
+                        _ => {
+                            best_by_key.insert(cand.tmdb_id.clone(), cand);
+                        }
                     }
                 }
             }
@@ -1408,6 +1474,10 @@ impl PlexAgentClient {
         let Some(best) = cands.first() else {
             return Ok(None);
         };
+        // 无明确外部 GUID 时要求最低匹配分门限，避免极低相关候选误绑定
+        if guid.is_none() && best.score < 30 {
+            return Ok(None);
+        }
         let Some((_, key)) = parse_plex_id(&best.tmdb_id) else {
             return Ok(None);
         };
@@ -1427,6 +1497,9 @@ impl PlexAgentClient {
         let Some(best) = cands.first() else {
             return Ok(None);
         };
+        if guid.is_none() && best.score < 30 {
+            return Ok(None);
+        }
         let Some((_, key)) = parse_plex_id(&best.tmdb_id) else {
             return Ok(None);
         };

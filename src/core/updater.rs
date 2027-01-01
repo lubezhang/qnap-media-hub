@@ -1312,6 +1312,14 @@ impl UpdaterManager {
                 return Err(e);
             }
         };
+        if let Some(ref pkg_name) = verified.qpkg_name {
+            if !pkg_name.eq_ignore_ascii_case("QnapMediaHub") {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!(
+                    "下载的更新包标识 ({pkg_name}) 不属于 QnapMediaHub，已拒绝安装"
+                ));
+            }
+        }
 
         fs::rename(&part_path, &final_path).map_err(|e| {
             let _ = fs::remove_file(&part_path);

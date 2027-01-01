@@ -328,27 +328,26 @@
         <div class="setting-control"><input id="s-http-proxy" value="${escapeHtml(s.http_proxy || '')}" placeholder="http://127.0.0.1:7890"></div>
       </div>
       <div class="setting-row adv-only">
-        <div class="setting-info"><strong>局域网网段 (LAN Networks)</strong><div class="muted small">逗号分隔 CIDR，对齐 Plex <code>LanNetworksBandwidth</code></div></div>
+        <div class="setting-info"><strong>局域网网段 (LAN Networks · Plex 协议兼容占位)</strong><div class="muted small">逗号分隔 CIDR，仅用于同步 Plex <code>/:/prefs</code> 协议字段，当前纯直连模式不限速</div></div>
         <div class="setting-control"><input id="s-lan" value="${escapeHtml(s.lan_networks || '')}"></div>
       </div>
       <div class="setting-row adv-only">
-        <div class="setting-info"><strong>自定义服务器访问 URL</strong><div class="muted small">逗号分隔，用于通知客户端直连地址</div></div>
+        <div class="setting-info"><strong>自定义服务器访问 URL (Plex 协议兼容占位)</strong><div class="muted small">逗号分隔，仅同步至 Plex <code>/:/prefs</code>，外网访问地址请在「远程访问」页配置</div></div>
         <div class="setting-control"><input id="s-custom-conn" value="${escapeHtml(s.custom_connections || '')}" placeholder="http://192.168.1.10:8620"></div>
-      </div>
-      <div class="setting-row adv-only">
-        <div class="setting-info"><strong>允许免鉴权网段 (慎用)</strong><div class="muted small">默认留空，推荐始终启用 Token 鉴权</div></div>
-        <div class="setting-control"><input id="s-no-auth" value="${escapeHtml(s.allowed_networks_no_auth || '')}"></div>
       </div>`);
     bindAdvToggle(root);
     $('#srv-set-form', root).onsubmit = async (e) => {
       e.preventDefault();
-      await savePatch(s, {
-        gdm_enabled: $('#s-gdm', root).checked,
-        http_proxy: $('#s-http-proxy', root).value.trim(),
-        lan_networks: $('#s-lan', root).value.trim(),
-        custom_connections: $('#s-custom-conn', root).value.trim(),
-        allowed_networks_no_auth: $('#s-no-auth', root).value.trim(),
-      });
+      try {
+        await savePatch(s, {
+          gdm_enabled: $('#s-gdm', root).checked,
+          http_proxy: $('#s-http-proxy', root).value.trim(),
+          lan_networks: $('#s-lan', root).value.trim(),
+          custom_connections: $('#s-custom-conn', root).value.trim(),
+        });
+      } catch (err) {
+        toast(err.message || '保存失败', false);
+      }
     };
   }
 

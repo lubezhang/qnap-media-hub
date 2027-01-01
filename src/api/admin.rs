@@ -1066,12 +1066,20 @@ pub async fn create_user(
     if let Err(r) = acl::require_admin(&admin) {
         return r;
     }
-    if req.username.trim().is_empty() || req.password.len() < 6 {
-        return json_error(StatusCode::BAD_REQUEST, "用户名不能为空且密码至少 6 位");
+    let uname = req.username.trim();
+    if uname.is_empty()
+        || uname.chars().count() > 64
+        || uname.chars().any(|c| c.is_control())
+        || req.password.chars().count() < 6
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "用户名须为 1-64 个合法字符且密码至少 6 个字符",
+        );
     }
     let created = match state
         .db
-        .create_user(req.username.trim(), &req.password, req.is_admin)
+        .create_user(uname, &req.password, req.is_admin)
     {
         Ok(u) => u,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
@@ -1110,35 +1118,24 @@ pub async fn update_user(
     }
     let mut should_revoke_all = false;
     if let Some(is_admin) = req.is_admin {
-        if !is_admin {
-            let admins_count = state
-                .db
-                .list_users()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|u| u.is_admin)
-                .count();
-            let target_is_admin = state
-                .db
-                .get_user_by_id(&id)
-                .ok()
-                .flatten()
-                .map(|u| u.is_admin)
-                .unwrap_or(false);
-            if target_is_admin && admins_count <= 1 {
-                return json_error(StatusCode::BAD_REQUEST, "不能降权系统最后一位管理员");
+        match state.db.update_user_role(&id, is_admin) {
+            Ok(was_admin) => {
+                if was_admin && !is_admin {
+                    should_revoke_all = true;
+                }
             }
-            if target_is_admin {
-                should_revoke_all = true;
+            Err(e) if e.contains("最后一位管理员") => {
+                return json_error(StatusCode::BAD_REQUEST, &e);
             }
-        }
-        if let Err(e) = state.db.update_user_role(&id, is_admin) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+            Err(e) if e.contains("不存在") => {
+                return json_error(StatusCode::NOT_FOUND, &e);
+            }
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         }
     }
     if let Some(pw) = req.password.filter(|s| !s.is_empty()) {
-        if pw.len() < 6 {
-            return json_error(StatusCode::BAD_REQUEST, "密码至少 6 位");
+        if pw.chars().count() < 6 {
+            return json_error(StatusCode::BAD_REQUEST, "密码至少 6 个字符");
         }
         if let Err(e) = state.db.update_user_password(&id, &pw) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
@@ -1770,6 +1767,7 @@ pub async fn save_settings(
     match state.db.save_settings(&s) {
         Ok(()) => {
             state.logs.set_max_files(s.log_max_files);
+            crate::core::log_capture::apply_dynamic_log_level(s.log_debug, s.log_verbose);
             let _ = state.watcher.reload(&state.db);
             Json(s).into_response()
         }
@@ -1793,11 +1791,25 @@ pub async fn change_password(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if !auth::verify_password(&req.old_password, &user.password_hash) {
+    let rate_key = format!("pw:{}", user.id);
+    if state.login_limiter.is_blocked(&rate_key) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "密码尝试次数过多，请 10 分钟后再试",
+        );
+    }
+    let old_pw = req.old_password.clone();
+    let stored_hash = user.password_hash.clone();
+    let verified = tokio::task::spawn_blocking(move || auth::verify_password(&old_pw, &stored_hash))
+        .await
+        .unwrap_or(false);
+    if !verified {
+        state.login_limiter.record_failure(&rate_key);
         return json_error(StatusCode::BAD_REQUEST, "当前密码不正确");
     }
-    if req.new_password.len() < 6 {
-        return json_error(StatusCode::BAD_REQUEST, "新密码至少 6 位");
+    state.login_limiter.reset(&rate_key);
+    if req.new_password.chars().count() < 6 {
+        return json_error(StatusCode::BAD_REQUEST, "新密码至少 6 个字符");
     }
     let current_raw_token = auth::extract_client_auth(&headers, &query).token;
     match state.db.update_user_password(&user.id, &req.new_password) {

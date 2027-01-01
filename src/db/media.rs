@@ -154,11 +154,22 @@ fn extract_top_show_dir_key(lib_roots: &[(usize, String)], file_path: &str) -> O
             let Some(after_slash) = rest.strip_prefix('/') else {
                 continue;
             };
-            let mut segs = after_slash.split('/').filter(|s| !s.is_empty());
-            let first = segs.next()?;
+            let mut segs: Vec<&str> = after_slash.split('/').filter(|s| !s.is_empty()).collect();
             // 至少包含 <show_dir>/<file> 两段，跳过直接平铺在媒体库根目录下的文件
-            let _second = segs.next()?;
-            return Some(format!("{root_idx}:{first}"));
+            if segs.len() < 2 {
+                return None;
+            }
+            // 移除视频文件名
+            segs.pop();
+            // 从父目录向上仅剥离 Season / Specials 季目录层，保留多级分类目录下的独立剧集路径
+            while segs.len() >= 2
+                && segs
+                    .last()
+                    .is_some_and(|name| crate::core::parser::is_season_dir_name(name))
+            {
+                segs.pop();
+            }
+            return Some(format!("{root_idx}:{}", segs.join("/")));
         }
     }
     None
@@ -379,6 +390,11 @@ fn migrate_item_references(
         params![primary_id, dup_id],
     )
     .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE media_extras SET item_id = ?1 WHERE item_id = ?2",
+        params![primary_id, dup_id],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -511,6 +527,7 @@ fn backfill_primary_metadata(
             ],
         )
         .map_err(|e| e.to_string())?;
+        sync_media_people_on_conn(conn, &primary.id, &primary.people);
     }
     Ok(())
 }
@@ -541,23 +558,34 @@ fn merge_series_into_conn(
             primary_seasons.entry(row.1).or_insert(row.0);
         }
     }
-    let dup_seasons: Vec<(String, i32)> = {
+    let dup_seasons: Vec<(String, i32, bool)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT id, COALESCE(season_number, 1) FROM media_items
+                "SELECT id, COALESCE(season_number, 1), (trashed_at IS NULL) FROM media_items
                  WHERE parent_id = ?1 AND item_type = 'Season'",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![dup_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i32>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
     };
-    for (dup_season_id, season_num) in dup_seasons {
+    for (dup_season_id, season_num, dup_is_active) in dup_seasons {
         if let Some(pri_season_id) = primary_seasons.get(&season_num).cloned() {
+            if dup_is_active {
+                conn.execute(
+                    "UPDATE media_items SET trashed_at = NULL WHERE id = ?1 AND trashed_at IS NOT NULL",
+                    params![pri_season_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
             conn.execute(
                 "UPDATE media_items SET parent_id = ?1, series_id = ?2
                  WHERE parent_id = ?3 AND item_type = 'Episode'",
@@ -2016,6 +2044,7 @@ impl Database {
                 params![new_id, f.id],
             )
             .map_err(|e| e.to_string())?;
+            sync_media_people_on_conn(&conn, &new_id, &orig.people);
             let mut rec = orig.clone();
             rec.id = new_id;
             rec.title = new_title.clone();
@@ -2351,7 +2380,8 @@ impl Database {
                     uf_union(&mut uf_parent, first, idx);
                 }
             }
-            // 1b. 同物理剧集目录（<lib_root>/<show_dir>/...）无条件归并（忽略 split_apart 除外）
+            // 1b. 同物理剧集目录归并（多级分类目录已由 extract_top_show_dir_key 拆分为独立剧集键，
+            //     同一真实剧集目录下若曾被误刮为冲突 ID 仍须自动合并，忽略 split_apart）
             for dir_group in same_dir_groups {
                 let mut indices: Vec<usize> = dir_group
                     .iter()

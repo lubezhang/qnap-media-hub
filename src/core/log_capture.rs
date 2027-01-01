@@ -3,8 +3,26 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+type LogLevelReloadFn = Box<dyn Fn(bool, bool) + Send + Sync>;
+static LOG_LEVEL_RELOADER: OnceLock<LogLevelReloadFn> = OnceLock::new();
+
+/// 注册运行时日志级别热更新回调（由 `main.rs` 绑定至 `tracing_subscriber::reload::Handle`）。
+pub fn register_log_level_reloader<F>(f: F)
+where
+    F: Fn(bool, bool) + Send + Sync + 'static,
+{
+    let _ = LOG_LEVEL_RELOADER.set(Box::new(f));
+}
+
+/// 根据设置中的 `log_debug` / `log_verbose` 实时切换 tracing 日志级别。
+pub fn apply_dynamic_log_level(debug: bool, verbose: bool) {
+    if let Some(cb) = LOG_LEVEL_RELOADER.get() {
+        cb(debug, verbose);
+    }
+}
 
 use serde::Serialize;
 use tokio::sync::broadcast;

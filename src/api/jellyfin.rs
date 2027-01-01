@@ -1528,6 +1528,8 @@ pub struct PlaybackReport {
     pub item_id: Option<String>,
     #[serde(rename = "PositionTicks", alias = "positionTicks")]
     pub position_ticks: Option<i64>,
+    #[serde(rename = "IsPaused", alias = "isPaused", default)]
+    pub is_paused: bool,
 }
 
 pub async fn sessions_playing(
@@ -1548,6 +1550,7 @@ pub async fn sessions_playing(
             }
             let pos = rep.position_ticks.unwrap_or(0);
             let _ = state.db.set_playback_progress(&user.id, &item_id, pos, false);
+            let play_state = if rep.is_paused { "paused" } else { "playing" };
             if let Ok(Some(item)) = state.db.get_media_item(&item_id) {
                 state.sessions.report_playback(
                     &state.db,
@@ -1560,7 +1563,7 @@ pub async fn sessions_playing(
                     info.client.as_deref(),
                     info.device.as_deref(),
                     "jellyfin",
-                    "playing",
+                    play_state,
                     pos / 10_000,
                     item.runtime_ticks.unwrap_or(0) / 10_000,
                 );
@@ -1616,6 +1619,7 @@ pub async fn sessions_stopped(
                         item_id: item.id.clone(),
                         item_title: item.title.clone(),
                         state: "scrobble".to_string(),
+                        transition: Some("scrobble".to_string()),
                         position_ms: pos / 10_000,
                         duration_ms: item.runtime_ticks.unwrap_or(0) / 10_000,
                         protocol: "jellyfin".to_string(),

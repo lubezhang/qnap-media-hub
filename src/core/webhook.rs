@@ -48,9 +48,6 @@ pub fn spawn_webhook_dispatcher_with_shutdown(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             };
-            let Some((event_name, payload)) = map_event_to_webhook(&ev, &server_name) else {
-                continue;
-            };
             let settings = match db.get_settings() {
                 Ok(s) => s,
                 Err(_) => continue,
@@ -58,6 +55,14 @@ pub fn spawn_webhook_dispatcher_with_shutdown(
             if !settings.webhooks_enabled {
                 continue;
             }
+            let effective_server_name = if !settings.friendly_name.trim().is_empty() {
+                settings.friendly_name.trim()
+            } else {
+                server_name.as_str()
+            };
+            let Some((event_name, payload)) = map_event_to_webhook(&ev, effective_server_name) else {
+                continue;
+            };
             let hooks = match db.list_webhooks(None) {
                 Ok(h) => h,
                 Err(_) => continue,
@@ -166,13 +171,16 @@ fn map_event_to_webhook(ev: &ServerEvent, server_name: &str) -> Option<(&'static
             username,
             item_id,
             item_title,
-            state,
+            transition,
             position_ms,
             duration_ms,
             protocol,
             client_name,
+            ..
         } => {
-            let name = crate::core::dict::webhook_event_for_playback_state(state)?;
+            // 仅在播放状态发生真实跃迁（开始/暂停/恢复/停止/已看）时派发 Webhook，避免进度心跳轰炸
+            let trans = transition.as_deref()?;
+            let name = crate::core::dict::webhook_event_for_playback_state(trans)?;
             Some((
                 name,
                 json!({

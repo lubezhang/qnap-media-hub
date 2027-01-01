@@ -1598,6 +1598,37 @@ pub fn parse_episode_path(library_root: &Path, path: &Path) -> ParsedEpisode {
     }
 }
 
+pub fn is_season_dir_name(name: &str) -> bool {
+    parse_season_dir(name).is_some()
+}
+
+/// 从视频文件路径推导其所属的物理剧集根目录：
+/// 从视频父目录向上仅跳过 Season / Specials 季目录层，避免 `/TV/Anime/<ShowA>` 与 `/TV/Anime/<ShowB>`
+/// 在多级分类目录下被强行截断到 `/TV/Anime` 造成不同剧集误合并；
+/// 若视频直接平铺在媒体库根目录下（无剧集子目录），返回 `None`。
+pub fn infer_series_dir(library_root: &Path, video_path: &Path) -> Option<std::path::PathBuf> {
+    let mut cur = video_path.parent()?;
+    if cur == library_root || !cur.starts_with(library_root) {
+        return None;
+    }
+    while let Some(parent) = cur.parent() {
+        if parent == library_root {
+            break;
+        }
+        let name = cur.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if is_season_dir_name(name) {
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    if cur == library_root {
+        None
+    } else {
+        Some(cur.to_path_buf())
+    }
+}
+
 fn parse_season_dir(name: &str) -> Option<i32> {
     let lower = name.to_ascii_lowercase();
     if lower == "specials" || lower.contains("ova") || lower.contains("特典") {

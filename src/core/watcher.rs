@@ -214,7 +214,12 @@ impl LibraryWatcher {
                         continue;
                     }
                     let check_path = resolve_path_with_ancestor(&path);
-                    if matches!(ev.kind, EventKind::Create(_)) && check_path.is_dir() {
+                    // 同时捕获新建目录与移入目录（mv / IN_MOVED_TO），防止整季剧集移入后漏监听
+                    if matches!(
+                        ev.kind,
+                        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+                    ) && check_path.is_dir()
+                    {
                         if let Ok(mut q) = new_dirs_cb.lock() {
                             if q.len() < 256 {
                                 q.push(check_path.clone());
@@ -322,7 +327,9 @@ impl LibraryWatcher {
                 if *shutdown.borrow() {
                     break;
                 }
-                watcher.register_pending_new_dirs();
+                let w_for_reg = watcher.clone();
+                let _ = tokio::task::spawn_blocking(move || w_for_reg.register_pending_new_dirs())
+                    .await;
                 let ready = watcher.take_ready_with_dirs();
                 if ready.is_empty() {
                     // 事件驱动睡眠：空闲期 0 CPU 唤醒；有待防抖项时精准睡至最近到期点

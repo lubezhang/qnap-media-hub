@@ -132,7 +132,12 @@
     const myRouteSeq = ++routeSeq;
     runRouteCleanups();
     $('#toast')?.classList.add('hidden');
-    const root = $('#main-content');
+    const mainHost = $('#main-content');
+    // 每次路由切换创建独立容器，切走后旧容器自动离屏（isConnected === false），彻底阻断慢请求回写覆盖新页面
+    const root = document.createElement('div');
+    root.className = 'route-view';
+    root.style.display = 'contents';
+    mainHost.replaceChildren(root);
     currentHash = hash || '#!/home';
     liveRefreshHandler = null;
     liveRefreshDeferred = false;
@@ -269,13 +274,20 @@
   }
 
   function logout() {
-    window.QnapPlayer?.close?.();
+    window.QnapPlayer?.close?.({ skipCallback: true });
     runRouteCleanups();
     if (activityPollTimer) { clearInterval(activityPollTimer); activityPollTimer = null; }
+    clearTimeout(activityRefreshTimer);
+    activityRefreshTimer = null;
+    clearTimeout(libraryRefreshTimer);
+    libraryRefreshTimer = null;
+    clearTimeout(jobsViewRefreshTimer);
+    jobsViewRefreshTimer = null;
     clearTimeout(liveRefreshRetryTimer);
     liveRefreshRetryTimer = null;
     liveRefreshHandler = null;
     liveJobsMap.clear();
+    activityWsBound = false;
     state.logListeners = [];
     state.alertListeners = [];
     state.jobListeners = [];

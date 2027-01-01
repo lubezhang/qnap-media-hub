@@ -43,29 +43,53 @@ async fn main() {
 
     let db = Database::open(&paths.db_path).expect("初始化 SQLite 数据库失败");
     let db_for_shutdown = db.clone();
-    let max_files = db
-        .get_settings()
-        .map(|s| s.log_max_files)
-        .unwrap_or(5);
+    let initial_settings = db.get_settings().unwrap_or_default();
+    let max_files = initial_settings.log_max_files;
     let log_buffer = LogBuffer::new(Some(paths.logs_dir.join("qnap-media-hub.log")), max_files);
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(&cfg.log_level));
+    let default_log_level = cfg.log_level.clone();
+    let build_filter = |debug: bool, verbose: bool, base: &str| -> EnvFilter {
+        if verbose {
+            EnvFilter::new("qnap_media_hub=trace,info")
+        } else if debug {
+            EnvFilter::new("qnap_media_hub=debug,info")
+        } else {
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(base))
+        }
+    };
+    let initial_filter = build_filter(
+        initial_settings.log_debug,
+        initial_settings.log_verbose,
+        &default_log_level,
+    );
+    let (reload_filter, reload_handle) = tracing_subscriber::reload::Layer::new(initial_filter);
     let disable_stdout = std::env::var("QNAP_MEDIA_HUB_DISABLE_STDOUT_LOG")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if disable_stdout {
         tracing_subscriber::registry()
-            .with(filter)
+            .with(reload_filter)
             .with(log_buffer.layer())
             .init();
     } else {
         tracing_subscriber::registry()
-            .with(filter)
+            .with(reload_filter)
             .with(tracing_subscriber::fmt::layer())
             .with(log_buffer.layer())
             .init();
     }
+    qnap_media_hub::core::log_capture::register_log_level_reloader(move |debug, verbose| {
+        let next = if verbose {
+            EnvFilter::new("qnap_media_hub=trace,info")
+        } else if debug {
+            EnvFilter::new("qnap_media_hub=debug,info")
+        } else {
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&default_log_level))
+        };
+        if let Err(e) = reload_handle.reload(next) {
+            tracing::warn!(error = %e, "动态切换日志级别失败");
+        }
+    });
 
     // 注册全局 panic hook，崩溃栈写入日志以便 7×24 排障
     std::panic::set_hook(Box::new(|info| {

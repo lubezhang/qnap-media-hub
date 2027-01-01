@@ -1362,11 +1362,103 @@ pub async fn refresh_single_item(
 
     let files = db.list_media_files_for_item(&item.id)?;
     let lib = db.get_library(&item.library_id)?;
-    let allow_local = lib.as_ref().map(|l| l.prefer_nfo).unwrap_or(true);
+    let settings_pre = db.get_settings().unwrap_or_default();
+    let agent_mode_pre = lib
+        .as_ref()
+        .map(crate::core::plex_agent::normalized_library_agent)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allow_local = agent_mode_pre != crate::core::dict::AGENT_NONE
+        && lib.as_ref().map(|l| l.prefer_nfo).unwrap_or(true)
+        && settings_pre.prefer_local_assets;
 
-    // 1) 从本地 NFO 与本地图片补充/刷新未锁定字段
+    // 1) 从本地 NFO 与本地图片补充/刷新未锁定字段（兼容 Series 通过子分集推导剧集根目录读取 tvshow.nfo）
     if allow_local {
-        if let Some(first_file) = files.first() {
+        if item.item_type == "Series" && files.is_empty() {
+            let child_eps = db
+                .query_items(
+                    "",
+                    &ItemQuery {
+                        series_id: Some(item.id.clone()),
+                        item_types: vec!["Episode".to_string()],
+                        limit: 1,
+                        ..Default::default()
+                    },
+                )
+                .map(|(v, _)| v)
+                .unwrap_or_default();
+            if let Some(ep) = child_eps.first() {
+                if let Ok(ep_files) = db.list_media_files_for_item(&ep.id) {
+                    if let Some(ep_file) = ep_files.first() {
+                        let vp = Path::new(&ep_file.path);
+                        let series_dir_opt = lib.as_ref().and_then(|l| {
+                            l.paths
+                                .iter()
+                                .find_map(|r| parser::infer_series_dir(Path::new(r), vp))
+                        });
+                        if let Some(series_dir) = series_dir_opt {
+                            if let Some(n) = nfo::find_tvshow_nfo(&series_dir)
+                                .and_then(|p| nfo::parse_nfo_file(&p))
+                            {
+                                let dir_name = series_dir
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("");
+                                if !is_locked("title", &item) {
+                                    if let Some(v) = n.title {
+                                        if !nfo::is_filename_like_title(&v, dir_name) {
+                                            item.title = v;
+                                            item.sort_title = item.title.to_ascii_lowercase();
+                                        }
+                                    }
+                                }
+                                if !is_locked("original_title", &item) && n.original_title.is_some()
+                                {
+                                    item.original_title = n.original_title;
+                                }
+                                if !is_locked("year", &item) && n.year.is_some() {
+                                    item.year = n.year;
+                                }
+                                if !is_locked("overview", &item) && n.overview.is_some() {
+                                    item.overview = n.overview;
+                                }
+                                if !is_locked("premiere_date", &item) && n.premiere_date.is_some() {
+                                    item.premiere_date = n.premiere_date;
+                                }
+                                if !is_locked("rating", &item) && n.rating.is_some() {
+                                    item.rating = n.rating;
+                                }
+                                if !is_locked("genres", &item) && !n.genres.is_empty() {
+                                    item.genres = n.genres;
+                                }
+                                if !is_locked("studios", &item) && !n.studios.is_empty() {
+                                    item.studios = n.studios;
+                                }
+                                if !is_locked("people", &item) && !n.people.is_empty() {
+                                    item.people = n.people;
+                                }
+                                if item.tmdb_id.is_none() {
+                                    item.tmdb_id = n.tmdb_id;
+                                }
+                                if item.imdb_id.is_none() {
+                                    item.imdb_id = n.imdb_id;
+                                }
+                            }
+                            let local_imgs = nfo::discover_series_images(&series_dir);
+                            if !is_locked("poster", &item) && local_imgs.primary.is_some() {
+                                item.image_paths.primary = local_imgs.primary;
+                            }
+                            if !is_locked("backdrop", &item) && local_imgs.backdrop.is_some() {
+                                item.image_paths.backdrop = local_imgs.backdrop;
+                            }
+                            if !is_locked("logo", &item) && local_imgs.logo.is_some() {
+                                item.image_paths.logo = local_imgs.logo;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(first_file) = files.first() {
             let vp = Path::new(&first_file.path);
             let nfo_opt = if item.item_type == "Episode" {
                 nfo::find_episode_nfo(vp).and_then(|p| nfo::parse_nfo_file(&p))
@@ -1702,8 +1794,10 @@ pub async fn refresh_single_item(
             if !is_locked("content_rating", &item) && m.content_rating.is_some() {
                 item.content_rating = m.content_rating;
             }
-            if let Some(rm) = m.runtime_minutes {
-                item.runtime_ticks = Some(rm * TICKS_PER_MINUTE);
+            if item.runtime_ticks.is_none() {
+                if let Some(rm) = m.runtime_minutes {
+                    item.runtime_ticks = Some(rm * TICKS_PER_MINUTE);
+                }
             }
             if !is_locked("genres", &item) && !m.genres.is_empty() {
                 item.genres = m.genres;
@@ -1737,7 +1831,17 @@ pub async fn refresh_single_item(
             if !m.tmdb_id.starts_with("imdb:") && item.tmdb_id.is_none() {
                 item.tmdb_id = Some(m.tmdb_id.clone());
             }
+            // 清空未锁定槽位以允许强制重下更新坏图/旧图，下载失败时仍保留原图
             let mut fetched_imgs = item.image_paths.clone();
+            if !is_locked("poster", &item) {
+                fetched_imgs.primary = None;
+            }
+            if !is_locked("backdrop", &item) {
+                fetched_imgs.backdrop = None;
+            }
+            if !is_locked("logo", &item) {
+                fetched_imgs.logo = None;
+            }
             if used_plex {
                 if let Some(ref pa) = plex_opt {
                     pa.cache_images(
@@ -1777,7 +1881,7 @@ pub async fn refresh_single_item(
             if !is_locked("backdrop", &item) && fetched_imgs.backdrop.is_some() {
                 item.image_paths.backdrop = fetched_imgs.backdrop;
             }
-            if fetched_imgs.logo.is_some() && item.image_paths.logo.is_none() {
+            if !is_locked("logo", &item) && fetched_imgs.logo.is_some() {
                 item.image_paths.logo = fetched_imgs.logo;
             }
         }
@@ -1788,24 +1892,9 @@ pub async fn refresh_single_item(
         let _ = rescan_subtitles_for_file(db, &f.id);
     }
 
-    // 写回 DB（保留原有 metadata_locked/locked_fields）
+    // 写回 DB（单次写库，保留原有 metadata_locked/locked_fields）
+    item.sort_title = item.title.to_ascii_lowercase();
     db.update_item_metadata_preserve_lock(&item)?;
-    let patch = crate::db::models::MediaEditPatch {
-        title: Some(item.title.clone()),
-        original_title: item.original_title.clone(),
-        year: item.year,
-        premiere_date: item.premiere_date.clone(),
-        rating: item.rating,
-        overview: item.overview.clone(),
-        genres: Some(item.genres.clone()),
-        studios: Some(item.studios.clone()),
-        people: Some(item.people.clone()),
-        locked_fields: Some(item.locked_fields.clone()),
-        metadata_locked: Some(item.metadata_locked),
-        ..Default::default()
-    };
-    let _ = db.edit_media_item(&item.id, &patch)?;
-    let _ = db.update_item_image_paths_keep_lock(&item.id, &item.image_paths);
     let updated_item = db
         .get_media_item(&item.id)?
         .ok_or_else(|| "刷新后条目丢失".to_string())?;

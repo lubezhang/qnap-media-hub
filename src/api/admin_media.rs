@@ -687,9 +687,9 @@ pub async fn upload_subtitle(
         .map(|l| format!(".{l}"))
         .unwrap_or_default();
     let forced_part = if is_forced { ".forced" } else { "" };
-    let build_dest = |ts: Option<i64>| -> Result<PathBuf, &'static str> {
-        let fname = match ts {
-            Some(t) => format!("{video_stem}{lang_part}{forced_part}.{t}.{ext}"),
+    let build_dest = |suffix: Option<&str>| -> Result<PathBuf, &'static str> {
+        let fname = match suffix {
+            Some(s) => format!("{video_stem}{lang_part}{forced_part}.{s}.{ext}"),
             None => format!("{video_stem}{lang_part}{forced_part}.{ext}"),
         };
         let mut comps = Path::new(&fname).components();
@@ -702,8 +702,9 @@ pub async fn upload_subtitle(
         Ok(p) => p,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
-    if dest.exists() {
-        dest = match build_dest(Some(chrono::Utc::now().timestamp())) {
+    if dest.exists() || fs::symlink_metadata(&dest).is_ok() {
+        let uniq = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        dest = match build_dest(Some(uniq)) {
             Ok(p) => p,
             Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
         };
@@ -720,7 +721,19 @@ pub async fn upload_subtitle(
             return json_error(StatusCode::FORBIDDEN, "拒绝覆盖符号链接目标路径");
         }
     }
-    if let Err(e) = fs::write(&dest, &body) {
+    let write_bytes = if matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt") {
+        match crate::core::subtitle_pack::normalize_subtitle_bytes_with_hint(
+            &body,
+            &ext,
+            lang.as_deref(),
+        ) {
+            Ok(utf8) => utf8,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
+        }
+    } else {
+        body.to_vec()
+    };
+    if let Err(e) = tokio::fs::write(&dest, &write_bytes).await {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("写入字幕文件失败: {e}"),
@@ -746,6 +759,11 @@ pub async fn upload_subtitle(
         let key = format!("ext:{}", created.sub_index);
         let _ = state.db.set_stream_pref(&user.id, &file_id, None, Some(&key));
     }
+    state.events.publish(crate::core::events::ServerEvent::MediaChanged {
+        library_id: None,
+        item_id: Some(id),
+        reason: "subtitle_uploaded".to_string(),
+    });
     Json(created).into_response()
 }
 
@@ -3165,6 +3183,62 @@ pub async fn batch_media(
             if let Err(r) = acl::require_admin(&user) {
                 return r;
             }
+            if req.item_ids.len() > 5 {
+                let ids = req.item_ids.clone();
+                let total = ids.len() as i64;
+                let job_id = format!("batch-refresh-{}", uuid::Uuid::new_v4().simple());
+                let db_c = state.db.clone();
+                let paths_c = state.paths.clone();
+                let ev_c = state.events.clone();
+                let jid_c = job_id.clone();
+                tokio::spawn(async move {
+                    let ctrl = ev_c.register_job_control(&jid_c);
+                    let mut ok_cnt = 0i64;
+                    let mut stopped = false;
+                    for (idx, iid) in ids.iter().enumerate() {
+                        if ctrl.is_stopped() || !ctrl.wait_if_paused().await {
+                            stopped = true;
+                            break;
+                        }
+                        if scanner::refresh_single_item(&db_c, &paths_c, iid)
+                            .await
+                            .is_ok()
+                        {
+                            ok_cnt += 1;
+                        }
+                        ev_c.publish(crate::core::events::ServerEvent::JobUpdate {
+                            job_id: jid_c.clone(),
+                            job_type: "library.refresh".to_string(),
+                            library_id: None,
+                            status: "running".to_string(),
+                            processed: (idx + 1) as i64,
+                            total,
+                            detail: Some(format!("批量刷新元数据 ({}/{})", idx + 1, total)),
+                        });
+                    }
+                    ev_c.publish(crate::core::events::ServerEvent::JobUpdate {
+                        job_id: jid_c,
+                        job_type: "library.refresh".to_string(),
+                        library_id: None,
+                        status: if stopped { "stopped" } else { "completed" }.to_string(),
+                        processed: ok_cnt,
+                        total,
+                        detail: Some(format!("批量刷新完成：成功 {ok_cnt} / {total}")),
+                    });
+                    ev_c.publish(crate::core::events::ServerEvent::LibraryUpdated {
+                        library_id: None,
+                    });
+                });
+                return Json(json!({
+                    "ok": true,
+                    "action": action,
+                    "queued": true,
+                    "job_id": job_id,
+                    "processed": 0,
+                    "total": req.item_ids.len()
+                }))
+                .into_response();
+            }
             for iid in &req.item_ids {
                 if scanner::refresh_single_item(&state.db, &state.paths, iid)
                     .await
@@ -3177,6 +3251,59 @@ pub async fn batch_media(
         "analyze" => {
             if let Err(r) = acl::require_admin(&user) {
                 return r;
+            }
+            if req.item_ids.len() > 5 {
+                let ids = req.item_ids.clone();
+                let total = ids.len() as i64;
+                let job_id = format!("batch-analyze-{}", uuid::Uuid::new_v4().simple());
+                let db_c = state.db.clone();
+                let probe_c = state.probe.clone();
+                let ev_c = state.events.clone();
+                let jid_c = job_id.clone();
+                tokio::spawn(async move {
+                    let ctrl = ev_c.register_job_control(&jid_c);
+                    let mut ok_cnt = 0i64;
+                    let mut stopped = false;
+                    for (idx, iid) in ids.iter().enumerate() {
+                        if ctrl.is_stopped() || !ctrl.wait_if_paused().await {
+                            stopped = true;
+                            break;
+                        }
+                        if scanner::analyze_single_item(&db_c, &probe_c, iid)
+                            .await
+                            .is_ok()
+                        {
+                            ok_cnt += 1;
+                        }
+                        ev_c.publish(crate::core::events::ServerEvent::JobUpdate {
+                            job_id: jid_c.clone(),
+                            job_type: "library.analyze".to_string(),
+                            library_id: None,
+                            status: "running".to_string(),
+                            processed: (idx + 1) as i64,
+                            total,
+                            detail: Some(format!("批量分析媒体 ({}/{})", idx + 1, total)),
+                        });
+                    }
+                    ev_c.publish(crate::core::events::ServerEvent::JobUpdate {
+                        job_id: jid_c,
+                        job_type: "library.analyze".to_string(),
+                        library_id: None,
+                        status: if stopped { "stopped" } else { "completed" }.to_string(),
+                        processed: ok_cnt,
+                        total,
+                        detail: Some(format!("批量分析完成：成功 {ok_cnt} / {total}")),
+                    });
+                });
+                return Json(json!({
+                    "ok": true,
+                    "action": action,
+                    "queued": true,
+                    "job_id": job_id,
+                    "processed": 0,
+                    "total": req.item_ids.len()
+                }))
+                .into_response();
             }
             for iid in &req.item_ids {
                 if scanner::analyze_single_item(&state.db, &state.probe, iid)

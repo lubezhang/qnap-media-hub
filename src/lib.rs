@@ -797,17 +797,23 @@ pub fn build_app(state: AppState) -> Router {
                     let Ok(s) = origin.to_str() else {
                         return false;
                     };
-                    let stripped = s
-                        .strip_prefix("http://")
-                        .or_else(|| s.strip_prefix("https://"))
-                        .unwrap_or("");
-                    let host = stripped.split('/').next().unwrap_or("");
-                    let host = host.split(':').next().unwrap_or("");
-                    let host_lower = host.to_ascii_lowercase();
-                    if host_lower == "localhost" || host_lower.ends_with(".local") {
+                    let Ok(parsed) = reqwest::Url::parse(s.trim()) else {
+                        return false;
+                    };
+                    if !matches!(parsed.scheme(), "http" | "https") {
+                        return false;
+                    }
+                    let Some(host) = parsed.host_str() else {
+                        return false;
+                    };
+                    let bare = host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_ascii_lowercase();
+                    if bare == "localhost" || bare.ends_with(".local") {
                         return true;
                     }
-                    if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+                    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
                         return crate::core::net_guard::is_forbidden_outbound_ip(ip);
                     }
                     false
