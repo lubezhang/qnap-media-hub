@@ -1756,7 +1756,16 @@ pub async fn save_settings(
     s.default_subtitle_mode = s.default_subtitle_mode.min(2);
     s.update_channel = crate::core::updater::normalize_channel(&s.update_channel).to_string();
     s.update_github_repo = crate::core::updater::DEFAULT_GITHUB_REPO.to_string();
-    s.update_github_proxy = String::new();
+    let upd_proxy = s.update_github_proxy.trim().to_string();
+    if !upd_proxy.is_empty() {
+        if let Err(e) = crate::core::net_guard::validate_outbound_url(&upd_proxy, true) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("下载加速镜像前缀无效: {e}"),
+            );
+        }
+    }
+    s.update_github_proxy = upd_proxy;
     s.update_check_interval_hours = s.update_check_interval_hours.clamp(1, 168);
     match state.db.save_settings(&s) {
         Ok(()) => {

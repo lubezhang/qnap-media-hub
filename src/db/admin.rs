@@ -170,7 +170,7 @@ impl Database {
                 _ => "stable".to_string(),
             },
             update_github_repo: d.update_github_repo,
-            update_github_proxy: String::new(),
+            update_github_proxy: get_str(&mut map, "update_github_proxy", d.update_github_proxy),
             update_check_interval_hours: get_u32(
                 &mut map,
                 "update_check_interval_hours",
@@ -187,7 +187,7 @@ impl Database {
     pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
         let mut normalized = s.clone();
         normalized.update_github_repo = crate::core::updater::DEFAULT_GITHUB_REPO.to_string();
-        normalized.update_github_proxy = String::new();
+        normalized.update_github_proxy = s.update_github_proxy.trim().to_string();
         let now = now_iso();
         let mut conn = self.write_lock().map_err(|_| "数据库锁异常".to_string())?;
         let tx = conn

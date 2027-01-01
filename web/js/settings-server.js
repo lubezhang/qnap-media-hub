@@ -962,6 +962,10 @@
               </select>
             </div>
           </div>
+          <div class="setting-row">
+            <div class="setting-info"><strong>下载加速镜像前缀</strong><div class="muted small">可选，仍强制 SHA-256 校验；如 <code>https://gh-proxy.org/</code>，留空直连（可与系统设置中的 HTTP/SOCKS5 代理配合）</div></div>
+            <div class="setting-control"><input id="u-proxy" value="${escapeHtml(s.update_github_proxy || '')}" placeholder="https://gh-proxy.org/"></div>
+          </div>
           <div class="actions end" style="margin-top:16px"><button type="submit" class="btn primary">保存更新策略</button></div>
         </form>
       </div>`;
@@ -1097,16 +1101,20 @@
 
     $('#srv-upd-form', root).onsubmit = async (e) => {
       e.preventDefault();
-      await savePatch(s, {
-        auto_update_enabled: $('#u-auto-en', root).checked,
-        auto_update_install: $('#u-auto-inst', root).checked,
-        update_channel: $('#u-channel', root).value,
-        update_check_interval_hours: Number($('#u-interval', root).value || 24),
-        update_github_repo: '',
-        update_github_proxy: '',
-      });
-      st = await api('/api/admin/updater/status').catch(() => st);
-      refreshStatusCard();
+      try {
+        await savePatch(s, {
+          auto_update_enabled: $('#u-auto-en', root).checked,
+          auto_update_install: $('#u-auto-inst', root).checked,
+          update_channel: $('#u-channel', root).value,
+          update_check_interval_hours: Number($('#u-interval', root).value || 24),
+          update_github_repo: '',
+          update_github_proxy: $('#u-proxy', root).value.trim(),
+        });
+        st = await api('/api/admin/updater/status').catch(() => st);
+        refreshStatusCard();
+      } catch (err) {
+        toast(err.message || '保存失败', false);
+      }
     };
   }
 

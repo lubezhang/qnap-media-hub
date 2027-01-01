@@ -302,7 +302,7 @@ async fn updater_check_download_verify_and_auth() {
     settings["auto_update_install"] = json!(true);
     settings["update_check_interval_hours"] = json!(12);
     settings["update_github_repo"] = json!("evil/custom-repo");
-    settings["update_github_proxy"] = json!("https://mirror.example.com");
+    settings["update_github_proxy"] = json!("https://gh-proxy.org/");
 
     let resp = app
         .clone()
@@ -321,7 +321,23 @@ async fn updater_check_download_verify_and_auth() {
     assert_eq!(saved["auto_update_install"], true);
     assert_eq!(saved["update_check_interval_hours"], 12);
     assert_eq!(saved["update_github_repo"], "lubezhang/qnap-media-hub");
-    assert_eq!(saved["update_github_proxy"], "");
+    assert_eq!(saved["update_github_proxy"], "https://gh-proxy.org/");
+
+    // 非法镜像前缀协议必须被拒绝 (400)
+    let mut bad_mirror_settings = saved.clone();
+    bad_mirror_settings["update_github_proxy"] = json!("ftp://bad-mirror.example.com/");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/admin/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(bad_mirror_settings.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     // 6. /healthz 暴露 build_version
     let resp = app
@@ -670,4 +686,118 @@ async fn updater_manual_upload_checks_version_and_integrity() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(!body_util::collect(resp.into_body()).await.is_empty());
+}
+
+#[tokio::test]
+async fn updater_downloads_through_mirror_prefix_with_sha256_verification() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let asset_name = "QnapMediaHub_9.9.9_arm_64.qpkg";
+    let (qpkg_bytes, real_sha) = build_mock_qpkg(4096);
+    let sha_text = format!("{real_sha}  {asset_name}\n");
+    let (mock_base, mock_task) =
+        start_mock_github(asset_name, qpkg_bytes.clone(), sha_text, qpkg_bytes.len() as u64).await;
+
+    // 搭建本地加速镜像代理：接收 /{*rest} 形式的转发请求并记录命中次数
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_hits_c = mirror_hits.clone();
+    let qpkg_mirror = qpkg_bytes.clone();
+    let mirror_router = Router::new().route(
+        "/{*rest}",
+        get(move |axum::extract::Path(rest): axum::extract::Path<String>| {
+            let hits = mirror_hits_c.clone();
+            let bytes = qpkg_mirror.clone();
+            async move {
+                if rest.ends_with(".qpkg") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/octet-stream")],
+                        bytes,
+                    )
+                        .into_response();
+                }
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }),
+    );
+    let mirror_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror_addr = mirror_listener.local_addr().unwrap();
+    let mirror_base = format!("http://{mirror_addr}/");
+    let mirror_task = tokio::spawn(async move {
+        let _ = axum::serve(mirror_listener, mirror_router).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+    let cfg = paths.load_or_create_config().unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    db.create_user("admin", "test_admin_pw", true).unwrap();
+    let mut s = db.get_settings().unwrap();
+    s.update_github_proxy = mirror_base;
+    db.save_settings(&s).unwrap();
+
+    let state = AppState::new(
+        Arc::new(AppConfig { port: 8620, ..cfg }),
+        Arc::new(paths.clone()),
+        db,
+    );
+    state.updater.set_api_base_override(Some(mock_base));
+    let app = build_app(state);
+    let admin_tok = login_admin(&app).await;
+
+    // 先检查更新，再执行下载校验
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/check")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/updater/install")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Emby-Token", &admin_tok)
+                .body(Body::from(json!({ "download_only": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let mut final_phase = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/admin/updater/status")
+                    .header("X-Emby-Token", &admin_tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st: Value = serde_json::from_slice(&body_util::collect(resp.into_body()).await).unwrap();
+        final_phase = st["phase"].as_str().unwrap_or("").to_string();
+        if final_phase == "ready" || final_phase == "failed" {
+            break;
+        }
+    }
+    assert_eq!(final_phase, "ready");
+    assert_eq!(
+        mirror_hits.load(Ordering::SeqCst),
+        1,
+        "更新包下载应经由下载加速镜像前缀转发"
+    );
+
+    mock_task.abort();
+    mirror_task.abort();
 }

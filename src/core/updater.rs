@@ -1143,7 +1143,8 @@ impl UpdaterManager {
         let _ = fs::remove_file(&part_path);
 
         let client = build_http_client(&settings.http_proxy, 300)?;
-        let dl_url = release.asset_download_url.clone();
+        let mirror_prefix = settings.update_github_proxy.trim();
+        let dl_url = apply_github_proxy(&release.asset_download_url, mirror_prefix);
 
         append_updater_log(
             paths,
@@ -1222,14 +1223,25 @@ impl UpdaterManager {
 
         let expected_sha = match &release.checksum_url {
             Some(cs_url) => {
-                let cs_resp = client
-                    .get(cs_url)
-                    .send()
-                    .await
-                    .map_err(|e| {
+                // 优先直连官方地址获取 SHA256SUMS.txt 降低镜像单点风险；直连失败且配置了加速镜像时回退至镜像前缀
+                let cs_resp = if !mirror_prefix.is_empty() {
+                    let direct_client = build_http_client(&settings.http_proxy, 10)?;
+                    match direct_client.get(cs_url).send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        _ => {
+                            let proxied_cs = apply_github_proxy(cs_url, mirror_prefix);
+                            client.get(&proxied_cs).send().await.map_err(|e| {
+                                let _ = fs::remove_file(&part_path);
+                                format!("下载 SHA256SUMS.txt 失败: {e}")
+                            })?
+                        }
+                    }
+                } else {
+                    client.get(cs_url).send().await.map_err(|e| {
                         let _ = fs::remove_file(&part_path);
                         format!("下载 SHA256SUMS.txt 失败: {e}")
-                    })?;
+                    })?
+                };
                 if !cs_resp.status().is_success() {
                     let _ = fs::remove_file(&part_path);
                     return Err(format!(
